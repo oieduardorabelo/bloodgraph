@@ -23,7 +23,8 @@ The contract between a workflow and its saver. `caps: []`.
 - Both check a checksum on every read and refuse damaged data.
 - `Retention.Latest` keeps only the head. Switching to `Retention.All` later leaves gaps in the history.
 
-A new saver runs the `check_*` functions of [contract.blood](contract.blood) from its own tests.
+A new saver runs the `check_*` functions of [contract.blood](contract.blood) and, on a disk, of
+[power_loss.blood](power_loss.blood) from its own tests.
 
 ## Rules
 

@@ -64,4 +64,7 @@ find it again.
 | `make soak` | Random workflows with failing saves, crashes and two simulated processes. An independent model predicts the end. |
 | `make verify` | Lint, all tests and everything above |
 
-A power loss is not tested.
+The saver tests also simulate a power loss before every write, flush and rename (`check_power_loss`). They cover three cases:
+the power goes at once, or only the process dies and another one first reads the save or repeats the step. The recovery itself
+is not cut again. The simulator keeps every new folder, so a lost folder is not tested. A real disk that lies about its flush
+is not covered.

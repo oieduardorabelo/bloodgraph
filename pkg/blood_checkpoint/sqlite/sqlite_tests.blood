@@ -170,3 +170,27 @@ test "a record saved without history leaves the older ones alone" {
         provide { Open(path, .{ retention: .All }) } { assert blood_checkpoint.History.list(key("t"), .None, 9)? == [made[2], made[0]] }
     }
 }
+
+test "the SQLite saver survives a power loss while it saves" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .Latest }) } {
+        blood_checkpoint.check_power_loss(.Save, .Latest, 3)?
+    }
+}
+
+test "the SQLite saver survives a power loss while it saves with history" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .All }) } {
+        blood_checkpoint.check_power_loss(.Save, .All, 3)?
+    }
+}
+
+test "the SQLite saver survives a power loss while it deletes" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .Latest }) } {
+        blood_checkpoint.check_power_loss(.Delete, .Latest, 3)?
+    }
+}
+
+test "the SQLite saver survives a power loss while it deletes with history" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .All }) } {
+        blood_checkpoint.check_power_loss(.Delete, .All, 3)?
+    }
+}

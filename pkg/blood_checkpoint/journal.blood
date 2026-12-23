@@ -11,7 +11,8 @@ pub shareable service TaskJournal {
     fn completed(key: Key, parent: Revision) -> Vec<TaskResult> fails { Error };
     /// The first result of a task wins. Returns the one that stands.
     fn record(key: Key, parent: Revision, task: str, payload: Payload) -> Payload fails { Error };
-    /// Drop the results of parents older than this one. Repeat it after a failure.
+    /// Drop the results of parents older than this one. Repeat it after a failure. A power loss can bring them back,
+    /// which is harmless: a key never returns to an older parent.
     fn forget(key: Key, before: Revision) fails { Error };
 }
 

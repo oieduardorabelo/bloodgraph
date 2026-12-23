@@ -51,6 +51,8 @@ pub layer Open(root: str, options: blood_checkpoint.Options): blood_checkpoint.C
             let .Some(s) = read_any("$home/$name/head", options.max_bytes)? else { continue }
             let key = blood_checkpoint.Key { thread: s.header.thread.clone(), scope: s.header.scope.clone() }
             if folder(root, key) != "$home/$name" { fail blood_checkpoint.Error.Corrupt }
+            // A removal must be on disk before its key counts as gone.
+            flush("$home/$name")?
             if record_of(s)? is .Some(_) { out.push(key) }
         }
         out
@@ -77,12 +79,16 @@ pub layer Open(root: str, options: blood_checkpoint.Options): blood_checkpoint.C
     fn completed(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision) -> Vec<blood_checkpoint.TaskResult> fails { blood_checkpoint.Error } {
         let dir = folder(root, key)
         let out = Vec<blood_checkpoint.TaskResult>.new()
-        for name in tasks_in(dir)? {
+        let names = names_in(dir)?
+        // A key that was never used has no folder.
+        if names.len() == 0 { return out }
+        for name in names {
             if task_parent(name) != Option.Some(parent.number) { continue }
             // Another process may have joined and cleaned up.
             let .Some(result) = read_task(dir, name, key, parent, options.max_bytes)? else { continue }
             out.push(result)
         }
+        flush(dir)?
         out
     }
 
@@ -292,8 +298,8 @@ priv fn drop_archived(dir: str, before: u64) needs { std.sys.Fs } fails { blood_
     delete_files(dir, [archive_file(number) for number in archived(dir, before)?])?
 }
 
+/// Flushes also when nothing is left to delete, because a stopped process may have deleted without a flush.
 priv fn delete_files(dir: str, names: Vec<str>) needs { std.sys.Fs } fails { blood_checkpoint.Error } {
-    if names.len() == 0 { return }
     for name in names {
         std.sys.Fs.remove("$dir/$name") catch { e => { if e.kind != .NotFound { fail blood_checkpoint.Error.CommitUnknown } } }
     }

@@ -20,7 +20,7 @@ priv const PAUSE_NS: i64 = 5_000_000
 /// seconds fails with `Unavailable`.
 pub layer Open(path: str, options: blood_checkpoint.Options): blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History needs { std.sys.Fs, std.sys.Clock } {
     fn latest(key: blood_checkpoint.Key) -> Option<blood_checkpoint.Record> fails { blood_checkpoint.Error } {
-        inspect<Option<blood_checkpoint.Record>>(path, .None) { mut db => try head_of(mut db, key, options.max_bytes) }?
+        settled<Option<blood_checkpoint.Record>>(path, .None) { mut db => try head_of(mut db, key, options.max_bytes) }?
     }
 
     fn commit(key: blood_checkpoint.Key, expected: blood_checkpoint.Head, write_id: str, payload: blood_checkpoint.Payload) -> blood_checkpoint.Revision fails { blood_checkpoint.Error } {
@@ -33,11 +33,11 @@ pub layer Open(path: str, options: blood_checkpoint.Options): blood_checkpoint.C
     }
 
     fn keys(thread: str) -> Vec<blood_checkpoint.Key> fails { blood_checkpoint.Error } {
-        inspect<Vec<blood_checkpoint.Key>>(path, []) { mut db => try keys_in(mut db, thread) }?
+        settled<Vec<blood_checkpoint.Key>>(path, []) { mut db => try keys_in(mut db, thread) }?
     }
 
     fn completed(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision) -> Vec<blood_checkpoint.TaskResult> fails { blood_checkpoint.Error } {
-        inspect<Vec<blood_checkpoint.TaskResult>>(path, []) { mut db => try completed_in(mut db, options.max_bytes, key, parent) }?
+        settled<Vec<blood_checkpoint.TaskResult>>(path, []) { mut db => try completed_in(mut db, options.max_bytes, key, parent) }?
     }
 
     fn record(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision, task: str, payload: blood_checkpoint.Payload) -> blood_checkpoint.Payload fails { blood_checkpoint.Error } {
@@ -46,19 +46,19 @@ pub layer Open(path: str, options: blood_checkpoint.Options): blood_checkpoint.C
     }
 
     fn forget(key: blood_checkpoint.Key, before: blood_checkpoint.Revision) fails { blood_checkpoint.Error } {
-        // Most calls find nothing, so skip the write lock.
+        // Most calls find nothing, so skip the write lock and the flush.
         let old = inspect<bool>(path, false) { mut db => try has_tasks(mut db, key, before) }?
         if old { change<()>(path) { mut db => try drop_tasks(mut db, key, before) }? }
     }
 
     fn read(key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Option<blood_checkpoint.Record> fails { blood_checkpoint.Error } {
         if options.retention != .All { fail blood_checkpoint.Error.Disabled }
-        inspect<Option<blood_checkpoint.Record>>(path, .None) { mut db => try revision_of(mut db, options.max_bytes, key, revision) }?
+        settled<Option<blood_checkpoint.Record>>(path, .None) { mut db => try revision_of(mut db, options.max_bytes, key, revision) }?
     }
 
     fn list(key: blood_checkpoint.Key, before: Option<blood_checkpoint.Revision>, limit: u64) -> Vec<blood_checkpoint.Revision> fails { blood_checkpoint.Error } {
         if options.retention != .All { fail blood_checkpoint.Error.Disabled }
-        inspect<Vec<blood_checkpoint.Revision>>(path, []) { mut db => try list_in(mut db, key, before, limit) }?
+        settled<Vec<blood_checkpoint.Revision>>(path, []) { mut db => try list_in(mut db, key, before, limit) }?
     }
 
     fn prune(key: blood_checkpoint.Key, before: blood_checkpoint.Revision) fails { blood_checkpoint.Error } {
@@ -82,6 +82,23 @@ priv fn wait(t: Trouble) needs { std.sys.Clock } fails { blood_checkpoint.Error 
         .Busy => std.sys.Clock.sleep(std.time.Duration { ns: PAUSE_NS }),
         .Failed(e) => fail e,
     }
+}
+
+/// A stopped writer may have left a commit that is visible but not flushed. SQLite flushes only when it writes.
+priv fn settle(path: str) needs { std.sys.Fs } fails { blood_checkpoint.Error } {
+    let log = std.sys.Fs.open("$path-wal", .ReadWrite) catch { e => {
+        if e.kind == .NotFound { return }
+        fail blood_checkpoint.Error.Unavailable
+    } }
+    defer std.sys.Fs.close_quiet(move log)
+    std.sys.Fs.sync(log, .Stable) catch { std.sys.IoError { .. } => fail blood_checkpoint.Error.Unavailable }
+}
+
+/// What the caller gets must survive a power loss.
+priv fn settled<R: std.Clone>(path: str, empty: R, body: |mut bsqlite.Database| -> Result<R, Trouble> from {}) -> R needs { std.sys.Fs, std.sys.Clock } fails { blood_checkpoint.Error } {
+    let found = inspect<R>(path, empty, body)?
+    settle(path)?
+    found
 }
 
 /// A file that does not exist yet is empty.
@@ -132,8 +149,11 @@ priv fn transact<R>(path: str, body: |mut bsqlite.Database| -> Result<R, Trouble
     script(mut db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON")?
     script(mut db, "BEGIN IMMEDIATE")?
     if version(mut db)? == 0 { script(mut db, "$TABLES PRAGMA user_version = $VERSION")? }
+    let before = db.total_changes()
     let value = body(mut db)?
+    let wrote = db.total_changes() != before
     let _ = db.exec("COMMIT") catch { _ => fail Trouble.Failed(.CommitUnknown) }
+    if !wrote { settle(path) catch { _ => fail Trouble.Failed(.CommitUnknown) } }
     value
 }
 

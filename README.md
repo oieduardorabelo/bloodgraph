@@ -139,7 +139,7 @@ Need Postgres, streaming or ready-made agents today? Use LangGraph.
   must end.
 - One contract tests every saver. A new saver must pass the same checks.
 
-A power loss is not tested yet.
+A power loss is tested on a simulated disk, not on real hardware.
 
 ## Packages
 

@@ -3,14 +3,13 @@
 ## Next
 
 - Keep the current position in memory, so a step does not replay the whole [route](design.md#saved-route).
-- Test a power loss. Today only a killed process is tested.
 
 ## Done
 
 - Graph: branches, loops, fan-outs, joins, step limit, diagrams, saved positions
 - Runner: saves, pauses, step keys, parallel tasks, child graphs, new turns, migration, history, forks, step events
 - Savers: memory, files and SQLite on one contract
-- Tests: kill test, random workflows against a model
+- Tests: kill test, simulated power loss, random workflows against a model
 
 ## Later
 

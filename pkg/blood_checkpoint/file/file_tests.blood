@@ -210,3 +210,27 @@ test "a record saved without history leaves the older ones alone" {
         provide { Open("/saves", .{ retention: .All }) } { assert blood_checkpoint.History.list(key("t"), .None, 9)? == [made[2], made[0]] }
     }
 }
+
+test "the file saver survives a power loss while it saves" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .Latest }) } {
+        blood_checkpoint.check_power_loss(.Save, .Latest, 16)?
+    }
+}
+
+test "the file saver survives a power loss while it saves with history" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .All }) } {
+        blood_checkpoint.check_power_loss(.Save, .All, 16)?
+    }
+}
+
+test "the file saver survives a power loss while it deletes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .Latest }) } {
+        blood_checkpoint.check_power_loss(.Delete, .Latest, 16)?
+    }
+}
+
+test "the file saver survives a power loss while it deletes with history" {
+    provide { std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .All }) } {
+        blood_checkpoint.check_power_loss(.Delete, .All, 16)?
+    }
+}
