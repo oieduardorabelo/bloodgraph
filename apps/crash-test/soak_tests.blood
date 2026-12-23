@@ -204,7 +204,34 @@ priv fn mark(s: Tale, seg: u64) -> u64 {
     x
 }
 
-priv fn act(plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Spot>, s: Tale, answers: Vec<blood_runner.Pause>, risk: u64) -> (Tale, blood_runner.Reply) needs { blood_checkpoint.Checkpointer, blood_runner.Observer, World, Dice } fails { Boom } {
+/// The right answer to every question with data. Others are asked again.
+priv const RIGHT: u64 = 5
+
+priv fn asks_with_data(seg: u64) -> bool { seg % 2 == 1 }
+
+priv fn ask_data(w: blood_runner.Workflow<Spot>, t: blood_runner.Ticket<Spot>, value: u64) -> KidEnd needs { blood_checkpoint.Checkpointer } fails { Boom } {
+    try {
+        let asked = w.ask<Spot, u64, u64>(t, "data", value)?
+        if asked is .Answered(n) && n != RIGHT { asked = w.ask_again<Spot, u64, u64>(t, "data", value + n)? }
+        match asked {
+            .Open(p) => .Asks(p.clone()),
+            .Answered(n) => .Value(n),
+        }
+    } catch { _ => fail Boom {} }
+}
+
+/// Two processes can answer at once, also in different ways.
+priv fn answer_data(w: blood_runner.Workflow<Spot>, name: str) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Dice } fails { blood_checkpoint.Error, blood_runner.Error } {
+    for q in blood_runner.open_questions(soak_key(name))? {
+        if q.pause.name != "data" { continue }
+        try { w.reply<Spot, u64, u64>(q, if chance(30) { RIGHT + 1 } else { RIGHT })? } catch {
+            blood_runner.Error.WrongPause => continue,
+            _ => ?
+        }
+    }
+}
+
+priv fn act(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Spot>, s: Tale, answers: Vec<blood_runner.Pause>, risk: u64) -> (Tale, blood_runner.Reply) needs { blood_checkpoint.Checkpointer, blood_runner.Observer, World, Dice } fails { Boom } {
     let i = t.tag.seg
     let next = s.clone()
     let what = "${t.node} ${mark(s, i)}"
@@ -231,6 +258,12 @@ priv fn act(plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, t: blood_runner
                 .Value(v) => next.log.push(v),
             }
         }
+        .Plain if asks_with_data(i) => {
+            match ask_data(w, t, mark(s, i))? {
+                .Asks(p) => return (next, .Wait([p.clone()])),
+                .Value(v) => next.log.push(v),
+            }
+        }
         .Loop { times, .. } => {
             let again = s.loops[i] < times
             if again { next.loops[i] += 1 }
@@ -249,6 +282,12 @@ priv fn toil(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.W
     let what = "${t.task} $value"
     if plan[t.tag.seg] is .Spawned { kids, .. } && kids {
         match raise_kid(kid, t, t.index == 0, what, answers, risk)? {
+            .Asks(p) => return t.wait<Spot, u64>([p.clone()]),
+            .Value(v) => value += v,
+        }
+    }
+    if plan[t.tag.seg] is .Fixed(_) && t.index == 0 {
+        match ask_data(w, t, value)? {
             .Asks(p) => return t.wait<Spot, u64>([p.clone()]),
             .Value(v) => value += v,
         }
@@ -305,7 +344,7 @@ priv fn check_view(w: blood_runner.Workflow<Spot>, name: str, asked: Vec<blood_r
 /// True at the very end.
 priv fn advance(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, name: str, view: View, mut r: blood_runner.Run<Tale>, mut answers: Vec<blood_runner.Pause>, risk: u64) -> bool needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Boom } {
     let known = answers.clone()
-    let status = w.run<Spot, Tale, Boom>(mut r) { t, s => act(plan, kid, t, s, known, risk)? }?
+    let status = w.run<Spot, Tale, Boom>(mut r) { t, s => act(w, plan, kid, t, s, known, risk)? }?
     match status {
         .Finished => {
             if r.state().turn == 2 { return true }
@@ -319,6 +358,7 @@ priv fn advance(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runne
         .Waiting(open) => {
             check_view(w, name, open, view)?
             for p in open { answers.push(p.clone()) }
+            answer_data(w, name)?
         }
         .Tasks => {
             let b = w.open<Spot, Tale, u64>(r)?
@@ -329,6 +369,7 @@ priv fn advance(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runne
                     check_view(w, name, open, view)?
                     if open.len() == 0 { break }
                     for p in open { answers.push(p.clone()) }
+                    answer_data(w, name)?
                     b.wake()
                     continue
                 }
@@ -395,7 +436,8 @@ priv fn predict(plan: Vec<Seg>) -> Life {
             let what = "s$i $here"
             let next = i + 1
             match plan[i] {
-                .Plain | .Fixed(_) | .Spawned { .. } => (),
+                .Plain => { if asks_with_data(i) { s.log.push(RIGHT) } }
+                .Fixed(_) | .Spawned { .. } => (),
                 .Loop { back, times } => {
                     if s.loops[i] < times {
                         s.loops[i] += 1
@@ -425,7 +467,7 @@ priv fn predict(plan: Vec<Seg>) -> Life {
                 let job = "$name/$k ${base + k}"
                 if kids { for part in ["begin", "end"] { work.push("$job kid $part") } }
                 work.push(job)
-                s.log.push(base + k + (if kids { 2 } else { 0 }))
+                s.log.push(base + k + (if kids { 2 } else if k == 0 && plan[i] is .Fixed(_) { RIGHT } else { 0 }))
             }
             if tasks > 0 { revisions += 1 }
             if plan[i] is .Fixed(_) || plan[i] is .Spawned { .. } {

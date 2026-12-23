@@ -1,6 +1,6 @@
 # Proposal: the core step
 
-Not built yet. This covers the core items of the [roadmap](roadmap.md). When it is done, the rules move to [design.md](design.md) and
+Step 1 is built, the rest is not. This covers the core items of the [roadmap](roadmap.md). When it is done, the rules move to [design.md](design.md) and
 this file goes away.
 
 ## The rule behind all of it
@@ -13,18 +13,18 @@ and a service cannot ignore a repeat. Questions, answers, errors and the memory 
 A question becomes a small child run of the step. Its state is the question and the answer.
 
 ```blood
-match w.ask<Purchase, Approval>(ticket, "approve", Purchase { item, cents })? {
+match w.ask<Step, Purchase, Approval>(ticket, "approve", Purchase { item, cents })? {
     .Open(pause) => ticket.wait([pause]),        // in a single node: (s, .Wait([pause]))
     .Answered(a) => w.record(ticket, [..]),
 }
 
 // in any process, with a question from `open_questions`
-w.reply<Purchase, Approval>(question, Approval { by: "Ada", yes: true })?
+w.reply<Step, Purchase, Approval>(question, Approval { by: "Ada", yes: true })?
 ```
 
 - A single node and a worker ask in the same way. One node can ask several questions, by name and in any order.
 - The parent saves nothing, so its key stays. `open_questions`, `Snapshot.tasks` and `prune_children` already work with children.
-- Each answer works once: the second writer gets `WrongPause`.
+- The first answer counts: another one gets `WrongPause`.
 - After a wrong answer, `ask_again` opens it again with new data and a new pause ID.
 - `.Pause(name)` stays for a plain yes or no with the data in the state.
 - **No change of the save format.** A schema of the answer waits for tools, which need the same thing.

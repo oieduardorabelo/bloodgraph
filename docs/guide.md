@@ -57,6 +57,28 @@ approve the next question. [agent](../examples/agent/main.blood) does this.
 
 [question_recipe_tests.blood](../pkg/blood_runner/question_recipe_tests.blood) has the code for the first and the last.
 
+### Ask with data
+
+`ask` works in every node and worker, and the question and its answer are your own types:
+
+```blood
+match w.ask<Step, Purchase, Approval>(ticket, "approve", Purchase { item, cents })? {
+    .Open(pause) => ticket.wait([pause]),   // in a single node: (s, .Wait([pause]))
+    .Answered(a) => w.record(ticket, [blood_graph.Write { field: "approvals", value: a }]),
+}
+```
+
+In any process, `open_questions(key)` finds the question, `w.question` reads its data and `w.reply` answers it. Then run the
+workflow again. In a batch that still runs, call `wake` first.
+
+- The step runs again from its start, so do no effects before `ask`.
+- One step can ask several questions. Give each its own name, also different from the names of its child graphs.
+- The step checks the answer. When it does not fit, `ask_again` puts a new question with new data.
+- The first answer counts. After a failed save repeat `reply`: the same answer again changes nothing.
+- Use `.Pause` when a name is enough and the answer belongs in the state.
+
+See [question_tests.blood](../pkg/blood_runner/question_tests.blood).
+
 ## Work in parallel
 
 `fan_out(.Fixed, ..)` starts different nodes. `fan_out(.Spawned, ..)` runs one worker node many times, and the source replies

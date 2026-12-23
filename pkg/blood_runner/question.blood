@@ -1,0 +1,101 @@
+namespace blood_runner
+
+/// What `ask` finds for a question.
+pub enum Asked<A> { Open(Pause), Answered(A) }
+
+/// The save of one question, next to the run and not in it. `open_questions` reads `pause` like that of any child run.
+/// Either `pause` or `answer` is set.
+@derive(std.Json)
+priv struct Inquiry<Q, A> {
+    pause: Option<Pause>,
+    question: Q,
+    answer: Option<A>,
+}
+
+priv fn Inquiry.asked<Q, A: std.Clone>(i: Inquiry<Q, A>) -> Asked<A> fails { blood_checkpoint.Error } {
+    if i.pause is .Some(pause) && i.answer is .None { return .Open(pause.clone()) }
+    if i.pause is .None && i.answer is .Some(answer) { return .Answered(answer.clone()) }
+    fail blood_checkpoint.Error.Corrupt
+}
+
+/// Questions are not runs, so neither `look` nor `enter` can take one for a child graph.
+priv fn inquiries<T>(w: Workflow<T>) -> blood_checkpoint.Codec {
+    let codec = blood_checkpoint.Codec { identity: w.codec.identity.clone(), max_bytes: w.codec.max_bytes }
+    codec.identity.graph = "${codec.identity.graph}/question"
+    codec
+}
+
+priv fn Workflow.question_key<T>(w: Workflow<T>, t: Ticket<T>, name: str) -> blood_checkpoint.Key fails { Error } {
+    let .Some(p) = t.parent.clone() else { fail Error.WrongMode }
+    if p.identity != w.codec.identity { fail Error.WrongWorkflow }
+    child_key_of(p, t.task, name)
+}
+
+/// Save a question to a person, or find its answer. Any node or worker of a durable run can ask, also several questions
+/// with different names. On `.Open` reply with `Reply.Wait` or `Ticket.wait` and do no effects before. Later the same
+/// step runs again and gets the answer. The saved question stands, so a repeat with other data changes nothing.
+pub fn Workflow.ask<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, question: Q) -> Asked<A> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+    let key = w.question_key(t, name)?
+    let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { return w.put_question<T, Q, A>(t, name, .Missing, question)? }
+    inquiries(w).decode<Inquiry<Q, A>>(record.payload)?.asked()?
+}
+
+/// After an answer that does not fit: ask the same person again, for example with a hint in the data. The new question
+/// has a new ID, so a late answer to the old one is refused.
+pub fn Workflow.ask_again<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, question: Q) -> Asked<A> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+    let key = w.question_key(t, name)?
+    let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
+    let now = inquiries(w).decode<Inquiry<Q, A>>(record.payload)?.asked()?
+    if now is .Open(_) { return now }
+    w.put_question<T, Q, A>(t, name, .At(record.revision), question)?
+}
+
+priv fn Workflow.put_question<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, head: blood_checkpoint.Head, question: Q) -> Asked<A> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+    let key = w.question_key(t, name)?
+    let number: u64 = if head is .At(revision) { revision.number } else { 0 }
+    // The step holds the run ID, so a question that was deleted and asked again gets another ID.
+    let id = child_id([t.step.clone(), t.task.clone(), name.clone(), "$number"])
+    let next = Inquiry<Q, A> { pause: .Some(Pause { name: name.clone(), id: id.clone() }), question: question.clone(), answer: .None }
+    try {
+        let _ = blood_checkpoint.Checkpointer.commit(key, head, id, inquiries(w).encode(next)?)?
+        next.asked()?
+    } catch {
+        // Another process of this run asked first. Its question counts.
+        blood_checkpoint.Error.Conflict => {
+            let .Some(first) = blood_checkpoint.Checkpointer.latest(key)? else { fail blood_checkpoint.Error.Conflict }
+            inquiries(w).decode<Inquiry<Q, A>>(first.payload)?.asked()?
+        }
+        _ => ?
+    }
+}
+
+/// The data of an open question from `open_questions`, to show it. `w` is the workflow that asked, which can be a child
+/// graph. A plain `Reply.Pause` has no data and fails with `Incompatible`.
+pub fn Workflow.question<T, Q: std.Json + std.Clone, A: std.Json>(w: Workflow<T>, q: Question) -> Q needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+    let .Some(record) = blood_checkpoint.Checkpointer.latest(q.key)? else { fail Error.Missing }
+    let saved = inquiries(w).decode<Inquiry<Q, A>>(record.payload)?
+    if saved.pause != Option.Some(q.pause.clone()) { fail Error.WrongPause }
+    saved.question.clone()
+}
+
+/// Answer a question from any process, then run its workflow again. The first answer counts, and another one fails with
+/// `WrongPause`. After a failed save repeat it: the same answer again changes nothing. Check the answer in the step
+/// that asked, because this runs no handler.
+pub fn Workflow.reply<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, q: Question, answer: A) needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+    let .Some(record) = blood_checkpoint.Checkpointer.latest(q.key)? else { fail Error.Missing }
+    let codec = inquiries(w)
+    let saved = codec.decode<Inquiry<Q, A>>(record.payload)?
+    let payload = codec.encode(Inquiry<Q, A> { pause: .None, question: saved.question.clone(), answer: .Some(answer.clone()) })?
+    // Fits only an answer to this one question.
+    let write_id = "reply/${q.pause.id}"
+    if saved.pause != Option.Some(q.pause.clone()) {
+        if record.write_id == write_id && record.payload == payload { return }
+        fail Error.WrongPause
+    }
+    try {
+        let _ = blood_checkpoint.Checkpointer.commit(q.key, .At(record.revision), write_id, payload)?
+    } catch {
+        blood_checkpoint.Error.Conflict | blood_checkpoint.Error.WriteIdReused => fail Error.WrongPause,
+        _ => ?
+    }
+}

@@ -51,8 +51,8 @@ December 2026.
 - [x] Questions from child graphs reach the parent, also several at once
 - [x] Ask again after a wrong answer *(recipe)*
 - [x] Breakpoints: stop before or after a chosen node *(recipe)*
-- [ ] **M** A question with typed data, and a schema of the answer for a form. Today a question is only a name.
-- [ ] **M** A parallel worker can ask directly. Today it needs a child graph.
+- [x] Questions and answers with your own types, from any node or worker
+- [ ] **M** A schema of the answer, so that a UI can draw a form
 
 ## Time travel
 
@@ -110,7 +110,7 @@ Only [examples/agent](../examples/agent/) exists, with a fake model.
 
 ## Order
 
-1. **Core:** saved errors, questions with data, questions from workers, a child that remembers, start at a node, longer and mixed
+1. **Core:** saved errors, a child that remembers, start at a node, longer and mixed
    parallel branches, compatible graph changes. Several of these change the save format, so design them together.
 2. **Node policies and tracing:** retry, timeouts, recovery, the OpenTelemetry layer.
 3. **`Store` and `Cache`**, with memory and SQLite.

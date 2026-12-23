@@ -59,6 +59,12 @@ find it again.
 `Snapshot.tasks` finds children by these keys. The state type of a child is unknown there, so it reads only the open pause of
 its save.
 
+## Questions
+
+`ask` saves a question next to the run, under the key that a child graph of the step would have. So the parent saves nothing and
+keeps its key, and siblings go on. A question has one save for each time it is asked and one for each answer. Its ID depends on
+the save before it, so a late answer never fits a newer question.
+
 ## Tests
 
 | Command | What it checks |
