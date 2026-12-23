@@ -1,0 +1,11 @@
+public_packages = ["bloodgraph", "bloodgraph_runner", "bloodgraph_checkpoint", "bloodgraph_checkpoint.contract"]
+
+[[boundary]]
+from = "bloodgraph"
+deny = ["bloodgraph_checkpoint", "bloodgraph_runner"]
+reason = "only bloodgraph_runner imports the other two"
+
+[[boundary]]
+from = "bloodgraph_checkpoint"
+deny = ["bloodgraph", "bloodgraph_runner"]
+reason = "only bloodgraph_runner imports the other two"

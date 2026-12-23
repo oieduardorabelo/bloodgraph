@@ -85,7 +85,7 @@ The second approval does not pay again. `refund list` shows the open refunds, wh
 
 ## Get started
 
-Install [Blood 0.0.19](https://github.com/anomalyco/blood#get-started), then in a clone of
+Install [Blood 0.0.20](https://github.com/anomalyco/blood#get-started), then in a clone of
 this repository:
 
 ```sh

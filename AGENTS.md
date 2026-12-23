@@ -34,7 +34,7 @@ blood show --callers bloodgraph_runner.Ticket   # who uses it
 ## Workflow
 
 ```sh
-export PATH="$PWD/.blood/bin:$PATH"                       # Blood 0.0.19
+export PATH="$PWD/.blood/bin:$PATH"                       # Blood 0.0.20
 blood pkg fetch                                           # once, needs network
 blood test pkg/bloodgraph_runner -k 'part of the title'  # inner loop
 blood check && make lint                                  # after an edit
@@ -42,6 +42,7 @@ make -j3 verify                                           # before a commit, abo
 ```
 
 - Test and lint targets are paths, `pkg/bloodgraph`, not package names.
+- `make lint` also runs [bandage](https://github.com/anveld-dev/bandage) when it is on the `PATH`. `bandage.toml` holds the package boundaries.
 - Run one `blood test` at a time. A second one stops the first (`superseded`).
 - After a change of an example graph or of `svg`, run `make graphs`.
 - Build targets are namespaces, `crash_test.main`.

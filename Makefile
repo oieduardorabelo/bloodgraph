@@ -8,6 +8,7 @@ test:
 .PHONY: lint
 lint:
 	$(BLOOD) lint $(patsubst %/package.blood,%,$(wildcard pkg/*/package.blood pkg/*/*/package.blood apps/*/package.blood examples/*/package.blood))
+	@if command -v bandage >/dev/null; then bandage; else echo "skipped: bandage is not installed"; fi
 
 .PHONY: test-graph
 test-graph:
