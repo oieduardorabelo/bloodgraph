@@ -15,40 +15,39 @@ test-graph:
 	$(BLOOD) lint pkg/blood_graph
 	$(BLOOD) test pkg/blood_graph
 
-.PHONY: crash-test
-crash-test:
+EXAMPLES := agent refund wordcount
+
+# Blood can stop a build when another one starts, so all builds share one job.
+.PHONY: build
+build:
 	mkdir -p bin
 	$(BLOOD) build crash_test.main -o ./bin/crash-test
+	for x in $(EXAMPLES); do $(BLOOD) build $$x.main -o ./bin/$$x || exit 1; done
 
 # Kill a durable program at random moments on the real disk, then let several processes race on one run.
 .PHONY: test-crash
-test-crash: crash-test
+test-crash: build
 	./bin/crash-test kill file 5
 	./bin/crash-test kill sqlite 5
 	./bin/crash-test race file 5
 	./bin/crash-test race sqlite 5
 
-EXAMPLES := agent refund wordcount
-
 # Draw the graph of each example again after a change.
 .PHONY: graphs $(EXAMPLES:%=graph-%)
 graphs: $(EXAMPLES:%=graph-%)
-$(EXAMPLES:%=graph-%): graph-%: build-%
+$(EXAMPLES:%=graph-%): graph-%: build
 	./bin/$* graph > ./bin/$*.svg
 	mv ./bin/$*.svg examples/$*/graph.svg
 
 # The saved graphs must be the current ones.
-.PHONY: test-graphs $(EXAMPLES:%=build-%)
-test-graphs: $(EXAMPLES:%=build-%)
+.PHONY: test-graphs
+test-graphs: build
 	for x in $(EXAMPLES); do ./bin/$$x graph > ./bin/$$x.svg && cmp ./bin/$$x.svg examples/$$x/graph.svg || exit 1; done
-$(EXAMPLES:%=build-%): build-%:
-	mkdir -p bin
-	$(BLOOD) build $*.main -o ./bin/$*
 
 # Restart a program that hangs, and give up on a step that always hangs.
 .PHONY: test-watch watch-file watch-sqlite
 test-watch: watch-file watch-sqlite
-watch-file watch-sqlite: watch-%: crash-test
+watch-file watch-sqlite: watch-%: build
 	./bin/crash-test watch $*
 
 # Random workflows with failing saves, crashes and restarts, on every saver.
