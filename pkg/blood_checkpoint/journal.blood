@@ -5,8 +5,8 @@ pub struct TaskResult {
     pub payload: Payload,
 }
 
-/// The last failed try of a task. `count` is how many tries failed. It can be too low when a process was killed, and too
-/// high when two processes work on one run.
+/// The last failed try of a task. `count` is how many tries failed. It can be too low when a process was killed. When two
+/// processes work on one run it can be too high, and a reason can get lost.
 @derive(Eq, std.Json)
 pub struct Failure {
     pub task: str,
@@ -49,7 +49,7 @@ pub shareable service TaskJournal {
     fn completed(key: Key, parent: Revision) -> Vec<TaskResult> fails { Error };
     /// The first result of a task wins. Returns the one that stands.
     fn record(key: Key, parent: Revision, task: str, payload: Payload) -> Payload fails { Error };
-    /// Count a failed try once per `attempt`. A repeat can only add a reason. Drops the failures of older parents.
+    /// Count a failed try. A repeat of the last `attempt` does not count and can only add a reason. Drops the failures of older parents.
     fn note_failure(key: Key, parent: Revision, task: str, attempt: str, reason: Option<str>) fails { Error };
     /// One per task that failed, in no fixed order. A task with a result can still have one.
     fn failures(key: Key, parent: Revision) -> Vec<Failure> fails { Error };

@@ -8,7 +8,7 @@ namespace blood_runner
 priv fn stay(w: Workflow<Leg>, t: Ticket<Leg>, s: Trip) -> Done<str> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error, Error } {
     let hotel = s.stops[t.index].clone()
     let asked = if hotel == "Bonn" { Asked<Choice>.Answered(Choice { nights: 1 }) } else { w.ask<Leg, Offer, Choice>(t, "nights", Offer { hotel: hotel.clone() })? }
-    if asked is .Answered(c) && c.nights == 0 { asked = w.ask_again<Leg, Offer, Choice>(t, "nights", Offer { hotel: hotel.clone(), hint: "at least one" })? }
+    while asked is .Answered(c) && c.nights == 0 { asked = w.ask_again<Leg, Offer, Choice>(t, "nights", c, Offer { hotel: hotel.clone(), hint: "at least one" })? }
     match asked {
         .Open(pause) => t.wait([pause.clone()]),
         .Answered(c) => w.record(t, [blood_graph.Write { field: "booked", value: "$hotel ${c.nights}" }]),
@@ -252,7 +252,7 @@ test "when two processes ask or answer, the first one counts" {
 
 priv fn ask_error(w: Workflow<Solo>, t: Ticket<Solo>, again: bool) -> Option<Refused> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
     try {
-        let _ = if again { w.ask_again<Solo, Offer, Choice>(t, "booking", Offer { hotel: "Rome" })? } else { w.ask<Solo, Offer, Choice>(t, "booking", Offer { hotel: "Rome" })? }
+        let _ = if again { w.ask_again<Solo, Offer, Choice>(t, "booking", Choice { nights: 0 }, Offer { hotel: "Rome" })? } else { w.ask<Solo, Offer, Choice>(t, "booking", Offer { hotel: "Rome" })? }
         .None
     } catch {
         Error.WrongMode => .Some(.Mode),
@@ -288,5 +288,57 @@ test "a question does not mix with child graphs, other workflows or runs in memo
             } catch { _ => fail Error.Missing }
         }?
         assert refused == [Option.Some(Refused.Mode), Option.Some(Refused.Workflow), Option.Some(Refused.Missing), Option.Some(Refused.Incompatible)]
+    }
+}
+
+/// Asks in the single node of `solo`, or asks again after the answer `wrong`. Returns the nights, or `.None` while the question is open.
+priv fn nights_now(w: Workflow<Solo>, mut r: Run<Trip>, wrong: Option<u64>) -> Option<u64> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+    let found = Option<u64>.None
+    let _ = w.run<Solo, Trip, Error>(mut r) { t, s =>
+        let asked = try {
+            if wrong is .Some(n) { w.ask_again<Solo, Offer, Choice>(t, "nights", Choice { nights: n }, Offer { hotel: "Rome" })? } else { w.ask<Solo, Offer, Choice>(t, "nights", Offer { hotel: "Rome" })? }
+        } catch { _ => fail Error.Missing }
+        if asked is .Answered(c) { found = .Some(c.nights) }
+        // A result of a single node must not hide its question.
+        let done = w.record<Solo, u64>(t, [])
+        if done.unsaved != Option.Some(blood_checkpoint.Error.Incompatible) { fail Error.WrongMode }
+        (s.clone(), .Stop)
+    }?
+    found
+}
+
+test "a late process does not throw away a newer answer" {
+    let w = solo()?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Trip { stops: [] })
+        assert nights_now(w, mut r, .None)? is .None
+        w.reply<Solo, Offer, Choice>(open_questions(thread("t"))?[0], Choice { nights: 0 })?
+        assert nights_now(w, mut r, .None)? == Option.Some(0) && nights_now(w, mut r, .Some(0))? is .None
+        w.reply<Solo, Offer, Choice>(open_questions(thread("t"))?[0], Choice { nights: 2 })?
+        // This process still thinks that the answer is 0.
+        let late = w.resume<Solo, Trip>(thread("t"), "b") { _ => true }?
+        assert nights_now(w, mut late, .Some(0))? == Option.Some(2) && open_questions(thread("t"))?.len() == 0
+        assert nights_now(w, mut late, .Some(2))? is .None && open_questions(thread("t"))?.len() == 1
+    }
+}
+
+test "a question that is open and answered at once is damaged" {
+    let w = solo()?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Trip { stops: [] })
+        let _ = nights_now(w, mut r, .None)?
+        let q = open_questions(thread("t"))?[0].clone()
+        let .Some(head) = blood_checkpoint.Checkpointer.latest(q.key)? else { fail Error.Missing }
+        let both = Inquiry<Offer, Choice> { pause: .Some(q.pause.clone()), question: Offer { hotel: "Rome" }, answer: .Some(Choice { nights: 1 }) }
+        let _ = blood_checkpoint.Checkpointer.commit(q.key, .At(head.revision), "bad", inquiries(w).encode(both)?)?
+        let shown = try {
+            let _ = w.question<Solo, Offer, Choice>(q)?
+            false
+        } catch { blood_checkpoint.Error.Corrupt => true, _ => ? }
+        let answered = try {
+            w.reply<Solo, Offer, Choice>(q, Choice { nights: 3 })?
+            false
+        } catch { blood_checkpoint.Error.Corrupt => true, _ => ? }
+        assert shown && answered
     }
 }

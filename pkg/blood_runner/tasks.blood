@@ -2,13 +2,14 @@ namespace blood_runner
 
 /// - `Open`: no saved result. It runs now, its result was not saved, or nobody started it.
 /// - `Saved`: its result waits for the join. `Workflow.open` still checks its content.
-/// - `Waiting`: it has no saved result, and child graphs below it ask.
+/// - `Waiting`: it has no saved result, and it or a child graph below it asks.
 /// - `Failed`: its last try failed. The next one can already run. `reason` comes from `Ticket.explain`. A killed
-///   process leaves no failure, and two processes on one run can count one too often.
+///   process leaves no failure, and when two processes work on one run, the count can be too high and a reason can get lost.
 @derive(Eq)
 pub enum TaskState { Open, Saved, Waiting(Vec<Question>), Failed { count: u64, at: std.time.Timestamp, reason: Option<str> } }
 
-/// `key` is the run of the child graph. It can be a child of a child.
+/// `key` is where the question is saved: a child graph with an open pause, also a child of a child, or a question from
+/// `ask`. Only the first kind works with `look`.
 @derive(Eq)
 pub struct Question {
     pub key: blood_checkpoint.Key,

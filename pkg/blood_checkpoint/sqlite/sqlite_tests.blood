@@ -216,26 +216,76 @@ test "a record saved without history leaves the older ones alone" {
     }
 }
 
+// One kind of loss per test, because all together are slow.
+
 test "the SQLite saver survives a power loss while it saves" {
     provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .Latest }) } {
-        blood_checkpoint.check_power_loss(.Save, .Latest, 3)?
+        blood_checkpoint.check_power_loss(.Save, .Latest, [.Power], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a read and a power loss while it saves" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .Latest }) } {
+        blood_checkpoint.check_power_loss(.Save, .Latest, [.Read], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a repeat and a power loss while it saves" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .Latest }) } {
+        blood_checkpoint.check_power_loss(.Save, .Latest, [.Repeat], 3)?
     }
 }
 
 test "the SQLite saver survives a power loss while it saves with history" {
     provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .All }) } {
-        blood_checkpoint.check_power_loss(.Save, .All, 3)?
+        blood_checkpoint.check_power_loss(.Save, .All, [.Power], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a read and a power loss while it saves with history" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .All }) } {
+        blood_checkpoint.check_power_loss(.Save, .All, [.Read], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a repeat and a power loss while it saves with history" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .All }) } {
+        blood_checkpoint.check_power_loss(.Save, .All, [.Repeat], 3)?
     }
 }
 
 test "the SQLite saver survives a power loss while it deletes" {
     provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .Latest }) } {
-        blood_checkpoint.check_power_loss(.Delete, .Latest, 3)?
+        blood_checkpoint.check_power_loss(.Delete, .Latest, [.Power], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a read and a power loss while it deletes" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .Latest }) } {
+        blood_checkpoint.check_power_loss(.Delete, .Latest, [.Read], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a repeat and a power loss while it deletes" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .Latest }) } {
+        blood_checkpoint.check_power_loss(.Delete, .Latest, [.Repeat], 3)?
     }
 }
 
 test "the SQLite saver survives a power loss while it deletes with history" {
     provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .All }) } {
-        blood_checkpoint.check_power_loss(.Delete, .All, 3)?
+        blood_checkpoint.check_power_loss(.Delete, .All, [.Power], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a read and a power loss while it deletes with history" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .All }) } {
+        blood_checkpoint.check_power_loss(.Delete, .All, [.Read], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a repeat and a power loss while it deletes with history" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .All }) } {
+        blood_checkpoint.check_power_loss(.Delete, .All, [.Repeat], 3)?
     }
 }

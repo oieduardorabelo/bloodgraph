@@ -168,6 +168,8 @@ priv fn attempt(w: blood_runner.Workflow<Stage>, c: blood_runner.Workflow<Part>,
     let done = try {
         if t.index == 0 && is_first_try(w, t, folder)? {
             t.explain(TRIAL)
+            // The same key twice means that the note got lost.
+            append("$folder/trials", t.key)?
             fail Setback.Trial
         }
         work(w, c, t, folder)?

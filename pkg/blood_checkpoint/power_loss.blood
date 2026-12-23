@@ -171,7 +171,7 @@ priv fn repeat_stays(retention: Retention, steps: Vec<(Step, State)>, done: u64,
 /// What happens after the cut. `Read` and `Repeat`: only the process dies. Another one reads or repeats the open step,
 /// and then the power goes.
 @derive(Copy)
-priv enum Loss { Power, Read, Repeat }
+pub enum Loss { Power, Read, Repeat }
 
 priv fn survives(loss: Loss, at: u64, retention: Retention, steps: Vec<(Step, State)>, done: u64, seed: u64) -> bool needs { Checkpointer, TaskJournal, History, std.sim.Disk } fails { Error } {
     match loss {
@@ -183,8 +183,8 @@ priv fn survives(loss: Loss, at: u64, retention: Retention, steps: Vec<(Step, St
 
 /// For savers on a disk. Run it over `std.sim.SimDisk` and `std.sys.SimFs`. It stops the script before every write, flush
 /// and rename. A confirmed step must stay. An open one is there or not, only `remove` can be half done. Each seed decides
-/// which unflushed names and bytes survive.
-pub fn check_power_loss(script: PowerScript, retention: Retention, seeds: u64) needs { Checkpointer, TaskJournal, History, std.sim.Disk, std.test.Asserts } fails { std.sys.IoError } {
+/// which unflushed names and bytes survive. Test all of `Loss`, in one test or in several that run at the same time.
+pub fn check_power_loss(script: PowerScript, retention: Retention, losses: Vec<Loss>, seeds: u64) needs { Checkpointer, TaskJournal, History, std.sim.Disk, std.test.Asserts } fails { std.sys.IoError } {
     let steps = steps_of(script, retention)
     let _ = std.sim.Disk.run(.Cut { at: 0, before: true })?
     std.r#test.assert_msg(confirmed(steps) == steps.len(), "the script runs without a power loss")
@@ -192,7 +192,7 @@ pub fn check_power_loss(script: PowerScript, retention: Retention, seeds: u64) n
     // The last round stops after the script.
     for at in 1..=edges + 1 {
         for seed in 0..seeds {
-            for loss in [Loss.Power, .Read, .Repeat] {
+            for loss in losses {
                 let _ = std.sim.Disk.run(.Reset)?
                 let _ = std.sim.Disk.run(.Cut { at, before: true })?
                 let done = confirmed(steps)

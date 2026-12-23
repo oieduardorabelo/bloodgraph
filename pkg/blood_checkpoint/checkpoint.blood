@@ -78,11 +78,14 @@ pub shareable service Checkpointer {
 /// Delete a thread with its child graphs, history and task results. Stop its runs first, because an active
 /// writer can save again. Repeat it after a failure.
 pub fn delete_thread(thread: str) needs { Checkpointer, TaskJournal } fails { Error } {
-    for key in Checkpointer.keys(thread)? { delete_key(key)? }
+    delete_keys(Checkpointer.keys(thread)?)?
 }
 
-/// Like `delete_thread`, but only this run and not its child graphs.
-pub fn delete_key(key: Key) needs { Checkpointer, TaskJournal } fails { Error } {
+/// Deletes only these runs. A child graph that stays would give its memory to a new run with the key of its parent, so
+/// also name the children.
+pub fn delete_keys(keys: Vec<Key>) needs { Checkpointer, TaskJournal } fails { Error } { for key in keys { delete_one(key)? } }
+
+priv fn delete_one(key: Key) needs { Checkpointer, TaskJournal } fails { Error } {
     let .Some(r) = Checkpointer.latest(key)? else { return }
     TaskJournal.forget(key, Revision { number: r.revision.number + 1 })?
     Checkpointer.remove(key, r.revision)?

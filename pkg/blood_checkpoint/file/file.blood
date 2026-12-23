@@ -460,7 +460,8 @@ priv fn note_in(dir: str, max_bytes: u64, key: blood_checkpoint.Key, parent: blo
     let name = work_file(FAIL, parent.number, task)
     let last = read_failure(dir, name, key, parent, max_bytes)?
     let .Some(failure) = blood_checkpoint.next_failure(last, task, attempt, reason, std.sys.Clock.wall()) else {
-        flush(dir)?
+        // The first try may have stopped before the cleanup.
+        delete_files(dir, older_in(dir, FAIL, parent)?)?
         return
     }
     let payload = failure.to_payload()

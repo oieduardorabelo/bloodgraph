@@ -14,6 +14,8 @@ pub struct Ticket<T> {
     step: str,
     /// This try. A failure counts once per try.
     attempt: str,
+    /// Only a parallel step uses saved results.
+    parallel: bool,
     parent: Option<Parent>,
 }
 
@@ -68,7 +70,7 @@ priv fn new_ticket<T: std.Clone, S>(w: Workflow<T>, r: Run<S>, id: blood_graph.N
     }
     let task = task_name(id.name(), index)
     parts.push(task.clone())
-    Ticket { tag: w.graph.tag(id)?, node: id.name(), index, task, key: std.json.encode(parts), steps_left: cursor.remaining() - cost, step, attempt: new_attempt(step), parent }
+    Ticket { tag: w.graph.tag(id)?, node: id.name(), index, task, key: std.json.encode(parts), steps_left: cursor.remaining() - cost, step, attempt: new_attempt(step), parallel: cursor.ready()? is .Tasks(_), parent }
 }
 
 priv fn task_name(node: str, index: u64) -> str { "$node/$index" }

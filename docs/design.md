@@ -12,7 +12,8 @@ How BloodGraph works and what it promises. To use it, start with the [guide](gui
 3. In a durable run each execution has one key, `Ticket.key`. It is the same after a restart, and no other execution has it.
 4. Two processes cannot both save the next step of a run. The second one gets `Conflict`.
 5. Damaged data, or data of another graph or version, is refused. It is never read as missing.
-   One case cannot be seen: when the folder of a run, or the only file in it, is gone, the file saver takes the run as new.
+   Two cases cannot be seen. When the folder of a run, or the only file in it, is gone, the file saver takes the run as new.
+   When the place of a saved task result is damaged, such as its file name or its row key, the task runs again with the same key.
 
 An effect can still run twice: when the process dies after the effect and before the save. The service that gets the effect
 must use the key to ignore the repeat.

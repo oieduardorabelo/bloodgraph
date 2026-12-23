@@ -40,13 +40,14 @@ pub fn Workflow.ask<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Work
     inquiries(w).decode<Inquiry<Q, A>>(record.payload)?.asked()?
 }
 
-/// After an answer that does not fit: ask the same person again, for example with a hint in the data. The new question
-/// has a new ID, so a late answer to the old one is refused.
-pub fn Workflow.ask_again<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, question: Q) -> Asked<A> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+/// After the answer `wrong`: ask the same person again, for example with a hint in the data. The new question has a new
+/// ID, so a late answer to the old one is refused. When another process asked again first and has a newer answer, you
+/// get that one. So check each answer, in a loop.
+pub fn Workflow.ask_again<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, wrong: A, question: Q) -> Asked<A> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
     let key = w.question_key(t, name)?
     let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
     let now = inquiries(w).decode<Inquiry<Q, A>>(record.payload)?.asked()?
-    if now is .Open(_) { return now }
+    if !(now is .Answered(a) && std.json.encode(a) == std.json.encode(wrong)) { return now }
     w.put_question<T, Q, A>(t, name, .At(record.revision), question)?
 }
 
@@ -71,9 +72,10 @@ priv fn Workflow.put_question<T, Q: std.Json + std.Clone, A: std.Json + std.Clon
 
 /// The data of an open question from `open_questions`, to show it. `w` is the workflow that asked, which can be a child
 /// graph. A plain `Reply.Pause` has no data and fails with `Incompatible`.
-pub fn Workflow.question<T, Q: std.Json + std.Clone, A: std.Json>(w: Workflow<T>, q: Question) -> Q needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+pub fn Workflow.question<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, q: Question) -> Q needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
     let .Some(record) = blood_checkpoint.Checkpointer.latest(q.key)? else { fail Error.Missing }
     let saved = inquiries(w).decode<Inquiry<Q, A>>(record.payload)?
+    let _ = saved.asked()?
     if saved.pause != Option.Some(q.pause.clone()) { fail Error.WrongPause }
     saved.question.clone()
 }
@@ -85,6 +87,7 @@ pub fn Workflow.reply<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Wo
     let .Some(record) = blood_checkpoint.Checkpointer.latest(q.key)? else { fail Error.Missing }
     let codec = inquiries(w)
     let saved = codec.decode<Inquiry<Q, A>>(record.payload)?
+    let _ = saved.asked()?
     let payload = codec.encode(Inquiry<Q, A> { pause: .None, question: saved.question.clone(), answer: .Some(answer.clone()) })?
     // Fits only an answer to this one question.
     let write_id = "reply/${q.pause.id}"

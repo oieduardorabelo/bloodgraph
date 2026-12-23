@@ -58,13 +58,9 @@ pub fn prune_children(key: blood_checkpoint.Key) -> u64 needs { blood_checkpoint
         if blood_checkpoint.Checkpointer.latest(k)? is .Some(r) { heads.insert(k.clone(), r.revision.number) }
     }
     if heads.get_cloned(key) is .None { fail Error.Missing }
-    let deleted: u64 = 0
-    for k in keys {
-        if !starts_with(k.scope, key.scope) || !is_over(heads, key, k) { continue }
-        blood_checkpoint.delete_key(k)?
-        deleted += 1
-    }
-    deleted
+    let old = [k.clone() for k in keys if starts_with(k.scope, key.scope) && is_over(heads, key, k)]
+    blood_checkpoint.delete_keys(old)?
+    old.len()
 }
 
 /// Looks at each parent between `top` and `child`. A parent without a head was deleted before.

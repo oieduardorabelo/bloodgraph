@@ -72,6 +72,11 @@ priv fn survive(program: str, saver: str, folder: str, run: u64, keys: Vec<str>)
     let effects = effects_in(folder)?
     if effects.len() - before >= keys.len() { fail Broken { reason: "the last attempt started over" } }
     // Nobody else works on this run, so each failed try counts once and keeps its reason.
+    let trials = lines_of("$folder/trials")?
+    let once = trials.clone()
+    once.sort()
+    once.dedup()
+    if once.len() != trials.len() { fail Broken { reason: "a failure note got lost" } }
     let notes = lines_of("$folder/notes")?
     if notes.len() < ROUNDS { fail Broken { reason: "a failure note is missing" } }
     for note in notes { if note != "1 $TRIAL" { fail Broken { reason: "wrong failure note: $note" } } }

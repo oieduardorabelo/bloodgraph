@@ -21,6 +21,8 @@ pub fn Ticket.wait<T, U>(t: Ticket<T>, pauses: Vec<Pause>) -> Done<U> {
 
 priv fn Workflow.save_task<T, U: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, writes: Vec<blood_graph.Write<U>>) -> Vec<blood_graph.Write<U>> needs { blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
     let .Some(p) = t.parent.clone() else { fail blood_checkpoint.Error.Disabled }
+    // A result of a single node would never be used, and it would hide the open questions of the node.
+    if !t.parallel { fail blood_checkpoint.Error.Incompatible }
     // Another workflow would save bytes that the owner of this task cannot read or replace.
     if p.identity != w.codec.identity { fail blood_checkpoint.Error.Incompatible }
     // A saved mistake would come back after every restart. The join reports it.
@@ -35,7 +37,7 @@ priv fn Workflow.save_task<T, U: std.Json + std.Clone>(w: Workflow<T>, t: Ticket
 }
 
 /// Save the result now, on the thread that did the work. If another process was first, its result
-/// counts. If the save fails, this result still counts here and the observer gets `SaveFailed`.
+/// counts. Only for tasks of a parallel step. If the save fails, this result still counts here and the observer gets `SaveFailed`.
 pub fn Workflow.record<T, U: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, move writes: Vec<blood_graph.Write<U>>) -> Done<U> needs { blood_checkpoint.TaskJournal } {
     let saved = try w.save_task<T, U>(t, writes)
     match move saved {

@@ -73,7 +73,8 @@ workflow again. In a batch that still runs, call `wake` first.
 
 - The step runs again from its start, so do no effects before `ask`.
 - One step can ask several questions. Give each its own name, also different from the names of its child graphs.
-- The step checks the answer. When it does not fit, `ask_again` puts a new question with new data.
+- The step checks the answer. While it does not fit, `ask_again` takes the wrong answer and puts a new question with new data.
+  Use a loop, because another process may have a newer answer already.
 - The first answer counts. After a failed save repeat `reply`: the same answer again changes nothing.
 - Use `.Pause` when a name is enough and the answer belongs in the state.
 
@@ -150,7 +151,7 @@ a worker. Then run the parent again with a handler that answers the child. For a
   `recall` you can go on from an old save at another node.
 - **Go back to a step:** walk over `History.list`, `recall` each revision, stop where `next` is your node, and `fork` there.
   See `before_node` in [history_tests.blood](../pkg/blood_runner/history_tests.blood). The snapshot also has the state and the
-  save time. `recall` fails on a revision that an older workflow version saved.
+  save time. `recall` fails on a revision with a route or a codec that does not fit this workflow.
 - **Ask a question again:** fork where `next` is `Paused`, or from an older save. The newest save before the node can
   already hold the answer. A fork from there does not ask, so an old approval would count for whatever you change in `update`.
 - **Long chats:** each save holds the whole state, and above `max_bytes` it fails with `PayloadTooLarge`. Let a node replace old

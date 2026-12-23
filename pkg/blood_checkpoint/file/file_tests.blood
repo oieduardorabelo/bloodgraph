@@ -168,6 +168,21 @@ test "the file saver counts failures, and a copied note is refused" {
     }
 }
 
+test "a repeated failure note finishes the cleanup of the first try" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{}) } {
+        let one = blood_checkpoint.Revision { number: 1 }
+        let two = blood_checkpoint.Revision { number: 2 }
+        blood_checkpoint.TaskJournal.note_failure(key("n"), one, "a", "try 1", .None)?
+        let old = "${folder("/saves", key("n"))}/${work_file(FAIL, 1, "a")}"
+        let bytes = std.sys.Fs.read(old)?
+        blood_checkpoint.TaskJournal.note_failure(key("n"), two, "a", "try 2", .None)?
+        // As if the process died before the cleanup.
+        std.sys.Fs.write(old, bytes)?
+        blood_checkpoint.TaskJournal.note_failure(key("n"), two, "a", "try 2", .None)?
+        assert !std.sys.Fs.exists(old)? && blood_checkpoint.TaskJournal.failures(key("n"), two)?.len() == 1
+    }
+}
+
 test "all records are kept and follow the history contract" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{ retention: .All }) } {
         blood_checkpoint.check_saver()?
@@ -263,24 +278,24 @@ test "a record saved without history leaves the older ones alone" {
 
 test "the file saver survives a power loss while it saves" {
     provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .Latest }) } {
-        blood_checkpoint.check_power_loss(.Save, .Latest, 16)?
+        blood_checkpoint.check_power_loss(.Save, .Latest, [.Power, .Read, .Repeat], 16)?
     }
 }
 
 test "the file saver survives a power loss while it saves with history" {
     provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .All }) } {
-        blood_checkpoint.check_power_loss(.Save, .All, 16)?
+        blood_checkpoint.check_power_loss(.Save, .All, [.Power, .Read, .Repeat], 16)?
     }
 }
 
 test "the file saver survives a power loss while it deletes" {
     provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .Latest }) } {
-        blood_checkpoint.check_power_loss(.Delete, .Latest, 16)?
+        blood_checkpoint.check_power_loss(.Delete, .Latest, [.Power, .Read, .Repeat], 16)?
     }
 }
 
 test "the file saver survives a power loss while it deletes with history" {
     provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .All }) } {
-        blood_checkpoint.check_power_loss(.Delete, .All, 16)?
+        blood_checkpoint.check_power_loss(.Delete, .All, [.Power, .Read, .Repeat], 16)?
     }
 }

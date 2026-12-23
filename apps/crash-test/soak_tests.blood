@@ -231,7 +231,7 @@ priv fn asks_with_data(seg: u64) -> bool { seg % 2 == 1 }
 priv fn ask_data(w: blood_runner.Workflow<Spot>, t: blood_runner.Ticket<Spot>, value: u64) -> KidEnd needs { blood_checkpoint.Checkpointer } fails { Boom } {
     try {
         let asked = w.ask<Spot, u64, u64>(t, "data", value)?
-        if asked is .Answered(n) && n != RIGHT { asked = w.ask_again<Spot, u64, u64>(t, "data", value + n)? }
+        while asked is .Answered(n) && n != RIGHT { asked = w.ask_again<Spot, u64, u64>(t, "data", n, value + n)? }
         match asked {
             .Open(p) => .Asks(p.clone()),
             .Answered(n) => .Value(n),
