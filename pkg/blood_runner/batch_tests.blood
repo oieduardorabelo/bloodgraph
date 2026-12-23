@@ -270,7 +270,7 @@ test "a join saves state and route together" {
     // Commits: start, plan, join, report.
     let w = survey(5, .Single)?
     for fault in [blood_checkpoint.Fault.BeforeCommit, blood_checkpoint.Fault.LostAcknowledgement] {
-        provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.Checkpointer.Faulty(fault, 3), blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.Checkpointer.Faulty(fault, 3), blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
             let r = w.start(thread("s"), "a", Survey {})
             assert saved(w, mut r)? == Status.Tasks
             let b = w.open<Region, Survey, Update>(r)?

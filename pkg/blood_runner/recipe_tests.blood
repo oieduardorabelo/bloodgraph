@@ -94,7 +94,7 @@ priv fn drive_until(w: Workflow<Count>, mut r: Run<Counter>, stop: std.sync.Atom
 
 test "a graceful stop finishes the current step and another process continues" {
     let w = counter(8)?
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         let stop = std.sync.Atomic.new(false)
         let calls: u64 = 0
         let r = w.start(thread("t"), "a", Counter { target: 2 })
@@ -210,7 +210,7 @@ priv fn stream(channel: std.sync.Channel<Chunk>) -> str needs { blood_checkpoint
 }
 
 test "streamed text is a preview, and a new attempt replaces the old one" {
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         let channel = std.sync.Channel.new<Chunk>(16)
         let saved = stream(channel) ?? "failed"
         let chunks = std.sync.Channel.into_vec(move channel)
@@ -223,7 +223,7 @@ test "streamed text is a preview, and a new attempt replaces the old one" {
 }
 
 test "a full screen loses chunks and does not change the run" {
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         let channel = std.sync.Channel.new<Chunk>(1)
         let saved = stream(channel) ?? "failed"
         let chunks = std.sync.Channel.into_vec(move channel)

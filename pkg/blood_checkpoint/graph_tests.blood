@@ -120,7 +120,7 @@ test "an ephemeral run needs no saver" {
 
 test "a run saved in memory resumes after every step" {
     let app = counting()?
-    provide { Checkpointer.Memory } {
+    provide { std.sys.Clock.Fixed, Checkpointer.Memory } {
         let run = create(app, "a")?
         let calls: u64 = 0
         while advance(app, run.id, run.saved, mut calls)? is .Some(c) {
@@ -145,7 +145,7 @@ test "a disabled saver stops a durable run before its first handler" {
 
 test "a failed save publishes nothing and keeps the last checkpoint" {
     let app = counting()?
-    provide { Checkpointer.Memory, Checkpointer.Faulty(.BeforeCommit, 2) } {
+    provide { std.sys.Clock.Fixed, Checkpointer.Memory, Checkpointer.Faulty(.BeforeCommit, 2) } {
         let run = create(app, "a")?
         let created = run.head
         let calls: u64 = 0
@@ -162,7 +162,7 @@ test "a failed save publishes nothing and keeps the last checkpoint" {
 
 test "a lost acknowledgement is settled without running the handler again" {
     let app = counting()?
-    provide { Checkpointer.Memory, Checkpointer.Faulty(.LostAcknowledgement, 2) } {
+    provide { std.sys.Clock.Fixed, Checkpointer.Memory, Checkpointer.Faulty(.LostAcknowledgement, 2) } {
         let run = create(app, "a")?
         let calls: u64 = 0
         let c = first_step(app, run, mut calls)?
@@ -176,7 +176,7 @@ test "a lost acknowledgement is settled without running the handler again" {
 
 test "a stale run stops at its commit even with identical work" {
     let app = counting()?
-    provide { Checkpointer.Memory } {
+    provide { std.sys.Clock.Fixed, Checkpointer.Memory } {
         let run = create(app, "a")?
         let stale = reload(app, "b")?
         let calls: u64 = 0
@@ -189,62 +189,65 @@ test "a stale run stops at its commit even with identical work" {
     }
 }
 
-priv fn resume_error(app: blood_graph.Linked<Task>, payload: Payload) -> Option<Error> needs { std.test.Asserts } fails { Error } {
-    provide { Checkpointer.Memory } {
-        let revision = Checkpointer.commit(thread(), .Missing, "seed", payload)?
-        let error: Option<Error> = try {
-            let _ = reload(app, "b")?
-            .None
-        } catch { e => .Some(e) }
-        let .Some(r) = Checkpointer.latest(thread())? else { fail Error.Unavailable }
-        assert r.revision == revision && r.payload == payload
-        error
-    }
+priv fn resume_error(app: blood_graph.Linked<Task>, payload: Payload) -> Option<Error> needs { Checkpointer, std.test.Asserts } fails { Error } {
+    let revision = Checkpointer.commit(thread(), .Missing, "seed", payload)?
+    let error: Option<Error> = try {
+        let _ = reload(app, "b")?
+        .None
+    } catch { e => .Some(e) }
+    let .Some(r) = Checkpointer.latest(thread())? else { fail Error.Unavailable }
+    assert r.revision == revision && r.payload == payload
+    Checkpointer.remove(thread(), revision)?
+    error
 }
 
 test "resume refuses state that does not fit its route" {
-    let app = counting()?
-    let calls: u64 = 0
-    let .Some(good) = advance(app, "a", initial(app), mut calls)? else { fail Error.Unavailable }
-    assert resume_error(app, codec().encode(good.state)?)? is .None
+    provide { std.sys.Clock.Fixed, Checkpointer.Memory } {
+        let app = counting()?
+        let calls: u64 = 0
+        let .Some(good) = advance(app, "a", initial(app), mut calls)? else { fail Error.Unavailable }
+        assert resume_error(app, codec().encode(good.state)?)? is .None
 
-    let wrong_count = good.state.clone()
-    wrong_count.count = 7
-    assert resume_error(app, codec().encode(wrong_count)?)? == Option.Some(Error.Corrupt)
+        let wrong_count = good.state.clone()
+        wrong_count.count = 7
+        assert resume_error(app, codec().encode(wrong_count)?)? == Option.Some(Error.Corrupt)
 
-    let wrong_route = good.state.clone()
-    wrong_route.position.outcomes.push(blood_graph.Outcome.Branch("sideways"))
-    assert resume_error(app, codec().encode(wrong_route)?)? == Option.Some(Error.Corrupt)
+        let wrong_route = good.state.clone()
+        wrong_route.position.outcomes.push(blood_graph.Outcome.Branch("sideways"))
+        assert resume_error(app, codec().encode(wrong_route)?)? == Option.Some(Error.Corrupt)
 
-    let more_budget = good.state.clone()
-    more_budget.position.limit = LIMIT + 1
-    assert resume_error(app, codec().encode(more_budget)?)? == Option.Some(Error.Incompatible)
+        let more_budget = good.state.clone()
+        more_budget.position.limit = LIMIT + 1
+        assert resume_error(app, codec().encode(more_budget)?)? == Option.Some(Error.Incompatible)
 
-    // "done" at count 1 is a legal route, but the policy never takes it.
-    let early_exit = good.state.clone()
-    early_exit.position.outcomes.push(blood_graph.Outcome.Branch("done"))
-    assert resume_error(app, codec().encode(early_exit)?)? == Option.Some(Error.Corrupt)
+        // "done" at count 1 is a legal route, but the policy never takes it.
+        let early_exit = good.state.clone()
+        early_exit.position.outcomes.push(blood_graph.Outcome.Branch("done"))
+        assert resume_error(app, codec().encode(early_exit)?)? == Option.Some(Error.Corrupt)
+    }
 }
 
 test "resume refuses unreadable, oversized and foreign records" {
-    let app = counting()?
-    let state = initial(app)
-    let good = codec().encode(state)?
-    let broken = Payload { format: FORMAT.clone(), bytes: good.bytes.slice(0, good.bytes.len() - 1) }
-    assert resume_error(app, broken)? == Option.Some(Error.Corrupt)
-    let foreign = Payload { format: "other.v1", bytes: good.bytes.clone() }
-    assert resume_error(app, foreign)? == Option.Some(Error.Incompatible)
-    let old_policy = codec()
-    old_policy.identity.policy_version = 0
-    assert resume_error(app, old_policy.encode(state)?)? == Option.Some(Error.Incompatible)
-    let oversized = good.clone()
-    while oversized.bytes.len() <= codec().max_bytes { oversized.bytes.push(' ') }
-    assert resume_error(app, oversized)? == Option.Some(Error.PayloadTooLarge)
+    provide { std.sys.Clock.Fixed, Checkpointer.Memory } {
+        let app = counting()?
+        let state = initial(app)
+        let good = codec().encode(state)?
+        let broken = Payload { format: FORMAT.clone(), bytes: good.bytes.slice(0, good.bytes.len() - 1) }
+        assert resume_error(app, broken)? == Option.Some(Error.Corrupt)
+        let foreign = Payload { format: "other.v1", bytes: good.bytes.clone() }
+        assert resume_error(app, foreign)? == Option.Some(Error.Incompatible)
+        let old_policy = codec()
+        old_policy.identity.policy_version = 0
+        assert resume_error(app, old_policy.encode(state)?)? == Option.Some(Error.Incompatible)
+        let oversized = good.clone()
+        while oversized.bytes.len() <= codec().max_bytes { oversized.bytes.push(' ') }
+        assert resume_error(app, oversized)? == Option.Some(Error.PayloadTooLarge)
+    }
 }
 
 test "a finished run resumes without calling a handler" {
     let app = counting()?
-    provide { Checkpointer.Memory } {
+    provide { std.sys.Clock.Fixed, Checkpointer.Memory } {
         let run = create(app, "a")?
         let calls: u64 = 0
         while advance(app, run.id, run.saved, mut calls)? is .Some(c) { save(mut run, c)? }

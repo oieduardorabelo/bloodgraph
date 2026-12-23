@@ -4,11 +4,12 @@ The contract between a workflow and its saver. `caps: []`.
 
 | Service | Holds |
 |---|---|
-| `Checkpointer` | The latest state per key |
+| `Checkpointer` | The latest state per key, its save time, and the list of threads |
 | `TaskJournal` | Results of parallel tasks that wait for their join |
 | `History` | Old revisions, with `Retention.All` |
 
 - Layers for tests: `Checkpointer.Memory`, `History.Memory`, `TaskJournal.Memory`, and `Disabled` and `Faulty` layers.
+- The savers need a `std.sys.Clock` from your app, for the save time. Tests can use `std.sys.Clock.Fixed`.
 - `Codec` checks format, size, graph and versions before it reads a state.
 
 ## Choose a saver

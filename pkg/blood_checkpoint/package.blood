@@ -3,6 +3,6 @@ Package {
     name: "blood_checkpoint"
     version: "0.0.1"
     caps: []
-    test_caps: [.Scheduler]
+    test_caps: [.Clock, .Scheduler]
     test_deps: [Dep { name: "blood_graph", caps: [] }]
 }

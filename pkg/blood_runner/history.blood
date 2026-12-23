@@ -1,13 +1,5 @@
 namespace blood_runner
 
-/// Read an old revision. Nothing runs and nothing changes.
-pub fn Workflow.recall<T, S: std.Json>(w: Workflow<T>, key: blood_checkpoint.Key, revision: blood_checkpoint.Revision, consistent: |Progress<S>| -> bool from {}) -> Progress<S> needs { blood_checkpoint.History } fails { blood_checkpoint.Error, Error } {
-    let .Some(record) = blood_checkpoint.History.read(key, revision)? else { fail Error.Missing }
-    let saved = w.codec.decode<Progress<S>>(record.payload)?
-    let _ = check_progress(w, saved, consistent)?
-    saved
-}
-
 pub struct Origin {
     pub key: blood_checkpoint.Key,
     pub revision: blood_checkpoint.Revision,
@@ -17,7 +9,7 @@ pub struct Origin {
 /// `Conflict` when `key` is in use. An open pause gets a new ID. The fork has its own ticket keys, so effects
 /// after `from` happen again.
 pub fn Workflow.fork<T, S: std.Json + std.Clone>(w: Workflow<T>, from: Origin, key: blood_checkpoint.Key, id: str, update: |mut S| -> () from {}, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { blood_checkpoint.History } fails { blood_checkpoint.Error, Error } {
-    let next = w.recall<T, S>(from.key, from.revision) { _ => true }?
+    let next = w.recall<T, S>(from.key, from.revision) { _ => true }?.progress
     update(mut next.state)
     if next.pause.clone() is .Some(old) {
         let parts: Vec<str> = [key.thread.clone()]

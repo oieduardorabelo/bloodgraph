@@ -75,11 +75,20 @@ A handler can run many times before its child is done, so do no other effects in
 
 ## Long-lived runs
 
+- **List:** `blood_checkpoint.Checkpointer.threads()` names every run with the time of its last save. It reads every head,
+  so use it for a list or a cleanup, not in each step. One damaged head fails the whole list.
+- **Look:** `look` returns the state, the save time and what comes next: a pause, a node, tasks, the end, or no steps left.
+  It runs nothing. `refund list` uses both.
 - **New turn:** `again` starts a finished run over with new input and the full step limit. It keeps the state.
 - **New version:** `migrate` converts a run that another version saved. An unfinished parallel step starts again under new keys.
-- **History:** with `Retention.All`, `History.list` names old revisions, `recall` reads one and `prune` drops them.
+- **History:** with `Retention.All`, `History.list` names old revisions, `recall` looks at one and `prune` drops them.
 - **Fork:** `fork` starts a new run from an old revision. Its keys are new, so later effects happen again.
 - **Delete:** `blood_checkpoint.delete_thread` removes a run with its children, history and task results.
+
+To delete old runs, compare `saved_at` with your own limit, and check with `look` that the run is `Finished`. Make sure that
+nobody starts a new turn meanwhile, because `delete_thread` also deletes a run that just continued.
+
+`saved_at` comes from the clock of the machine that saved, so it can jump. The order of saves is the revision, never the time.
 
 Tests with full code: [turns and migration](../pkg/blood_runner/turn_tests.blood),
 [history and forks](../pkg/blood_runner/history_tests.blood).

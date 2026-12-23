@@ -23,7 +23,7 @@ priv fn reopen(w: Workflow<Region>, id: str) -> Run<Survey> needs { blood_checkp
 
 test "a restart runs only the tasks without a saved result" {
     let w = survey(5, .Single)?
-    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Recording } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Recording } {
         let asked = Vec<str>.new()
         let r = w.start(thread("s"), "a", Survey {})
         assert saved(w, mut r)? == Status.Tasks
@@ -51,7 +51,7 @@ test "a crash around the join repeats no task and joins once" {
     // Commit 3 is the join.
     let w = survey(5, .Single)?
     for fault in [blood_checkpoint.Fault.BeforeCommit, blood_checkpoint.Fault.LostAcknowledgement] {
-        provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.Checkpointer.Faulty(fault, 3), blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.Checkpointer.Faulty(fault, 3), blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
             let asked = Vec<str>.new()
             let r = w.start(thread("s"), "a", Survey {})
             let _ = saved(w, mut r)?
@@ -82,7 +82,7 @@ test "a crash around the join repeats no task and joins once" {
 
 test "a task that could not be saved still joins and says so" {
     let w = survey(5, .Single)?
-    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, blood_checkpoint.TaskJournal.Faulty(.BeforeCommit, 2), Recording } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, blood_checkpoint.TaskJournal.Faulty(.BeforeCommit, 2), Recording } {
         let asked = Vec<str>.new()
         let r = w.start(thread("s"), "a", Survey {})
         let _ = saved(w, mut r)?
@@ -101,7 +101,7 @@ test "a task that could not be saved still joins and says so" {
 
 test "two processes at one fan-out publish one join" {
     let w = survey(5, .Single)?
-    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let asked = Vec<str>.new()
         let first = w.start(thread("s"), "a", Survey {})
         let _ = saved(w, mut first)?
@@ -137,7 +137,7 @@ test "two processes at one fan-out publish one join" {
 
 test "a batch keeps the mode of its run" {
     let w = survey(5, .Single)?
-    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Disabled, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Disabled, Observer.Silent } {
         let r = w.start(thread("s"), "a", Survey {})
         let _ = saved(w, mut r)?
         let skipped = try {
@@ -169,7 +169,7 @@ test "a batch keeps the mode of its run" {
 
 test "a saved result for a task that does not exist is corrupt" {
     let w = survey(5, .Single)?
-    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start(thread("s"), "a", Survey {})
         let _ = saved(w, mut r)?
         let .Some(head) = blood_checkpoint.Checkpointer.latest(thread("s"))? else { fail Error.Missing }
@@ -187,7 +187,7 @@ test "a saved result for a task that does not exist is corrupt" {
 
 test "worker threads save their own results" {
     let w = survey(5, .Single)?
-    provide { std.tasks.PoolTasks, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start(thread("s"), "a", Survey {})
         let _ = saved(w, mut r)?
         let b = w.open<Region, Survey, Update>(r)?
@@ -206,7 +206,7 @@ priv fn recorded_ask(w: Workflow<Region>, t: Ticket<Region>, s: Survey) -> Done<
 
 test "a lost acknowledgement still joins the result that was saved first" {
     let w = survey(5, .Single)?
-    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory } {
         let r = provide { Observer.Silent } {
             let r = w.start(thread("s"), "a", Survey {})
             let _ = saved(w, mut r)?
@@ -230,7 +230,7 @@ test "a lost acknowledgement still joins the result that was saved first" {
 
 test "two threads with the same run ID do not share batches" {
     let w = survey(5, .Single)?
-    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let first = w.start(thread("s"), "a", Survey {})
         let second = w.start(thread("t"), "a", Survey {})
         let _ = saved(w, mut first)?
@@ -251,7 +251,7 @@ test "another workflow cannot save a result for a task it does not own" {
     let w = survey(5, .Single)?
     let other = survey(5, .Single)?
     other.codec.identity.graph = "other"
-    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start(thread("s"), "a", Survey {})
         let _ = saved(w, mut r)?
         let b = w.open<Region, Survey, Update>(r)?
@@ -266,7 +266,7 @@ test "another workflow cannot save a result for a task it does not own" {
 
 test "a wrong write is not saved, so a corrected worker can run again" {
     let w = survey(5, .Single)?
-    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start(thread("s"), "a", Survey {})
         let _ = saved(w, mut r)?
         let b = w.open<Region, Survey, Update>(r)?

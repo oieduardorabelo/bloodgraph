@@ -68,7 +68,7 @@ priv fn total(id: str, files: Vec<str>) -> u64 needs { blood_checkpoint.Checkpoi
     run.state().words
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.os.Errno } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.os.Errno } {
     let args = std.os.args()
     if args.len() < 2 {
         std.sys.Stdio.eprintln("Usage: wordcount ID FILE...")

@@ -52,7 +52,7 @@ test "the counter gives the same result in memory and with saves" {
     provide { Observer.Silent } {
         assert w.run_ephemeral<Count, Counter, std.tasks.NoError>(mut quick) { t, s => count(t.tag, s) }? == Status.Finished
     }
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         let calls: u64 = 0
         let saved = w.start(thread("saved"), "a", Counter { target: 2 })
         assert drive(w, mut saved, mut calls)? == Status.Finished
@@ -90,7 +90,7 @@ test "a failed save at any step never repeats a handler" {
         for at in 1..=5u64 {
             let calls: u64 = 0
             let failures: u64 = 0
-            let value = provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.Checkpointer.Faulty(fault, at), Observer.Silent } {
+            let value = provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.Checkpointer.Faulty(fault, at), Observer.Silent } {
                 persistent(at, mut calls, mut failures)?
             }
             assert failures == 1 && calls == 4 && value == 2
@@ -116,7 +116,7 @@ test "a durable run without a saver stops before its first handler" {
 
 test "an exhausted run stays exhausted after a resume" {
     let w = counter(3)?
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         let r = w.start(thread("t"), "a", Counter { target: 5 })
         let calls: u64 = 0
         for id in ["b", "c"] {
@@ -219,7 +219,7 @@ priv fn paused(w: Workflow<Step>, mut sends: u64) needs { blood_checkpoint.Check
 test "an approval survives a restart and works once" {
     let w = payment()?
     let sends: u64 = 0
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         paused(w, mut sends)?
         let r = open_payment(w, "b")?
         let steps: u64 = 0
@@ -253,7 +253,7 @@ test "an approval survives a restart and works once" {
 test "a denial never reaches the protected work" {
     let w = payment()?
     let sends: u64 = 0
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         paused(w, mut sends)?
         let r = open_payment(w, "b")?
         r.answer(waiting(r)?) { mut s => s.decision = .Denied }?
@@ -265,7 +265,7 @@ test "a denial never reaches the protected work" {
 test "two answers to one pause cannot both continue" {
     let w = payment()?
     let sends: u64 = 0
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         paused(w, mut sends)?
         let first = open_payment(w, "b")?
         let second = open_payment(w, "c")?
@@ -285,7 +285,7 @@ test "two answers to one pause cannot both continue" {
 
 test "resume refuses missing runs, other workflows and inconsistent state" {
     let w = payment()?
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         let missing = try {
             let _ = open_payment(w, "b")?
             false
@@ -316,40 +316,42 @@ test "resume refuses missing runs, other workflows and inconsistent state" {
     }
 }
 
-priv fn opens_as_corrupt(w: Workflow<Step>, p: Progress<Payment>) -> bool fails { blood_checkpoint.Error, Error } {
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
-        let _ = blood_checkpoint.Checkpointer.commit(thread("pay"), .Missing, "seed", w.codec.encode(p)?)?
-        try {
-            let _ = open_payment(w, "b")?
-            false
-        } catch {
-            blood_checkpoint.Error.Corrupt => true,
-            _ => ?
-        }
+priv fn opens_as_corrupt(w: Workflow<Step>, p: Progress<Payment>) -> bool needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+    let revision = blood_checkpoint.Checkpointer.commit(thread("pay"), .Missing, "seed", w.codec.encode(p)?)?
+    let corrupt = try {
+        let _ = open_payment(w, "b")?
+        false
+    } catch {
+        blood_checkpoint.Error.Corrupt => true,
+        _ => ?
     }
+    blood_checkpoint.Checkpointer.remove(thread("pay"), revision)?
+    corrupt
 }
 
 test "resume refuses a send without approval and a pause that cannot run" {
-    let w = payment()?
-    let p = Progress { state: Payment { payee: "Ada", ready: true, decision: .Approved }, position: w.graph.graph().position(3), pause: Option<Pause>.None }
-    p.position.outcomes.push(blood_graph.Outcome.Plain)
-    p.position.outcomes.push(blood_graph.Outcome.Branch("approved"))
-    assert !opens_as_corrupt(w, p)?
-    for decision in [Decision.Waiting, Decision.Denied] {
-        let forged = p.clone()
-        forged.state.decision = decision
-        assert opens_as_corrupt(w, forged)?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory } {
+        let w = payment()?
+        let p = Progress { state: Payment { payee: "Ada", ready: true, decision: .Approved }, position: w.graph.graph().position(3), pause: Option<Pause>.None }
+        p.position.outcomes.push(blood_graph.Outcome.Plain)
+        p.position.outcomes.push(blood_graph.Outcome.Branch("approved"))
+        assert !opens_as_corrupt(w, p)?
+        for decision in [Decision.Waiting, Decision.Denied] {
+            let forged = p.clone()
+            forged.state.decision = decision
+            assert opens_as_corrupt(w, forged)?
+        }
+        let ended = p.clone()
+        ended.position.outcomes.push(blood_graph.Outcome.Plain)
+        ended.pause = .Some(Pause { name: "approve-payment", id: "x" })
+        assert opens_as_corrupt(w, ended)?
+        let short = payment()?
+        short.limit = 2
+        let exhausted = p.clone()
+        exhausted.position.limit = 2
+        exhausted.pause = .Some(Pause { name: "approve-payment", id: "x" })
+        assert opens_as_corrupt(short, exhausted)?
     }
-    let ended = p.clone()
-    ended.position.outcomes.push(blood_graph.Outcome.Plain)
-    ended.pause = .Some(Pause { name: "approve-payment", id: "x" })
-    assert opens_as_corrupt(w, ended)?
-    let short = payment()?
-    short.limit = 2
-    let exhausted = p.clone()
-    exhausted.position.limit = 2
-    exhausted.pause = .Some(Pause { name: "approve-payment", id: "x" })
-    assert opens_as_corrupt(short, exhausted)?
 }
 
 test "a run keeps the mode it started with" {
@@ -366,7 +368,7 @@ test "a run keeps the mode it started with" {
     }
     let calls: u64 = 0
     let ephemeral = w.start_ephemeral("e", Counter { target: 1 })
-    let saved = provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    let saved = provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         try {
             let _ = drive(w, mut ephemeral, mut calls)?
             false
@@ -395,7 +397,7 @@ test "a process lost between an effect and its save repeats the effect with the 
     let sends: u64 = 0
     let tries: u64 = 0
     let keys = Vec<str>.new()
-    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.Checkpointer.Faulty(.BeforeCommit, 6), Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.Checkpointer.Faulty(.BeforeCommit, 6), Observer.Silent } {
         paused(w, mut sends)?
         let r = open_payment(w, "b")?
         r.answer(waiting(r)?) { mut s => s.decision = .Approved }?
@@ -417,7 +419,7 @@ test "every visit of a node in a loop has its own key" {
     let w = counter(8)?
     let durable = Vec<str>.new()
     let quick = Vec<str>.new()
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         let r = w.start(thread("t"), "a", Counter { target: 2 })
         let _ = w.run<Count, Counter, std.tasks.NoError>(mut r) { t, s =>
             assert !durable.contains(t.key)
@@ -437,7 +439,7 @@ test "every visit of a node in a loop has its own key" {
 test "an old approval does not fit a later pause with the same name" {
     let w = payment()?
     let sends: u64 = 0
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         paused(w, mut sends)?
         let r = open_payment(w, "b")?
         let first = waiting(r)?
@@ -476,7 +478,7 @@ test "another workflow cannot save or continue a run" {
     let same_name = payment()?
     same_name.limit = 9
     let sends: u64 = 0
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         paused(w, mut sends)?
         let r = open_payment(w, "b")?
         r.answer(waiting(r)?) { mut s => s.decision = .Approved }?

@@ -2,14 +2,14 @@ namespace blood_runner
 
 test "a fork continues from an old revision and leaves its source alone" {
     let w = counter(20)?
-    provide { blood_checkpoint.History.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, Observer.Silent } {
         let calls: u64 = 0
         let r = w.start(thread("source"), "a", Counter { target: 3 })
         assert drive(w, mut r, mut calls)? == Status.Finished
         let all = blood_checkpoint.History.list(thread("source"), .None, 100)?
         assert all.len() == 7
         for i in 0..all.len() {
-            let p = w.recall<Count, Counter>(thread("source"), all[i]) { p => counted(p) }?
+            let p = w.recall<Count, Counter>(thread("source"), all[i]) { p => counted(p) }?.progress
             assert p.position.outcomes.len() == 6 - i
         }
         let from = Origin { key: thread("source"), revision: all[5] }
@@ -34,7 +34,7 @@ test "a fork continues from an old revision and leaves its source alone" {
 test "an answer fits the fork or its source, never both" {
     let w = payment()?
     let sends: u64 = 0
-    provide { blood_checkpoint.History.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, Observer.Silent } {
         paused(w, mut sends)?
         let r = open_payment(w, "b")?
         let head = blood_checkpoint.History.list(thread("pay"), .None, 1)?[0]
@@ -56,7 +56,7 @@ test "an answer fits the fork or its source, never both" {
 
 test "a missing or inconsistent revision is refused" {
     let w = counter(8)?
-    provide { blood_checkpoint.History.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, Observer.Silent } {
         let calls: u64 = 0
         let r = w.start(thread("t"), "a", Counter { target: 1 })
         let _ = drive(w, mut r, mut calls)?

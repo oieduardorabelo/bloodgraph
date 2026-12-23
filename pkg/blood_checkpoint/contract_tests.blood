@@ -1,12 +1,17 @@
 namespace blood_checkpoint
 
 test "memory saver follows the checkpointer contract" {
-    provide { Checkpointer.Memory } { check_saver()? }
+    provide { std.sys.Clock.Fixed, Checkpointer.Memory } { check_saver()? }
+}
+
+test "memory savers list their threads" {
+    provide { std.sys.Clock.Test, Checkpointer.Memory } { check_threads()? }
+    provide { std.sys.Clock.Test, History.Memory } { check_threads()? }
 }
 
 test "memory saver lives as long as its provide block" {
-    provide { Checkpointer.Memory } { let _ = Checkpointer.commit(key("t"), .Missing, "w1", payload("one"))? }
-    provide { Checkpointer.Memory } { assert stored(key("t"))? is .None }
+    provide { std.sys.Clock.Fixed, Checkpointer.Memory } { let _ = Checkpointer.commit(key("t"), .Missing, "w1", payload("one"))? }
+    provide { std.sys.Clock.Fixed, Checkpointer.Memory } { assert stored(key("t"))? is .None }
 }
 
 test "disabled saver rejects every operation" {
@@ -25,7 +30,7 @@ test "disabled saver rejects every operation" {
 }
 
 test "a fault before the commit stores nothing" {
-    provide { Checkpointer.Memory, Checkpointer.Faulty(.BeforeCommit, 1) } {
+    provide { std.sys.Clock.Fixed, Checkpointer.Memory, Checkpointer.Faulty(.BeforeCommit, 1) } {
         assert refused(commit(key("t"), .Missing, "w1", "one"), .Unavailable)
         assert stored(key("t"))? is .None
         assert commit(key("t"), .Missing, "w1", "one") is .Ok(_)
@@ -33,7 +38,7 @@ test "a fault before the commit stores nothing" {
 }
 
 test "repeating a commit with a lost acknowledgement returns the stored revision" {
-    provide { Checkpointer.Memory, Checkpointer.Faulty(.LostAcknowledgement, 1) } {
+    provide { std.sys.Clock.Fixed, Checkpointer.Memory, Checkpointer.Faulty(.LostAcknowledgement, 1) } {
         assert refused(commit(key("t"), .Missing, "w1", "one"), .CommitUnknown)
         let .Some(r) = Checkpointer.latest(key("t"))? else { fail Error.Unavailable }
         assert Checkpointer.commit(key("t"), .Missing, "w1", payload("one"))? == r.revision
@@ -41,16 +46,16 @@ test "repeating a commit with a lost acknowledgement returns the stored revision
 }
 
 test "one of many concurrent writers wins" {
-    provide { std.tasks.PoolTasks, Checkpointer.Memory } { check_saver_race()? }
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, Checkpointer.Memory } { check_saver_race()? }
 }
 
 test "memory history follows the saver and history contracts" {
-    provide { History.Memory } {
+    provide { std.sys.Clock.Live, History.Memory } {
         check_saver()?
         check_history()?
     }
 }
 
 test "deleting a thread in memory removes its children and task results" {
-    provide { Checkpointer.Memory, TaskJournal.Memory } { check_delete_thread()? }
+    provide { std.sys.Clock.Fixed, Checkpointer.Memory, TaskJournal.Memory } { check_delete_thread()? }
 }

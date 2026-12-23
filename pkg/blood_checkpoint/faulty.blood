@@ -29,4 +29,6 @@ pub layer Checkpointer.Faulty(fault: Fault, at: u64): Checkpointer needs { Check
     fn remove(key: Key, expected: Revision) fails { Error } { Checkpointer.remove(key, expected)? }
 
     fn keys(thread: str) -> Vec<Key> fails { Error } { Checkpointer.keys(thread)? }
+
+    fn threads() -> Vec<Thread> fails { Error } { Checkpointer.threads()? }
 }

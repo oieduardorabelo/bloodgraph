@@ -36,6 +36,16 @@ test "the SQLite saver follows the history contract" {
     }
 }
 
+test "the SQLite saver lists its threads" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for (name, retention) in [("latest.db", blood_checkpoint.Retention.Latest), ("all.db", .All)] {
+            provide { Open(tmp.join(name)?, .{ retention }) } { blood_checkpoint.check_threads()? }
+        }
+    }
+}
+
 test "whole threads can be deleted from SQLite" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
@@ -103,20 +113,28 @@ test "changed rows, other versions, foreign files and large payloads are refused
                 ("format = 'x'", "format = 'text.v1'"),
                 ("parent = 0", "parent = 1"),
                 ("write_id = 'w9'", "write_id = 'w2'"),
+                ("saved_ns = saved_ns + 1", "saved_ns = saved_ns - 1"),
                 ("thread = 'u', revision = 2", "thread = 't'"),
             ]
             for (broken, fixed) in changes {
                 tamper(path, "UPDATE records SET $broken")?
                 let k = if broken.contains("thread") { key("u") } else { key("t") }
                 assert latest_error(k) == Option.Some(blood_checkpoint.Error.Corrupt)
+                let listed = try blood_checkpoint.Checkpointer.threads()
+                assert listed is .Err(.Corrupt)
                 tamper(path, "UPDATE records SET $fixed")?
                 assert latest_error(key("t")) is .None
             }
-            tamper(path, "PRAGMA user_version = 2")?
+            tamper(path, "UPDATE records SET scope = '[ ]'")?
+            let listed = try blood_checkpoint.Checkpointer.threads()
+            let keys = try blood_checkpoint.Checkpointer.keys("t")
+            assert listed is .Err(.Corrupt) && keys is .Err(.Corrupt)
+            tamper(path, "UPDATE records SET scope = '[]'")?
+            tamper(path, "PRAGMA user_version = 1")?
             assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Incompatible)
             tamper(path, "PRAGMA user_version = 0")?
             assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Incompatible)
-            tamper(path, "PRAGMA user_version = 1")?
+            tamper(path, "PRAGMA user_version = 2")?
             assert latest_error(key("t")) is .None
             // After a delete only the counter keeps old writers out.
             let _ = blood_checkpoint.Checkpointer.commit(key("c"), .Missing, "w1", text("one"))?

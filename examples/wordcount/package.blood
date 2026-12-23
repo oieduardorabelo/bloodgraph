@@ -3,11 +3,11 @@ Package {
     name: "wordcount"
     version: "0.0.1"
     entry: "wordcount.main"
-    caps: [.Env, .Fs, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "blood_graph", caps: [] }
         Dep { name: "blood_checkpoint", caps: [] }
-        Dep { name: "blood_checkpoint.file", caps: [.Fs] }
+        Dep { name: "blood_checkpoint.file", caps: [.Clock, .Fs] }
         Dep { name: "blood_runner", caps: [] }
     ]
 }

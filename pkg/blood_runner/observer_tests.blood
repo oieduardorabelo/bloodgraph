@@ -36,7 +36,7 @@ test "a recording observer sees the same events with and without saves" {
         let _ = w.run_ephemeral<Count, Counter, std.tasks.NoError>(mut r) { t, s => count(t.tag, s) }?
         assert Log.events() == once() && r.state() == silent.state()
     }
-    provide { blood_checkpoint.Checkpointer.Memory, Recording } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Recording } {
         let calls: u64 = 0
         let r = w.start(thread("t"), "a", Counter { target: 1 })
         let _ = drive(w, mut r, mut calls)?
@@ -48,7 +48,7 @@ test "a failed save reports no commit until the save is repeated" {
     let w = counter(8)?
     let faults = [(blood_checkpoint.Fault.BeforeCommit, blood_checkpoint.Error.Unavailable), (blood_checkpoint.Fault.LostAcknowledgement, blood_checkpoint.Error.CommitUnknown)]
     for (fault, error) in faults {
-        provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.Checkpointer.Faulty(fault, 2), Recording } {
+        provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.Checkpointer.Faulty(fault, 2), Recording } {
             let calls: u64 = 0
             let r = w.start(thread("t"), "a", Counter { target: 1 })
             let failed = try {
@@ -97,7 +97,7 @@ test "a failing handler and a wrong route report a failure and no proposal" {
 test "a pause is reported by name and the steps continue after a resume" {
     let w = payment()?
     let sends: u64 = 0
-    provide { blood_checkpoint.Checkpointer.Memory } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory } {
         provide { Recording } {
             paused(w, mut sends)?
             assert Log.events() == [
@@ -129,7 +129,7 @@ test "a pause is reported by name and the steps continue after a resume" {
 test "a stale writer and a used up step limit end the trace with their reason" {
     let w = counter(1)?
     let calls: u64 = 0
-    provide { blood_checkpoint.Checkpointer.Memory, Recording } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Recording } {
         let _ = blood_checkpoint.Checkpointer.commit(thread("t"), .Missing, "other", w.codec.encode(0u64)?)?
         let stale = w.start(thread("t"), "a", Counter { target: 1 })
         let conflict = try {
@@ -142,7 +142,7 @@ test "a stale writer and a used up step limit end the trace with their reason" {
         assert conflict && calls == 0
         assert Log.events() == [Event.SaveFailed { step: 0, error: .Conflict }]
     }
-    provide { blood_checkpoint.Checkpointer.Memory, Recording } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Recording } {
         let r = w.start(thread("t"), "a", Counter { target: 1 })
         let exhausted = try {
             let _ = drive(w, mut r, mut calls)?

@@ -26,7 +26,26 @@ pub struct Record {
     pub revision: Revision,
     pub parent: Head,
     pub write_id: str,
+    /// From the clock of the machine that saved it, so it can jump. Order saves by revision.
+    pub saved_at: std.time.Timestamp,
     pub payload: Payload,
+}
+
+/// `saved_at` is the newest time on its heads, child graphs included.
+@derive(Eq)
+pub struct Thread {
+    pub name: str,
+    pub saved_at: std.time.Timestamp,
+}
+
+/// For savers: one `Thread` per name, from the heads of all keys.
+pub fn threads_of(heads: Vec<Thread>) -> Vec<Thread> {
+    let newest = Map.new<str, std.time.Timestamp>()
+    for h in heads {
+        let seen = newest.get(h.name) ?? h.saved_at
+        newest.insert(h.name.clone(), if seen.ns > h.saved_at.ns { seen } else { h.saved_at })
+    }
+    [Thread { name: name.clone(), saved_at: newest.get(name) ?? std.time.Timestamp { ns: 0 } } for name in newest.keys()]
 }
 
 /// - `Disabled`: no saver, or a saver without this feature.
@@ -50,6 +69,9 @@ pub shareable service Checkpointer {
     fn remove(key: Key, expected: Revision) fails { Error };
     /// Keys of the thread that have a head, child graphs included, in no fixed order.
     fn keys(thread: str) -> Vec<Key> fails { Error };
+    /// Every thread that has a head, in no fixed order. It reads all heads, so do not call it for each step.
+    /// It is not one snapshot: a thread that starts or goes away meanwhile can be missing.
+    fn threads() -> Vec<Thread> fails { Error };
 }
 
 /// Delete a thread with its child graphs, history and task results. Stop its runs first, because an active
@@ -67,4 +89,5 @@ pub layer Checkpointer.Disabled: Checkpointer {
     fn commit(key: Key, expected: Head, write_id: str, payload: Payload) -> Revision fails { Error } { fail Error.Disabled }
     fn remove(key: Key, expected: Revision) fails { Error } { fail Error.Disabled }
     fn keys(thread: str) -> Vec<Key> fails { Error } { fail Error.Disabled }
+    fn threads() -> Vec<Thread> fails { Error } { fail Error.Disabled }
 }

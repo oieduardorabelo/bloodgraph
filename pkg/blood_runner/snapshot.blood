@@ -1,0 +1,45 @@
+namespace blood_runner
+
+/// What a saved run does next.
+/// - `Node`: this node starts next. Also when it waits for a child graph, because a waiting parent saves nothing.
+/// - `Tasks`: a parallel step, one node name per task. Some tasks can already have a saved result.
+/// - `Exhausted`: not finished and no steps left.
+@derive(Eq)
+pub enum Next { Finished, Paused(Pause), Node(str), Tasks(Vec<str>), Exhausted }
+
+pub struct Snapshot<S> {
+    pub progress: Progress<S>,
+    pub next: Next,
+    pub revision: blood_checkpoint.Revision,
+    pub saved_at: std.time.Timestamp,
+}
+
+/// See where a run is. Nothing runs and nothing changes. A run of another workflow fails with `Incompatible`.
+pub fn Workflow.look<T, S: std.Json>(w: Workflow<T>, key: blood_checkpoint.Key, consistent: |Progress<S>| -> bool from {}) -> Snapshot<S> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+    let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
+    w.snapshot<T, S>(record, consistent)?
+}
+
+/// Like `look`, for an old revision.
+pub fn Workflow.recall<T, S: std.Json>(w: Workflow<T>, key: blood_checkpoint.Key, revision: blood_checkpoint.Revision, consistent: |Progress<S>| -> bool from {}) -> Snapshot<S> needs { blood_checkpoint.History } fails { blood_checkpoint.Error, Error } {
+    let .Some(record) = blood_checkpoint.History.read(key, revision)? else { fail Error.Missing }
+    w.snapshot<T, S>(record, consistent)?
+}
+
+priv fn Workflow.snapshot<T, S: std.Json>(w: Workflow<T>, record: blood_checkpoint.Record, consistent: |Progress<S>| -> bool from {}) -> Snapshot<S> fails { blood_checkpoint.Error } {
+    let progress = w.codec.decode<Progress<S>>(record.payload)?
+    let cursor = check_progress(w, progress, consistent)?
+    let next = next_of(cursor, progress.pause)
+    Snapshot { progress, next, revision: record.revision, saved_at: record.saved_at }
+}
+
+priv fn next_of(cursor: blood_graph.Cursor, pause: Option<Pause>) -> Next {
+    if pause is .Some(p) { return .Paused(p.clone()) }
+    // A checked cursor can only fail because no steps are left.
+    let ready = cursor.ready() catch { blood_graph.Error { .. } => return .Exhausted }
+    match ready {
+        .End => .Finished,
+        .Node(id) => .Node(id.name()),
+        .Tasks(ids) => .Tasks([id.name() for id in ids]),
+    }
+}

@@ -129,7 +129,7 @@ test "one worker per item, in item order, also with no items" {
     let desk = booking()?
     let lists: Vec<Vec<str>> = [[], ["Oslo"], ["Oslo", "Lima", "Oslo", "Bern", "Kiev"]]
     for stops in lists {
-        provide { std.tasks.PoolTasks, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
             let r = w.start(thread("trip"), "a", Trip { stops: stops.clone() })
             let o = office("", false)
             let status = drive_trip(w, mut r)?
@@ -146,7 +146,7 @@ test "one worker per item, in item order, also with no items" {
 test "children with the same name stay apart across workers, visits and parents" {
     let w = trip(20)?
     let desk = booking()?
-    provide { std.tasks.PoolTasks, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let o = office("", false)
         for name in ["first", "second"] {
             // Two rounds visit the same worker with the same items.
@@ -161,7 +161,7 @@ test "children with the same name stay apart across workers, visits and parents"
 test "a restart continues inside the child that failed" {
     let w = trip(20)?
     let desk = booking()?
-    provide { std.tasks.PoolTasks, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start(thread("trip"), "a", Trip { stops: ["Oslo", "Lima", "Bern"] })
         let _ = drive_trip(w, mut r)?
         let broken = office("Lima", false)
@@ -182,7 +182,7 @@ test "a restart continues inside the child that failed" {
 test "a finished child runs nothing when its result was lost" {
     let w = trip(20)?
     let desk = booking()?
-    provide { std.tasks.PoolTasks, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, blood_checkpoint.TaskJournal.Faulty(.BeforeCommit, 1), Observer.Silent } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, blood_checkpoint.TaskJournal.Faulty(.BeforeCommit, 1), Observer.Silent } {
         let o = office("", false)
         let r = w.start(thread("trip"), "a", Trip { stops: ["Oslo"] })
         let _ = drive_trip(w, mut r)?
@@ -203,7 +203,7 @@ priv fn scope_of(r: Run<Booking>) -> Vec<str> {
 test "nested children keep the whole path of their parents" {
     let w = trip(20)?
     let desk = booking()?
-    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start(thread("trip"), "a", Trip { stops: ["Oslo", "Lima"] })
         let _ = drive_trip(w, mut r)?
         let b = w.open<Leg, Trip, str>(r)?
@@ -232,7 +232,7 @@ test "nested children keep the whole path of their parents" {
 test "a paused child holds the join until its answer and siblings do not repeat" {
     let w = trip(20)?
     let desk = booking()?
-    provide { std.tasks.PoolTasks, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start(thread("trip"), "a", Trip { stops: ["Oslo", "Rome"] })
         let _ = drive_trip(w, mut r)?
         let closed = office("", false)
@@ -248,7 +248,7 @@ test "a paused child holds the join until its answer and siblings do not repeat"
 test "a cancelled wave starts no child and can run later" {
     let w = trip(20)?
     let desk = booking()?
-    provide { std.tasks.PoolTasks, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start(thread("trip"), "a", Trip { stops: ["Oslo", "Lima"] })
         let _ = drive_trip(w, mut r)?
         let o = office("", false)
@@ -265,7 +265,7 @@ test "a cancelled wave starts no child and can run later" {
 test "a child of an ephemeral run cannot save" {
     let w = trip(20)?
     let desk = booking()?
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         let r = w.start_ephemeral("e", Trip { stops: ["Oslo"] })
         let _ = w.run_ephemeral<Leg, Trip, std.tasks.NoError>(mut r) { t, s => lead(t, s) }?
         let b = w.open_ephemeral<Leg, Trip, str>(r)?
@@ -283,7 +283,7 @@ test "a child of an ephemeral run cannot save" {
 
 test "too many workers fail before the first one starts" {
     let w = trip(3)?
-    provide { blood_checkpoint.Checkpointer.Memory, Recording } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Recording } {
         let r = w.start(thread("trip"), "a", Trip { stops: ["a", "b", "c"] })
         let exhausted = try {
             let _ = drive_trip(w, mut r)?
@@ -326,7 +326,7 @@ priv fn drive_solo(w: Workflow<Solo>, desk: Workflow<Desk>, mut r: Run<Trip>, o:
 test "a parent waits for its child, survives a restart and finds the same child" {
     let w = solo()?
     let desk = booking()?
-    provide { blood_checkpoint.Checkpointer.Memory, Recording } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Recording } {
         let o = office("", false)
         let r = w.start(thread("solo"), "a", Trip { stops: [] })
         let .Waiting(asked) = drive_solo(w, desk, mut r, o, .None)? else { fail Error.Missing }
@@ -347,7 +347,7 @@ test "a parent waits for its child, survives a restart and finds the same child"
 
 test "a wait without a question is refused" {
     let w = solo()?
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         let r = w.start(thread("solo"), "a", Trip { stops: [] })
         let refused = try {
             let _ = w.run<Solo, Trip, std.tasks.NoError>(mut r) { _, s => (s.clone(), .Wait([])) }?
@@ -359,7 +359,7 @@ test "a wait without a question is refused" {
         assert refused
     }
     let many = trip(20)?
-    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = many.start(thread("trip"), "a", Trip { stops: ["Oslo"] })
         let _ = drive_trip(many, mut r)?
         let b = many.open<Leg, Trip, str>(r)?
@@ -379,7 +379,7 @@ test "a wait without a question is refused" {
 test "waiting workers list their questions and let their siblings finish" {
     let w = trip(20)?
     let desk = booking()?
-    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Recording } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Recording } {
         let r = w.start(thread("trip"), "a", Trip { stops: ["Bonn", "Oslo", "Rome"] })
         let _ = drive_trip(w, mut r)?
         let o = office("", false)

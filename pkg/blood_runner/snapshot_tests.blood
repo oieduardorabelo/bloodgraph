@@ -1,0 +1,79 @@
+namespace blood_runner
+
+priv fn seen(w: Workflow<Step>) -> (Next, blood_checkpoint.Revision) needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+    let s = w.look<Step, Payment>(thread("pay")) { p => authorized(p) }?
+    (s.next, s.revision)
+}
+
+test "look names the pause, the next node and the end, and changes nothing" {
+    let w = payment()?
+    let sends: u64 = 0
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        paused(w, mut sends)?
+        let r = open_payment(w, "b")?
+        let (next, revision) = seen(w)?
+        assert next == Next.Paused(waiting(r)?) && seen(w)?.1 == revision
+        assert refusal(mut r, waiting(r)?) is .None
+        let offline: Option<Status> = try drive_payment(w, mut r, false, mut sends)
+        assert offline is .None
+        // The approval is saved. The send failed, so it is still next.
+        let (approved, later) = seen(w)?
+        assert approved == Next.Node("send") && later != revision
+        assert drive_payment(w, mut r, true, mut sends)? == Status.Finished && sends == 1
+        assert seen(w)?.0 == Next.Finished
+        let s = w.look<Step, Payment>(thread("pay")) { p => authorized(p) }?
+        let .Some(record) = blood_checkpoint.Checkpointer.latest(thread("pay"))? else { fail Error.Missing }
+        assert s.progress.state.sent && s.revision == record.revision && s.saved_at == record.saved_at
+    }
+}
+
+test "look names all tasks of a parallel step" {
+    let w = survey(5, .Single)?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let r = w.start(thread("s"), "a", Survey {})
+        assert saved(w, mut r)? == Status.Tasks
+        assert w.look<Region, Survey>(thread("s")) { _ => true }?.next == Next.Tasks(["north", "south", "west"])
+    }
+}
+
+test "look tells a run without steps from a finished one" {
+    let w = counter(3)?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let calls: u64 = 0
+        let r = w.start(thread("t"), "a", Counter { target: 9 })
+        let stopped: Option<Status> = try drive(w, mut r, mut calls)
+        assert stopped is .None && calls == 3
+        assert w.look<Count, Counter>(thread("t")) { p => counted(p) }?.next == Next.Exhausted
+    }
+}
+
+/// True when `look` fails with `expected`.
+priv fn look_fails(w: Workflow<Count>, consistent: bool, expected: blood_checkpoint.Error) -> bool needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+    try {
+        let _ = w.look<Count, Counter>(thread("t")) { _ => consistent }?
+        false
+    } catch {
+        blood_checkpoint.Error.Corrupt => expected == .Corrupt,
+        blood_checkpoint.Error.Incompatible => expected == .Incompatible,
+        _ => ?
+    }
+}
+
+test "look refuses a missing, foreign or inconsistent run" {
+    let w = counter(8)?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let missing = try {
+            let _ = w.look<Count, Counter>(thread("t")) { _ => true }?
+            false
+        } catch {
+            Error.Missing => true,
+            _ => ?
+        }
+        let calls: u64 = 0
+        let r = w.start(thread("t"), "a", Counter { target: 1 })
+        let _ = drive(w, mut r, mut calls)?
+        let other = counter(8)?
+        other.codec = codec("another")
+        assert missing && look_fails(w, false, .Corrupt)? && look_fails(other, true, .Incompatible)?
+    }
+}

@@ -6,14 +6,14 @@ priv fn key(thread: str) -> blood_checkpoint.Key { blood_checkpoint.Key { thread
 priv fn text(value: str) -> blood_checkpoint.Payload { blood_checkpoint.Payload { format: "text.v1", bytes: std.bytes.of_str(value) } }
 
 test "the file saver follows the saver and journal contracts" {
-    provide { std.sys.MemFs, Open("/saves", .{}) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{}) } {
         blood_checkpoint.check_saver()?
         blood_checkpoint.check_journal()?
     }
 }
 
 test "the contracts hold on a real disk with concurrent writers" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
         provide { Open(tmp.join("saves")?, .{}) } {
@@ -26,8 +26,18 @@ test "the contracts hold on a real disk with concurrent writers" {
     }
 }
 
+test "the file saver lists its threads and skips foreign files" {
+    for retention in [blood_checkpoint.Retention.Latest, .All] {
+        provide { std.sys.Clock.Test, std.sys.MemFs, Open("/saves", .{ retention }) } {
+            blood_checkpoint.check_threads()?
+            for dir in ["/saves", thread_folder("/saves", "b")] { std.sys.Fs.write("$dir/.DS_Store", std.bytes.of_str("x"))? }
+            assert blood_checkpoint.Checkpointer.threads()?.len() == 1 && blood_checkpoint.Checkpointer.keys("b")?.len() == 1
+        }
+    }
+}
+
 test "a new layer over the same folder sees everything, also the last revision after a delete" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
         let parent = provide { Open("/saves", .{}) } {
             let first = blood_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("one"))?
             let _ = blood_checkpoint.TaskJournal.record(key("t"), first, "a", text("result"))?
@@ -52,7 +62,7 @@ priv fn latest_error(k: blood_checkpoint.Key) -> Option<blood_checkpoint.Error> 
 }
 
 test "names cannot leave the folder" {
-    provide { std.sys.MemFs, Open("/saves", .{}) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{}) } {
         for name in ["../../etc/passwd", "/etc", "", "a/b", ".", "é\n"] {
             let _ = blood_checkpoint.Checkpointer.commit(key(name), .Missing, "w1", text(name))?
         }
@@ -63,7 +73,7 @@ test "names cannot leave the folder" {
 }
 
 test "damaged, foreign and oversized files are refused" {
-    provide { std.sys.MemFs, Open("/saves", .{ max_bytes: 4096 }) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{ max_bytes: 4096 }) } {
         let _ = blood_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("hello world"))?
         let path = "${folder("/saves", key("t"))}/head"
         let good = std.sys.Fs.read(path)?
@@ -80,8 +90,10 @@ test "damaged, foreign and oversized files are refused" {
         assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Corrupt)
         std.sys.Fs.write(path, std.bytes.of_str(std.bytes.to_str(good)?.replace("\"revision\":1", "\"revision\":7")))?
         assert std.sys.Fs.read(path)? != good && latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Corrupt)
-        let later = std.bytes.to_str(good)?.replace("blood_checkpoint.file.v1", "blood_checkpoint.file.v2")
-        std.sys.Fs.write(path, std.bytes.of_str(later))?
+        std.sys.Fs.write(path, std.bytes.of_str(std.bytes.to_str(good)?.replace("\"saved_ns\":0", "\"saved_ns\":7")))?
+        assert std.sys.Fs.read(path)? != good && latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Corrupt)
+        let older = std.bytes.to_str(good)?.replace(FORMAT, "blood_checkpoint.file.v1")
+        std.sys.Fs.write(path, std.bytes.of_str(older))?
         assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Incompatible)
         let blocked = try {
             let _ = blood_checkpoint.Checkpointer.commit(key("t"), .Missing, "w2", text("new"))?
@@ -107,7 +119,7 @@ test "damaged, foreign and oversized files are refused" {
 }
 
 test "leftovers of a stopped write are not results" {
-    provide { std.sys.MemFs, Open("/saves", .{}) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{}) } {
         let one = blood_checkpoint.Revision { number: 1 }
         let _ = blood_checkpoint.TaskJournal.record(key("t"), one, "a", text("x"))?
         let dir = folder("/saves", key("t"))
@@ -119,7 +131,7 @@ test "leftovers of a stopped write are not results" {
 }
 
 test "a copied task file cannot stand for another task or parent" {
-    provide { std.sys.MemFs, Open("/saves", .{}) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{}) } {
         let one = blood_checkpoint.Revision { number: 1 }
         let two = blood_checkpoint.Revision { number: 2 }
         let _ = blood_checkpoint.TaskJournal.record(key("t"), one, "a", text("x"))?
@@ -141,7 +153,7 @@ test "a copied task file cannot stand for another task or parent" {
 }
 
 test "all records are kept and follow the history contract" {
-    provide { std.sys.MemFs, Open("/saves", .{ retention: .All }) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{ retention: .All }) } {
         blood_checkpoint.check_saver()?
         blood_checkpoint.check_journal()?
         blood_checkpoint.check_history()?
@@ -149,7 +161,7 @@ test "all records are kept and follow the history contract" {
 }
 
 test "history holds on a real disk with concurrent writers" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
         provide { Open(tmp.join("saves")?, .{ retention: .All }) } {
@@ -161,7 +173,7 @@ test "history holds on a real disk with concurrent writers" {
 }
 
 test "a saver that keeps the latest record has no history" {
-    provide { std.sys.MemFs, Open("/saves", .{}) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{}) } {
         let _ = blood_checkpoint.Checkpointer.commit(key("t"), .Missing, "w", text("one"))?
         let refused = try {
             let _ = blood_checkpoint.History.list(key("t"), .None, 1)?
@@ -172,7 +184,7 @@ test "a saver that keeps the latest record has no history" {
 }
 
 test "copies that a stopped commit left are not history" {
-    provide { std.sys.MemFs, Open("/saves", .{ retention: .All }) } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{ retention: .All }) } {
         let k = key("t")
         let one = blood_checkpoint.Checkpointer.commit(k, .Missing, "w1", text("one"))?
         let two = blood_checkpoint.Checkpointer.commit(k, .At(one), "w2", text("two"))?
@@ -199,7 +211,7 @@ test "copies that a stopped commit left are not history" {
 }
 
 test "a record saved without history leaves the older ones alone" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
         let made = Vec<blood_checkpoint.Revision>.new()
         for (i, retention) in [(0u64, blood_checkpoint.Retention.All), (1, .All), (2, .Latest)] {
             provide { Open("/saves", .{ retention }) } {
@@ -212,25 +224,25 @@ test "a record saved without history leaves the older ones alone" {
 }
 
 test "the file saver survives a power loss while it saves" {
-    provide { std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .Latest }) } {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .Latest }) } {
         blood_checkpoint.check_power_loss(.Save, .Latest, 16)?
     }
 }
 
 test "the file saver survives a power loss while it saves with history" {
-    provide { std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .All }) } {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .All }) } {
         blood_checkpoint.check_power_loss(.Save, .All, 16)?
     }
 }
 
 test "the file saver survives a power loss while it deletes" {
-    provide { std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .Latest }) } {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .Latest }) } {
         blood_checkpoint.check_power_loss(.Delete, .Latest, 16)?
     }
 }
 
 test "the file saver survives a power loss while it deletes with history" {
-    provide { std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .All }) } {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .All }) } {
         blood_checkpoint.check_power_loss(.Delete, .All, 16)?
     }
 }

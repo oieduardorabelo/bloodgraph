@@ -1,9 +1,9 @@
 namespace blood_checkpoint.sqlite
 
-priv const VERSION: i64 = 1
+priv const VERSION: i64 = 2
 
 priv const TABLES: str = r#"
-CREATE TABLE records(thread TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL, parent INTEGER, write_id TEXT NOT NULL, format TEXT NOT NULL, body BLOB NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope, revision));
+CREATE TABLE records(thread TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL, parent INTEGER, write_id TEXT NOT NULL, saved_ns INTEGER NOT NULL, format TEXT NOT NULL, body BLOB NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope, revision));
 CREATE TABLE issued(thread TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope));
 CREATE TABLE tasks(thread TEXT NOT NULL, scope TEXT NOT NULL, parent INTEGER NOT NULL, task TEXT NOT NULL, format TEXT NOT NULL, body BLOB NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope, parent, task));
 "#
@@ -34,6 +34,10 @@ pub layer Open(path: str, options: blood_checkpoint.Options): blood_checkpoint.C
 
     fn keys(thread: str) -> Vec<blood_checkpoint.Key> fails { blood_checkpoint.Error } {
         settled<Vec<blood_checkpoint.Key>>(path, []) { mut db => try keys_in(mut db, thread) }?
+    }
+
+    fn threads() -> Vec<blood_checkpoint.Thread> fails { blood_checkpoint.Error } {
+        settled<Vec<blood_checkpoint.Thread>>(path, []) { mut db => try threads_in(mut db, options.max_bytes) }?
     }
 
     fn completed(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision) -> Vec<blood_checkpoint.TaskResult> fails { blood_checkpoint.Error } {
@@ -217,9 +221,9 @@ priv fn counter_sum(key: blood_checkpoint.Key, last: u64) -> str {
     checksum([key.thread.clone(), scope_of(key), "$last"], blood_checkpoint.Payload { format: "", bytes: [] })
 }
 
-priv fn record_facts(key: blood_checkpoint.Key, revision: u64, parent: blood_checkpoint.Head, write_id: str) -> Vec<str> {
+priv fn record_facts(key: blood_checkpoint.Key, revision: u64, parent: blood_checkpoint.Head, write_id: str, saved_at: std.time.Timestamp) -> Vec<str> {
     let origin = if parent is .At(r) { "${r.number}" } else { "" }
-    [key.thread.clone(), scope_of(key), "$revision", origin, write_id.clone()]
+    [key.thread.clone(), scope_of(key), "$revision", origin, write_id.clone(), "${saved_at.ns}"]
 }
 
 priv fn task_facts(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision, task: str) -> Vec<str> {
@@ -238,12 +242,14 @@ priv fn record_at(row: Vec<bsqlite.OwnedVal>, key: blood_checkpoint.Key, max_byt
     let revision = number_at(row, 0)?
     let parent = if row[1].is_null() { blood_checkpoint.Head.Missing } else { blood_checkpoint.Head.At(blood_checkpoint.Revision { number: number_at(row, 1)? }) }
     let write_id = text_at(row, 2)?
-    let payload = payload_at(row, 3, record_facts(key, revision, parent, write_id), max_bytes)?
-    blood_checkpoint.Record { revision: blood_checkpoint.Revision { number: revision }, parent, write_id, payload }
+    let .Some(ns) = row[3].as_i64() else { fail Trouble.Failed(.Corrupt) }
+    let saved_at = std.time.Timestamp { ns }
+    let payload = payload_at(row, 4, record_facts(key, revision, parent, write_id, saved_at), max_bytes)?
+    blood_checkpoint.Record { revision: blood_checkpoint.Revision { number: revision }, parent, write_id, saved_at, payload }
 }
 
 priv fn head_of(mut db: bsqlite.Database, key: blood_checkpoint.Key, max_bytes: u64) -> Option<blood_checkpoint.Record> needs { std.sys.Fs } fails { Trouble } {
-    let found = rows(mut db, "SELECT revision, parent, write_id, format, body, sum FROM records WHERE thread = ? AND scope = ? ORDER BY revision DESC LIMIT 1", place(key))?
+    let found = rows(mut db, "SELECT revision, parent, write_id, saved_ns, format, body, sum FROM records WHERE thread = ? AND scope = ? ORDER BY revision DESC LIMIT 1", place(key))?
     if found.len() == 0 { return .None }
     .Some(record_at(found[0], key, max_bytes)?)
 }
@@ -254,7 +260,7 @@ priv fn drop_records(mut db: bsqlite.Database, key: blood_checkpoint.Key, before
     run(mut db, "DELETE FROM records WHERE thread = ? AND scope = ? AND revision < ?", params)?
 }
 
-priv fn commit_in(mut db: bsqlite.Database, max_bytes: u64, retention: blood_checkpoint.Retention, key: blood_checkpoint.Key, expected: blood_checkpoint.Head, write_id: str, payload: blood_checkpoint.Payload) -> blood_checkpoint.Revision needs { std.sys.Fs } fails { Trouble } {
+priv fn commit_in(mut db: bsqlite.Database, max_bytes: u64, retention: blood_checkpoint.Retention, key: blood_checkpoint.Key, expected: blood_checkpoint.Head, write_id: str, payload: blood_checkpoint.Payload) -> blood_checkpoint.Revision needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let head = blood_checkpoint.Head.Missing
     if head_of(mut db, key, max_bytes)? is .Some(r) {
         if r.write_id == write_id {
@@ -278,8 +284,10 @@ priv fn commit_in(mut db: bsqlite.Database, max_bytes: u64, retention: blood_che
     params.push(integer(revision))
     params.push(if expected is .At(r) { integer(r.number) } else { .Null })
     params.push(bsqlite.OwnedVal.text(write_id))
-    push_payload(mut params, record_facts(key, revision, expected, write_id), payload)
-    run(mut db, "INSERT INTO records(thread, scope, revision, parent, write_id, format, body, sum) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", params)?
+    let saved_at = std.sys.Clock.wall()
+    params.push(.Int(saved_at.ns))
+    push_payload(mut params, record_facts(key, revision, expected, write_id, saved_at), payload)
+    run(mut db, "INSERT INTO records(thread, scope, revision, parent, write_id, saved_ns, format, body, sum) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", params)?
     if retention == .Latest && head is .At(replaced) { run(mut db, "DELETE FROM records WHERE thread = ? AND scope = ? AND revision = ?", at(key, replaced))? }
     blood_checkpoint.Revision { number: revision }
 }
@@ -312,11 +320,27 @@ priv fn remove_in(mut db: bsqlite.Database, max_bytes: u64, key: blood_checkpoin
 priv fn keys_in(mut db: bsqlite.Database, thread: str) -> Vec<blood_checkpoint.Key> needs { std.sys.Fs } fails { Trouble } {
     let out = Vec<blood_checkpoint.Key>.new()
     for row in rows(mut db, "SELECT DISTINCT scope FROM records WHERE thread = ?", [bsqlite.OwnedVal.text(thread)])? {
-        let raw = text_at(row, 0)?
-        let scope = std.json.decode<Vec<str>>(raw) catch { std.json.Bad { .. } => fail Trouble.Failed(.Corrupt) }
-        out.push(blood_checkpoint.Key { thread: thread.clone(), scope })
+        out.push(key_of(thread, text_at(row, 0)?)?)
     }
     out
+}
+
+priv fn key_of(thread: str, scope: str) -> blood_checkpoint.Key fails { Trouble } {
+    let parts = std.json.decode<Vec<str>>(scope) catch { std.json.Bad { .. } => fail Trouble.Failed(.Corrupt) }
+    let key = blood_checkpoint.Key { thread: thread.clone(), scope: parts }
+    // Other text for the same scope would hide the record from every lookup.
+    if scope_of(key) != scope { fail Trouble.Failed(.Corrupt) }
+    key
+}
+
+/// Reads each head in full, because only then its checksum proves the time.
+priv fn threads_in(mut db: bsqlite.Database, max_bytes: u64) -> Vec<blood_checkpoint.Thread> needs { std.sys.Fs } fails { Trouble } {
+    let all = Vec<blood_checkpoint.Thread>.new()
+    for row in rows(mut db, "SELECT DISTINCT thread, scope FROM records", [])? {
+        let name = text_at(row, 0)?
+        if head_of(mut db, key_of(name, text_at(row, 1)?)?, max_bytes)? is .Some(r) { all.push(blood_checkpoint.Thread { name, saved_at: r.saved_at }) }
+    }
+    blood_checkpoint.threads_of(all)
 }
 
 priv fn completed_in(mut db: bsqlite.Database, max_bytes: u64, key: blood_checkpoint.Key, parent: blood_checkpoint.Revision) -> Vec<blood_checkpoint.TaskResult> needs { std.sys.Fs } fails { Trouble } {
@@ -337,7 +361,7 @@ priv fn drop_tasks(mut db: bsqlite.Database, key: blood_checkpoint.Key, before: 
 }
 
 priv fn revision_of(mut db: bsqlite.Database, max_bytes: u64, key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Option<blood_checkpoint.Record> needs { std.sys.Fs } fails { Trouble } {
-    let found = rows(mut db, "SELECT revision, parent, write_id, format, body, sum FROM records WHERE thread = ? AND scope = ? AND revision = ?", at(key, revision))?
+    let found = rows(mut db, "SELECT revision, parent, write_id, saved_ns, format, body, sum FROM records WHERE thread = ? AND scope = ? AND revision = ?", at(key, revision))?
     if found.len() == 0 { return .None }
     .Some(record_at(found[0], key, max_bytes)?)
 }

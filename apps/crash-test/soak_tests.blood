@@ -85,6 +85,7 @@ priv layer Storm(percent: u64): blood_checkpoint.Checkpointer, blood_checkpoint.
     }
     fn remove(key: blood_checkpoint.Key, expected: blood_checkpoint.Revision) fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.remove(key, expected)? }
     fn keys(thread: str) -> Vec<blood_checkpoint.Key> fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.keys(thread)? }
+    fn threads() -> Vec<blood_checkpoint.Thread> fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.threads()? }
     fn completed(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision) -> Vec<blood_checkpoint.TaskResult> fails { blood_checkpoint.Error } {
         if chance(percent) { fail blood_checkpoint.Error.Unavailable }
         blood_checkpoint.TaskJournal.completed(key, parent)?
@@ -422,11 +423,11 @@ priv fn compare(seed: u64) needs { blood_checkpoint.Checkpointer, blood_checkpoi
 }
 
 test "random workflows survive a storm in memory" (seed: u64) {
-    provide { blood_checkpoint.History.Memory, blood_checkpoint.TaskJournal.Memory } { compare(seed)? }
+    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, blood_checkpoint.TaskJournal.Memory } { compare(seed)? }
 }
 
 test "random workflows survive a storm in files" (seed: u64) {
-    provide { std.sys.MemFs, blood_checkpoint.file.Open("/saves", .{ max_bytes: 1048576, retention: .All }) } { compare(seed)? }
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, blood_checkpoint.file.Open("/saves", .{ max_bytes: 1048576, retention: .All }) } { compare(seed)? }
 }
 
 test "random workflows survive a storm in SQLite" (seed: u64) {

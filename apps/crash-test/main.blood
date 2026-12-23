@@ -84,6 +84,7 @@ priv layer Signed(folder: str, process: str): blood_checkpoint.Checkpointer need
     }
     fn remove(key: blood_checkpoint.Key, expected: blood_checkpoint.Revision) fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.remove(key, expected)? }
     fn keys(thread: str) -> Vec<blood_checkpoint.Key> fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.keys(thread)? }
+    fn threads() -> Vec<blood_checkpoint.Thread> fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.threads()? }
 }
 
 priv fn work(w: blood_runner.Workflow<Stage>, c: blood_runner.Workflow<Part>, t: blood_runner.Ticket<Stage>, folder: str) -> blood_runner.Done<u64> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError } {

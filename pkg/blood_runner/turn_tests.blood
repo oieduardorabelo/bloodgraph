@@ -13,7 +13,7 @@ priv fn again_error(w: Workflow<Count>, mut r: Run<Counter>) -> Option<Error> fa
 
 test "a finished thread takes new input with fresh steps" {
     let w = counter(3)?
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         let calls: u64 = 0
         let r = w.start(thread("chat"), "a", Counter { target: 1 })
         assert again_error(w, mut r)? == Option.Some(Error.Unsettled)
@@ -33,7 +33,7 @@ test "a finished thread takes new input with fresh steps" {
 test "a new turn cannot skip unfinished work" {
     let w = payment()?
     let sends: u64 = 0
-    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
         paused(w, mut sends)?
         let r = open_payment(w, "b")?
         let early = try {
@@ -115,7 +115,7 @@ priv fn move_error(w: Workflow<Count>, consistent: bool, outcomes: Vec<blood_gra
 test "a saved run moves to a new graph and state without running a handler" {
     let old = counter(8)?
     let w = tally()?
-    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.Checkpointer.Faulty(.BeforeCommit, 3), Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.Checkpointer.Faulty(.BeforeCommit, 3), Observer.Silent } {
         // Commits: start, add, check.
         let r = old.start(thread("old"), "a", Counter { target: 2 })
         let calls: u64 = 0
@@ -164,7 +164,7 @@ test "a migration is saved before any handler, also for a finished run" {
     let again: Vec<blood_graph.Outcome> = [.Branch("again"), .Plain]
     let done: Vec<blood_graph.Outcome> = [.Branch("again"), .Plain, .Branch("done")]
     for route in [again, done] {
-        provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
             let r = old.start(thread("old"), "a", Counter { target: 1 })
             let calls: u64 = 0
             let _ = drive(old, mut r, mut calls)?

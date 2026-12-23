@@ -1,6 +1,6 @@
 # blood_checkpoint.file
 
-Saves runs in files. Needs only `std.sys.Fs`.
+Saves runs in files. Needs only `std.sys.Fs` and `std.sys.Clock`.
 
 ```blood
 provide { blood_checkpoint.file.Open("runs", .{ retention: .All }) } { .. }

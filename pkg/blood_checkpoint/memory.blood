@@ -22,7 +22,7 @@ priv fn Heads.head(h: Heads, key: Key) -> Head {
     .Missing
 }
 
-priv fn Heads.commit(mut h: Heads, key: Key, expected: Head, write_id: str, payload: Payload) -> Revision fails { Error } {
+priv fn Heads.commit(mut h: Heads, key: Key, expected: Head, write_id: str, saved_at: std.time.Timestamp, payload: Payload) -> Revision fails { Error } {
     if h.latest(key) is .Some(r) {
         if r.write_id == write_id {
             if r.parent == expected && r.payload == payload { return r.revision }
@@ -33,7 +33,7 @@ priv fn Heads.commit(mut h: Heads, key: Key, expected: Head, write_id: str, payl
     h.issued += 1
     let revision = Revision { number: h.issued }
     let all = if h.retention == .All { h.records.get_cloned(key) ?? [] } else { [] }
-    all.push(Record { revision, parent: expected, write_id: write_id.clone(), payload: payload.clone() })
+    all.push(Record { revision, parent: expected, write_id: write_id.clone(), saved_at, payload: payload.clone() })
     h.records.insert(key.clone(), all)
     revision
 }
@@ -64,14 +64,23 @@ priv fn Heads.list(h: Heads, key: Key, before: Option<Revision>, limit: u64) -> 
 
 priv fn Heads.keys(h: Heads, thread: str) -> Vec<Key> { [k.clone() for k in h.records.keys() if k.thread == thread] }
 
+priv fn Heads.threads(h: Heads) -> Vec<Thread> {
+    let all = Vec<Thread>.new()
+    for k in h.records.keys() { if h.latest(k) is .Some(r) { all.push(Thread { name: k.thread.clone(), saved_at: r.saved_at }) } }
+    threads_of(all)
+}
+
 priv fn Heads.prune(mut h: Heads, key: Key, before: Revision) {
     let .Some(all) = h.records.get_cloned(key) else { return }
     let last = all[all.len() - 1].revision
     h.records.insert(key.clone(), [r.clone() for r in all if r.revision.number >= before.number || r.revision == last])
 }
 
+// The compiler refuses this call directly inside a layer of a package with `caps: []`.
+priv fn wall_time() -> std.time.Timestamp needs { std.sys.Clock } { std.sys.Clock.wall() }
+
 /// Lives as long as its `provide` block. Safe to share between tasks.
-pub layer Checkpointer.Memory: Checkpointer {
+pub layer Checkpointer.Memory: Checkpointer needs { std.sys.Clock } {
     let store: std.sync.Shared<std.sync.Mutex<Heads>> = heads(.Latest)
 
     fn latest(key: Key) -> Option<Record> fails { Error } {
@@ -79,7 +88,8 @@ pub layer Checkpointer.Memory: Checkpointer {
     }
 
     fn commit(key: Key, expected: Head, write_id: str, payload: Payload) -> Revision fails { Error } {
-        std.sync.Shared.with_mutex(store) { mut h => h.commit(key, expected, write_id, payload)? }
+        let now = wall_time()
+        std.sync.Shared.with_mutex(store) { mut h => h.commit(key, expected, write_id, now, payload)? }
     }
 
     fn remove(key: Key, expected: Revision) fails { Error } {
@@ -89,9 +99,13 @@ pub layer Checkpointer.Memory: Checkpointer {
     fn keys(thread: str) -> Vec<Key> fails { Error } {
         std.sync.Shared.with_mutex(store, |mut h: Heads| -> Vec<Key> { h.keys(thread) })
     }
+
+    fn threads() -> Vec<Thread> fails { Error } {
+        std.sync.Shared.with_mutex(store, |mut h: Heads| -> Vec<Thread> { h.threads() })
+    }
 }
 
-pub layer History.Memory: Checkpointer, History {
+pub layer History.Memory: Checkpointer, History needs { std.sys.Clock } {
     let store: std.sync.Shared<std.sync.Mutex<Heads>> = heads(.All)
 
     fn latest(key: Key) -> Option<Record> fails { Error } {
@@ -99,7 +113,8 @@ pub layer History.Memory: Checkpointer, History {
     }
 
     fn commit(key: Key, expected: Head, write_id: str, payload: Payload) -> Revision fails { Error } {
-        std.sync.Shared.with_mutex(store) { mut h => h.commit(key, expected, write_id, payload)? }
+        let now = wall_time()
+        std.sync.Shared.with_mutex(store) { mut h => h.commit(key, expected, write_id, now, payload)? }
     }
 
     fn remove(key: Key, expected: Revision) fails { Error } {
@@ -108,6 +123,10 @@ pub layer History.Memory: Checkpointer, History {
 
     fn keys(thread: str) -> Vec<Key> fails { Error } {
         std.sync.Shared.with_mutex(store, |mut h: Heads| -> Vec<Key> { h.keys(thread) })
+    }
+
+    fn threads() -> Vec<Thread> fails { Error } {
+        std.sync.Shared.with_mutex(store, |mut h: Heads| -> Vec<Thread> { h.threads() })
     }
 
     fn read(key: Key, revision: Revision) -> Option<Record> fails { Error } {

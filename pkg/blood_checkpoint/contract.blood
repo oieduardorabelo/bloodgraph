@@ -94,6 +94,40 @@ pub fn check_saver() needs { Checkpointer, std.test.Asserts } fails { Error, std
     deletion()?
 }
 
+priv fn saved_at(k: Key) -> i64 needs { Checkpointer } fails { Error } {
+    let .Some(r) = Checkpointer.latest(k)? else { fail Error.Unavailable }
+    r.saved_at.ns
+}
+
+priv fn thread_times() -> Vec<str> needs { Checkpointer } fails { Error } {
+    let out = ["${t.name}=${t.saved_at.ns}" for t in Checkpointer.threads()?]
+    out.sort()
+    out
+}
+
+/// Needs a clock that moves when it sleeps.
+pub fn check_threads() needs { Checkpointer, std.sys.Clock, std.test.Asserts } fails { Error } {
+    assert thread_times()?.len() == 0
+    let child = Key { thread: "a", scope: ["child"] }
+    let made = Vec<Revision>.new()
+    let times = Vec<i64>.new()
+    for k in [key("a"), child.clone(), key("b")] {
+        let start = std.sys.Clock.wall().ns
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        made.push(Checkpointer.commit(k, .Missing, "w1", payload("one"))?)
+        let time = saved_at(k)?
+        assert time > start && time <= std.sys.Clock.wall().ns
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        assert Checkpointer.commit(k, .Missing, "w1", payload("one"))? == made[made.len() - 1] && saved_at(k)? == time
+        times.push(time)
+    }
+    assert thread_times()? == ["a=${times[1]}", "b=${times[2]}"]
+    Checkpointer.remove(child, made[1])?
+    assert thread_times()? == ["a=${times[0]}", "b=${times[2]}"]
+    Checkpointer.remove(key("a"), made[0])?
+    assert thread_times()? == ["b=${times[2]}"]
+}
+
 /// For savers with concurrent writers.
 pub fn check_saver_race() needs { Checkpointer, std.tasks.Tasks, std.test.Asserts } fails { Error } {
     let first = Checkpointer.commit(key("race"), .Missing, "w0", payload("start"))?
@@ -158,9 +192,11 @@ pub fn check_history() needs { Checkpointer, History, std.test.Asserts } fails {
     let k = key("history")
     assert History.list(k, .None, 10)?.len() == 0 && History.read(k, Revision { number: 1 })? is .None
     let made = Vec<Revision>.new()
+    let times = Vec<i64>.new()
     let head = Head.Missing
     for i in 0..5 {
         let revision = Checkpointer.commit(k, head, "w$i", payload("$i"))?
+        times.push(saved_at(k)?)
         assert Checkpointer.commit(k, head, "w$i", payload("$i"))? == revision
         made.push(revision)
         head = .At(revision)
@@ -174,7 +210,7 @@ pub fn check_history() needs { Checkpointer, History, std.test.Asserts } fails {
     for i in 0..5 {
         let .Some(r) = History.read(k, made[i])? else { fail Error.Unavailable }
         let parent = if i == 0 { Head.Missing } else { Head.At(made[i - 1]) }
-        assert r.payload == payload("$i") && r.revision == made[i] && r.parent == parent && r.write_id == "w$i"
+        assert r.payload == payload("$i") && r.revision == made[i] && r.parent == parent && r.write_id == "w$i" && r.saved_at.ns == times[i]
     }
     // An old revision is never writable again.
     assert refused(commit(k, .At(made[2]), "late", "x"), .Conflict)
