@@ -80,6 +80,30 @@ workflow again. In a batch that still runs, call `wake` first.
 
 See [question_tests.blood](../pkg/blood_runner/question_tests.blood).
 
+## Effects that must not repeat
+
+Send `Ticket.key` with each effect when the service can use it. When it cannot, for example a shell command, `claim` the effect first:
+
+```blood
+let claim = w.claim(ticket, "pay")?
+if claim is .Unsure { number, .. } {
+    // An earlier try may have paid. Check the other system, or ask a person.
+    if find_payment(s)? { return (paid(s), .Next(.Plain)) }
+    claim = w.claim_after_check(ticket, "pay", number)?
+}
+if claim is .Unsure { .. } { return (s, .Stop) }   // another process was faster
+pay(s)?
+```
+
+- When you cannot check, use `ask`. Put the number into the name of the question, `"pay again $number"`, so an old answer never
+  allows a new repeat.
+- Reply `.Wait` and not `.Pause` in such a step. With `.Pause` the run fails with `Claimed`.
+- Stop other processes of the run before you allow a repeat. One of them can still do the effect.
+- `open_claims(key)` lists what is in doubt. Look at it before `migrate` or `fork`.
+- It costs one more save, so use it only where a repeat hurts. Use one name for each effect.
+
+See [claim_tests.blood](../pkg/blood_runner/claim_tests.blood) and [design](design.md#claims).
+
 ## Work in parallel
 
 `fan_out(.Fixed, ..)` starts different nodes. `fan_out(.Spawned, ..)` runs one worker node many times, and the source replies

@@ -1,0 +1,117 @@
+namespace blood_runner
+
+/// Below the visit of a step comes this, then the name. So a claim never meets a question or a child with the same name.
+priv const CLAIM: str = "claim@"
+
+/// - `Mine`: nobody else can have it. Do the effect now.
+/// - `Unsure`: somebody had it and no result was saved. The effect may have happened, or another process does it right now.
+@derive(Copy, Eq)
+pub enum Claim { Mine, Unsure { number: u64, since: std.time.Timestamp } }
+
+/// The save of one claim, next to the run. Its revision is the number.
+@derive(std.Json)
+priv struct Seal { claimed_by: str }
+
+/// `key` is the run that holds it, which can be a child graph. `task` is the same text as `Ticket.task`.
+@derive(Eq)
+pub struct OpenClaim {
+    pub key: blood_checkpoint.Key,
+    pub task: str,
+    pub name: str,
+    pub number: u64,
+    pub since: std.time.Timestamp,
+}
+
+priv fn claims<T>(w: Workflow<T>) -> blood_checkpoint.Codec {
+    let codec = blood_checkpoint.Codec { identity: w.codec.identity.clone(), max_bytes: w.codec.max_bytes }
+    codec.identity.graph = "${codec.identity.graph}/claim"
+    codec
+}
+
+priv fn claim_key<T>(w: Workflow<T>, t: Ticket<T>, name: str) -> blood_checkpoint.Key fails { Error } {
+    let p = own_parent(w, t)?
+    let key = child_key_of(p, t.task, CLAIM)
+    key.scope.push(name.clone())
+    key
+}
+
+/// Call it right before an effect that must not repeat without a check, when the service ignores `Ticket.key`. The claim is
+/// saved before you get `Mine`. Each later call of this step gets `Unsure`, also after a restart. There is no call for
+/// "done": the save of the step ends it. Use one name per effect, and never `Reply.Pause` in such a step.
+pub fn Workflow.claim<T>(w: Workflow<T>, t: Ticket<T>, name: str) -> Claim needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+    take_claim(w, t, name, .None)?
+}
+
+/// You checked that the effect of claim `number` did not happen, or a person allows a repeat. Takes the claim for one more
+/// try. Only one caller gets `Mine` for a number. Stop other processes of this run first, because one can still do the effect.
+pub fn Workflow.claim_after_check<T>(w: Workflow<T>, t: Ticket<T>, name: str, number: u64) -> Claim needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+    take_claim(w, t, name, .Some(number))?
+}
+
+priv fn take_claim<T>(w: Workflow<T>, t: Ticket<T>, name: str, checked: Option<u64>) -> Claim needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+    let key = claim_key(w, t, name)?
+    // Unique per call, so two callers never share one save.
+    let write_id = child_id([new_attempt(t.step), t.task.clone(), name.clone()])
+    let seal = claims(w).encode(Seal { claimed_by: t.attempt.clone() })?
+    while true {
+        let head = match blood_checkpoint.Checkpointer.latest(key)? {
+            .None => {
+                if checked.is_some() { fail Error.Missing }
+                blood_checkpoint.Head.Missing
+            }
+            .Some(r) => {
+                let number = r.revision.number
+                let _ = claims(w).decode<Seal>(r.payload)?
+                if checked != Option.Some(number) { return .Unsure { number, since: r.saved_at } }
+                blood_checkpoint.Head.At(r.revision)
+            }
+        }
+        let _ = blood_checkpoint.Checkpointer.commit(key, head, write_id, seal) catch {
+            blood_checkpoint.Error.CommitUnknown => blood_checkpoint.Checkpointer.commit(key, head, write_id, seal) catch {
+                blood_checkpoint.Error.Conflict => continue,
+                _ => ?
+            },
+            // Another caller was first. Look what it left.
+            blood_checkpoint.Error.Conflict => continue,
+            _ => ?
+        }
+        return .Mine
+    }
+    fail blood_checkpoint.Error.Conflict
+}
+
+/// Claims without a saved result in the current step of a run, child graphs included. For people and tools, for example
+/// before `migrate` or `fork`, which start without claims. Like `open_questions` it needs no workflow and is no snapshot.
+pub fn open_claims(key: blood_checkpoint.Key) -> Vec<OpenClaim> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error, Error } {
+    let keys = blood_checkpoint.Checkpointer.keys(key.thread)?
+    let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
+    claims_below(keys, key, record.revision)?
+}
+
+priv fn claims_below(keys: Vec<blood_checkpoint.Key>, key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Vec<OpenClaim> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
+    // Each claim with the task of this step that it is in.
+    let found = [(c.task.clone(), c.clone()) for c in claims_of(keys, key, revision)?]
+    for task in tasks_below(keys, key, revision)? {
+        for (child, record) in children_of(keys, key, revision, task)? {
+            for c in claims_below(keys, child, record.revision)? { found.push((task.clone(), c.clone())) }
+        }
+    }
+    // A run without claims needs no journal.
+    if found.len() == 0 { return [] }
+    let done = saved_tasks(key, revision)?
+    [c.clone() for (task, c) in found if !done.contains(task)]
+}
+
+/// Claims of the tasks of this one step.
+priv fn claims_of(keys: Vec<blood_checkpoint.Key>, key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Vec<OpenClaim> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error } {
+    let found = Vec<OpenClaim>.new()
+    let at = key.scope.len()
+    for k in keys {
+        if k.scope.len() != at + 3 || !starts_with(k.scope, key.scope) || k.scope[at + 1] != CLAIM { continue }
+        let task = std.text.strip_suffix(k.scope[at], visit_path("", revision)) catch { NotFound => continue }
+        let .Some(r) = blood_checkpoint.Checkpointer.latest(k)? else { continue }
+        let _ = r.payload.field<str>("claimed_by")?
+        found.push(OpenClaim { key: key.clone(), task, name: k.scope[at + 2].clone(), number: r.revision.number, since: r.saved_at })
+    }
+    found
+}

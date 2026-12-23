@@ -74,16 +74,24 @@ pub fn open_questions(key: blood_checkpoint.Key) -> Vec<Question> needs { blood_
 /// Open pauses of the children that this task entered.
 priv fn questions(keys: Vec<blood_checkpoint.Key>, parent: blood_checkpoint.Key, revision: blood_checkpoint.Revision, task: str) -> Vec<Question> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
     let found = Vec<Question>.new()
+    for (key, record) in children_of(keys, parent, revision, task)? {
+        for q in asked_by(keys, key, record)? { found.push(q.clone()) }
+    }
+    found
+}
+
+/// The child graphs and questions of this task, right below `parent`.
+priv fn children_of(keys: Vec<blood_checkpoint.Key>, parent: blood_checkpoint.Key, revision: blood_checkpoint.Revision, task: str) -> Vec<(blood_checkpoint.Key, blood_checkpoint.Record)> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error } {
+    let found = Vec<(blood_checkpoint.Key, blood_checkpoint.Record)>.new()
     let path = parent.scope.clone()
     path.push(visit_path(task, revision))
     for key in keys {
         if key.scope.len() != path.len() + 1 || !starts_with(key.scope, path) { continue }
         let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { continue }
-        for q in asked_by(keys, key, record)? { found.push(q.clone()) }
+        found.push((key.clone(), record))
     }
-    for (caller, key, record) in remembering(keys, parent)? {
-        if caller != (Caller { task: task.clone(), revision }) { continue }
-        for q in asked_by(keys, key, record)? { found.push(q.clone()) }
+    for (caller, key, record) in move remembering(keys, parent)? {
+        if caller == (Caller { task: task.clone(), revision }) { found.push((key.clone(), record)) }
     }
     found
 }

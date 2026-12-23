@@ -82,8 +82,12 @@ pub fn delete_thread(thread: str) needs { Checkpointer, TaskJournal } fails { Er
 }
 
 /// Deletes only these runs. A child graph that stays would give its memory to a new run with the key of its parent, so
-/// also name the children.
-pub fn delete_keys(keys: Vec<Key>) needs { Checkpointer, TaskJournal } fails { Error } { for key in keys { delete_one(key)? } }
+/// also name the children. Parents go first, so a delete that stops halfway never leaves a run without its claims.
+pub fn delete_keys(keys: Vec<Key>) needs { Checkpointer, TaskJournal } fails { Error } {
+    let parents_first = keys.clone()
+    parents_first.sort_by_key() { k => k.scope.len() }
+    for key in parents_first { delete_one(key)? }
+}
 
 priv fn delete_one(key: Key) needs { Checkpointer, TaskJournal } fails { Error } {
     let .Some(r) = Checkpointer.latest(key)? else { return }

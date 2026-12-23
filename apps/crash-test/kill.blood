@@ -50,9 +50,9 @@ priv fn undisturbed(program: str, saver: str, folder: str) -> Vec<str> needs { s
     keys
 }
 
-/// Kills one durable run at random moments until it finishes. Returns the kills, the repeated effects and how
-/// many effects came before the last start.
-priv fn survive(program: str, saver: str, folder: str, run: u64, keys: Vec<str>) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Broken } {
+/// Kills one durable run at random moments until it finishes. Returns the kills, the repeated effects, how many
+/// effects came before the last start, and how often a payment was in doubt.
+priv fn survive(program: str, saver: str, folder: str, run: u64, keys: Vec<str>) -> (u64, u64, u64, u64) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Broken } {
     let wanted = "${std.json.encode(expected())}\n"
     let kills: u64 = 0
     let before: u64 = 0
@@ -80,12 +80,18 @@ priv fn survive(program: str, saver: str, folder: str, run: u64, keys: Vec<str>)
     let notes = lines_of("$folder/notes")?
     if notes.len() < ROUNDS { fail Broken { reason: "a failure note is missing" } }
     for note in notes { if note != "1 $TRIAL" { fail Broken { reason: "wrong failure note: $note" } } }
+    // Only without a second process: two living ones can both see "not paid".
+    let payments = lines_of("$folder/payments")?
+    let paid = payments.clone()
+    paid.sort()
+    paid.dedup()
+    if paid.len() != ROUNDS || payments.len() != ROUNDS { fail Broken { reason: "${payments.len()} payments for ${paid.len()} of $ROUNDS rounds" } }
     check_end(program, saver, folder, keys)?
     let early = [effects[i].clone() for i in 0..before]
     early.sort()
     early.dedup()
     if early.len() * 2 < keys.len() { fail Broken { reason: "the kills reached only ${early.len()} effects" } }
-    (kills, effects.len() - keys.len(), early.len())
+    (kills, effects.len() - keys.len(), early.len(), lines_of("$folder/doubts")?.len())
 }
 
 priv fn finished(end: End) -> bool { end is .Done(out) && out == "${std.json.encode(expected())}\n" }
@@ -111,8 +117,8 @@ priv fn report(program: str, saver: str, root: str, run: u64, keys: Vec<str>) ->
     let folder = "$root/$saver-$run"
     try {
         std.sys.Fs.make_dir_all(folder)?
-        let (kills, repeated, early) = survive(program, saver, folder, run, keys)?
-        Result<str, str>.Ok("$saver run $run: ok after $kills kills, spread over ${early} of ${keys.len()} effects, $repeated repeated with known keys")
+        let (kills, repeated, early, doubts) = survive(program, saver, folder, run, keys)?
+        Result<str, str>.Ok("$saver run $run: ok after $kills kills, spread over ${early} of ${keys.len()} effects, $repeated repeated with known keys, $doubts payments in doubt and none repeated")
     } catch {
         Broken { reason } => .Err("$saver run $run: $reason"),
         std.sys.IoError { kind, .. } => .Err("$saver run $run: $kind"),

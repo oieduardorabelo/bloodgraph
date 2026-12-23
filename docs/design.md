@@ -16,7 +16,7 @@ How BloodGraph works and what it promises. To use it, start with the [guide](gui
    When the place of a saved task result is damaged, such as its file name or its row key, the task runs again with the same key.
 
 An effect can still run twice: when the process dies after the effect and before the save. The service that gets the effect
-must use the key to ignore the repeat.
+must use the key to ignore the repeat. For a service that cannot, see [Claims](#claims).
 
 ## Why there are no durability modes
 
@@ -95,6 +95,33 @@ its save.
 `ask` saves a question next to the run, under the key that a child graph of the step would have. So the parent saves nothing and
 keeps its key, and siblings go on. A question has one save for each time it is asked and one for each answer. Its ID depends on
 the save before it, so a late answer never fits a newer question.
+
+## Claims
+
+No library can know if an effect happened before a crash. `claim` makes sure that the step learns that it **may** have happened.
+The claim is saved next to the run before the effect. The parent saves nothing, so its key stays.
+
+| Crash | Next run |
+|---|---|
+| Before the claim is saved | `Mine`. Nothing happened. |
+| After the claim, before the effect | `Unsure`. One check too many, but safe. |
+| After the effect, before the save of the step | `Unsure`. This is the case that we want. |
+| After the save of the step | The step does not run again. |
+
+- **Proof:** only a confirmed save of the step, or `record` in a worker, ends a claim. The claim stays on disk until
+  `prune_children`, so a late process with an old ticket gets `Unsure` and never `Mine`.
+- **Owner:** each call has its own write ID, so two processes that claim at once cannot both get `Mine`.
+- **Number:** the revision of the claim. An answer "repeat" is for one number. When the repeat also dies, the next doubt has a new
+  number and needs a new answer.
+- **Place:** below the visit of the step, with `claim@` before the name. So a claim never meets a question or a child of that name.
+- **Delete:** parents go before children, so a delete that stops halfway never leaves a run without its claims.
+- **Pause:** `.Pause` saves the run and gives the step a new key, so the claim would be lost. The runner refuses it with `Claimed`.
+
+Limits:
+
+- **Two living processes.** `Unsure` can mean that another process does the effect right now. Stop it before you allow a repeat.
+  The refusal of `.Pause` also cannot see a claim that another process saves at the same moment.
+- **`migrate` and `fork` start without claims.** Look at `open_claims` first.
 
 ## Tests
 

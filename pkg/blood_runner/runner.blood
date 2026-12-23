@@ -35,8 +35,9 @@ pub enum Status { Finished, Paused(Pause), Waiting(Vec<Pause>), Tasks, Stopped }
 /// - `WrongWorkflow`: another graph or version.
 /// - `NotFinished`: a new turn can only start at END.
 /// - `Shared`: two tasks of one step entered the same remembering child.
+/// - `Claimed`: a step with a claim, also in its child graph, replied `Pause`, which would lose the claim. Use `ask` and `Wait`.
 @derive(Copy, Eq)
-pub enum Error { NotPaused, WrongPause, Unsettled, Missing, WrongMode, NotParallel, WrongBatch, WrongWorkflow, NotFinished, Shared, NoCapacity }
+pub enum Error { NotPaused, WrongPause, Unsettled, Missing, WrongMode, NotParallel, WrongBatch, WrongWorkflow, NotFinished, Shared, Claimed, NoCapacity }
 
 /// Saved together or not at all.
 @derive(std.Json)
@@ -291,9 +292,23 @@ pub fn Workflow.run<T: std.Clone, S: std.Json + std.Clone, E>(w: Workflow<T>, mu
     .Finished
 }
 
-priv fn Run.save<S: std.Json + std.Clone>(mut r: Run<S>, codec: blood_checkpoint.Codec) needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, Error } {
+/// A pause saves the run, so the step and its children would get new keys and lose their claims. Then the handler has to
+/// run again.
+priv fn Run.keep_claims<S>(mut r: Run<S>, next: Place<S>) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer } fails { blood_checkpoint.Error, Error } {
+    let .Some(p) = parent_of(r) else { return }
+    if next.progress.pause.is_none() || r.confirmed.progress.pause.is_some() { return }
+    if claims_below(blood_checkpoint.Checkpointer.keys(p.key.thread)?, p.key, p.revision)?.len() == 0 { return }
+    r.pending = .None
+    let step = next.progress.position.outcomes.len()
+    let ready = try r.confirmed.cursor.ready()
+    if ready is .Ok(.Node(node)) { Observer.emit(source_of(r), .Failed { node: node.name(), step }) }
+    fail Error.Claimed
+}
+
+priv fn Run.save<S: std.Json + std.Clone>(mut r: Run<S>, codec: blood_checkpoint.Codec) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer } fails { blood_checkpoint.Error, Error } {
     let .Durable { key, writes, head } = r.mode.clone() else { fail Error.WrongMode }
     let .Some(next) = r.pending.clone() else { return }
+    r.keep_claims(next)?
     let revision = try { blood_checkpoint.Checkpointer.commit(key, head, "${r.id}/$writes", codec.encode(next.progress)?)? } catch {
         e => {
             Observer.emit(source_of(r), .SaveFailed { step: next.progress.position.outcomes.len(), error: e })

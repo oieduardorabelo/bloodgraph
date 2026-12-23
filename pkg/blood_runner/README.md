@@ -8,6 +8,7 @@ Runs the handlers of a [`blood_graph`](../blood_graph/) and saves every step wit
 | Start, continue | `Workflow.start`, `Workflow.resume`, then `Workflow.run` |
 | Wait for a person | reply `.Pause(name)`, later `Run.answer` |
 | Parallel tasks | `Workflow.open`, `Batch.next`, `Workflow.record`, `Batch.settle`, `Workflow.join` |
+| An effect that must not repeat without a check | `Workflow.claim`, `Workflow.claim_after_check`, `open_claims` |
 | Stop before a step, continue later | reply `.Stop` |
 | Child graph | `Workflow.enter`. When it asks, reply `.Wait(pauses)` or return `Ticket.wait`. |
 | Child graph that remembers earlier visits | `Workflow.enter_again` |

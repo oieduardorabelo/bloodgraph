@@ -19,7 +19,8 @@ functions in a graph, and the runtime saves every step.
 - **Durable.** With a disk saver, the next step starts only after the last one is saved. Kill the process at any moment and
   resume the run: it continues.
 - **Safe retries.** Every step gets a stable key. Send it to a service that
-  supports idempotency keys, and a repeat after a crash does nothing.
+  supports idempotency keys, and a repeat after a crash does nothing. For other services, a step can save a claim first, and
+  learns after a crash that it must check.
 - **Human in the loop.** A step can pause for days. The answer can come from another process, and it works only once.
 - **Parallel work.** Fan out to many workers, limit how many run, and join in a fixed order. A worker whose result is
   saved does not run again after a crash.
@@ -127,7 +128,7 @@ Need Postgres, streaming or ready-made agents today? Use LangGraph.
 
 `make -j3 verify` runs all of this offline:
 
-- A real program is killed up to 30 times per run, on both savers. It must continue, not start
+- A real program is killed up to 80 times per run, on both savers. It must continue, not start
   over, and end with the same result and the same effect keys as a run without kills.
 - Three real processes race on one run while some are killed. The history has the right length, and no two
   processes report the same save.

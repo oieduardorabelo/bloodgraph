@@ -129,6 +129,18 @@ priv fn close_round(w: blood_runner.Workflow<Stage>, c: blood_runner.Workflow<Pa
     .Ok(Sum { round: s.round + 1, ledger: r.state().value, approved: s.approved + approval.amount, ..s.clone() })
 }
 
+/// A bank that ignores the key. Its list of payments is the check.
+priv fn pay_once(w: blood_runner.Workflow<Stage>, t: blood_runner.Ticket<Stage>, folder: str) needs { blood_checkpoint.Checkpointer, std.sys.Fs } fails { blood_checkpoint.Error, blood_runner.Error, std.sys.IoError, std.Malformed } {
+    let claim = w.claim(t, "pay")?
+    if claim is .Unsure { number, .. } {
+        append("$folder/doubts", t.key)?
+        if lines_of("$folder/payments")?.contains(t.key) { return }
+        claim = w.claim_after_check(t, "pay", number)?
+    }
+    if claim is .Unsure { .. } { fail blood_checkpoint.Error.Conflict }
+    append("$folder/payments", t.key)?
+}
+
 priv fn add_digit(folder: str, t: blood_runner.Ticket<Part>, s: Piece) -> (Piece, blood_runner.Reply) needs { std.sys.Fs } fails { std.sys.IoError } {
     effect(folder, t.key)?
     (Piece { value: s.value * 10 + s.index + 1, ..s }, .Next(.Plain))
@@ -137,6 +149,7 @@ priv fn add_digit(folder: str, t: blood_runner.Ticket<Part>, s: Piece) -> (Piece
 priv fn step(w: blood_runner.Workflow<Stage>, c: blood_runner.Workflow<Part>, t: blood_runner.Ticket<Stage>, s: Sum, folder: str) -> (Sum, blood_runner.Reply) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs } fails { Setback } {
     try {
         if t.tag != .Merge {
+            pay_once(w, t, folder)?
             effect(folder, t.key)?
             return (s.clone(), .Next(.Spawn { branch: "", count: WORKERS }))
         }

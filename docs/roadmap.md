@@ -41,8 +41,7 @@ December 2026.
 - [x] Lost workers, graceful stop, restart of a hung process *(recipe)*
 - [ ] **M** Ready-made retry, timeout and recovery for a node, with defaults for the whole graph
 - [ ] **M** Idle timeout: stop a step that shows no progress
-- [ ] **M** A node that never repeats without a check, for services that ignore the key. Its start is saved. When it comes back
-  after a crash without a result, it checks the other system or asks a person.
+- [x] Effects that never repeat without a check, for services that ignore the key
 
 ## Questions to a person
 
@@ -110,13 +109,12 @@ Only [examples/agent](../examples/agent/) exists, with a fake model.
 
 ## Order
 
-1. **Check before a repeat:** the node for services that ignore the key. [Proposal](repeat-proposal.md)
-2. **One real agent**, as an app: a real model through [openrouter-blood-sdk](https://github.com/oieduardorabelo/openrouter-blood-sdk),
+1. **One real agent**, as an app: a real model through [openrouter-blood-sdk](https://github.com/oieduardorabelo/openrouter-blood-sdk),
    streamed text, two or three tools, and a question before a dangerous one. The tests keep a fake model.
-3. **Packages from what worked there:** messages, tools, the agent loop.
-4. **What the agent missed most.** Probably `Store` and ready-made retry.
-5. **Later:** OpenTelemetry, `Cache`, a schema of the answer, Postgres, Redis, search by meaning, time travel inside child graphs.
-6. **CI.**
+2. **Packages from what worked there:** messages, tools, the agent loop.
+3. **What the agent missed most.** Probably `Store` and ready-made retry.
+4. **Later:** OpenTelemetry, `Cache`, a schema of the answer, Postgres, Redis, search by meaning, time travel inside child graphs.
+5. **CI.**
 
 A real app comes before more core features, so that needs choose them and not a comparison.
 

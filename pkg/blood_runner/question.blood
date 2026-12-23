@@ -26,9 +26,14 @@ priv fn inquiries<T>(w: Workflow<T>) -> blood_checkpoint.Codec {
 }
 
 priv fn Workflow.question_key<T>(w: Workflow<T>, t: Ticket<T>, name: str) -> blood_checkpoint.Key fails { Error } {
+    child_key_of(own_parent(w, t)?, t.task, name)
+}
+
+/// Refuses a ticket of another workflow.
+priv fn own_parent<T>(w: Workflow<T>, t: Ticket<T>) -> Parent fails { Error } {
     let .Some(p) = t.parent.clone() else { fail Error.WrongMode }
     if p.identity != w.codec.identity { fail Error.WrongWorkflow }
-    child_key_of(p, t.task, name)
+    p
 }
 
 /// Save a question to a person, or find its answer. Any node or worker of a durable run can ask, also several questions

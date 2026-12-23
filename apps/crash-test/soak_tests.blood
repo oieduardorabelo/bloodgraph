@@ -49,12 +49,16 @@ priv shareable service World {
     fn effect(key: str, what: str);
     fn done() -> Vec<str>;
     fn mixed() -> bool;
+    /// A bank that ignores the key. A second payment for one key is a mistake of the core.
+    fn pay(key: str);
+    fn is_paid(key: str) -> bool;
+    fn payments() -> u64;
     /// `Snapshot.tasks` showed something that cannot be.
     fn misread();
     fn misreads() -> u64;
 }
 
-priv struct Deeds { by_key: Map<str, str>, mixed: bool = false, misreads: u64 = 0 }
+priv struct Deeds { by_key: Map<str, str>, paid: Vec<str> = [], mixed: bool = false, misreads: u64 = 0 }
 
 priv layer Watched: World {
     let deeds: std.sync.Shared<std.sync.Mutex<Deeds>> = std.sync.Shared.new_mutex<Deeds>(Deeds { by_key: Map.new<str, str>() })
@@ -73,6 +77,14 @@ priv layer Watched: World {
         })
     }
     fn mixed() -> bool { std.sync.Shared.with_mutex(deeds, |mut d: Deeds| -> bool { d.mixed }) }
+    fn pay(key: str) {
+        std.sync.Shared.with_mutex(deeds, |mut d: Deeds| -> () {
+            if d.paid.contains(key) { d.mixed = true }
+            d.paid.push(key.clone())
+        })
+    }
+    fn is_paid(key: str) -> bool { std.sync.Shared.with_mutex(deeds, |mut d: Deeds| -> bool { d.paid.contains(key) }) }
+    fn payments() -> u64 { std.sync.Shared.with_mutex(deeds, |mut d: Deeds| -> u64 { d.paid.len() }) }
     fn misread() { std.sync.Shared.with_mutex(deeds, |mut d: Deeds| -> () { d.misreads += 1 }) }
     fn misreads() -> u64 { std.sync.Shared.with_mutex(deeds, |mut d: Deeds| -> u64 { d.misreads }) }
 }
@@ -250,6 +262,18 @@ priv fn answer_data(w: blood_runner.Workflow<Spot>, name: str) needs { blood_che
     }
 }
 
+/// The other process of this test never stands between the look and the payment, so the look is a proof.
+priv fn pay_bank(w: blood_runner.Workflow<Spot>, t: blood_runner.Ticket<Spot>, risk: u64) needs { blood_checkpoint.Checkpointer, World, Dice } fails { Boom } {
+    let claim = w.claim(t, "pay") catch { _ => fail Boom {} }
+    if claim is .Unsure { number, .. } {
+        if World.is_paid(t.key) { return }
+        claim = w.claim_after_check(t, "pay", number) catch { _ => fail Boom {} }
+    }
+    if claim is .Unsure { .. } || chance(risk) { fail Boom {} }
+    World.pay(t.key)
+    if chance(risk) { fail Boom {} }
+}
+
 priv fn act(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Spot>, s: Tale, answers: Vec<blood_runner.Pause>, risk: u64) -> (Tale, blood_runner.Reply) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { Boom } {
     let i = t.tag.seg
     let next = s.clone()
@@ -283,6 +307,7 @@ priv fn act(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Wo
                 .Value(v) => next.log.push(v),
             }
         }
+        .Plain => pay_bank(w, t, risk)?,
         .Loop { times, .. } => {
             let again = s.loops[i] < times
             if again { next.loops[i] += 1 }
@@ -438,13 +463,14 @@ priv fn live(plan: Vec<Seg>, risk: u64) -> Tale needs { blood_checkpoint.Checkpo
     fail Boom {}
 }
 
-@derive(Eq) priv struct Life { end: Tale, work: Vec<str>, revisions: u64, memory: u64 }
+@derive(Eq) priv struct Life { end: Tale, work: Vec<str>, revisions: u64, memory: u64, payments: u64 }
 
 priv fn predict(plan: Vec<Seg>) -> Life {
     let s = Tale { loops: [0u64 for _ in plan] }
     let work = Vec<str>.new()
     let revisions: u64 = 1
     let memory: u64 = 0
+    let payments: u64 = 0
     for turn in 1..=2u64 {
         if turn == 2 {
             s.turn = 2
@@ -457,7 +483,7 @@ priv fn predict(plan: Vec<Seg>) -> Life {
             let what = "s$i $here"
             let next = i + 1
             match plan[i] {
-                .Plain => { if asks_with_data(i) { s.log.push(RIGHT) } }
+                .Plain => { if asks_with_data(i) { s.log.push(RIGHT) } else { payments += 1 } }
                 .Fixed(_) | .Spawned { .. } => (),
                 .Loop { back, times } => {
                     if s.loops[i] < times {
@@ -502,7 +528,7 @@ priv fn predict(plan: Vec<Seg>) -> Life {
         }
     }
     work.sort()
-    Life { end: s, work, revisions, memory }
+    Life { end: s, work, revisions, memory, payments }
 }
 
 /// What all children that remember have together.
@@ -522,6 +548,7 @@ priv fn whole_life(plan: Vec<Seg>, risk: u64) -> Life needs { blood_checkpoint.C
         assert !World.mixed()
         let work = World.done()
         let memory = remembered("soak")?
+        let payments = World.payments()
         let w = soak_flow(plan, Dice.below(2) == 0)?
         let from = blood_runner.Origin { key: soak_key("soak"), revision: history[Dice.below(history.len())] }
         let f = w.fork<Spot, Tale>(from, soak_key("fork"), "f", { mut _ => () }, { p => sound(p) })?
@@ -534,14 +561,14 @@ priv fn whole_life(plan: Vec<Seg>, risk: u64) -> Life needs { blood_checkpoint.C
                 f = w.resume<Spot, Tale>(soak_key("fork"), "f$resumed") { p => sound(p) }?
             }
         }
-        assert f.state() == end && World.misreads() == 0
+        assert f.state() == end && World.misreads() == 0 && !World.mixed()
         assert w.look<Spot, Tale>(soak_key("fork")) { p => sound(p) }?.progress.origin == Option.Some(from.clone())
         assert w.look<Spot, Tale>(soak_key("soak")) { p => sound(p) }?.progress.origin is .None
         for name in ["soak", "fork"] {
             blood_checkpoint.delete_thread(name)?
             assert blood_checkpoint.Checkpointer.keys(name)?.len() == 0
         }
-        Life { end, work, revisions: history.len(), memory }
+        Life { end, work, revisions: history.len(), memory, payments }
     }
 }
 
@@ -553,6 +580,7 @@ priv fn compare(seed: u64) needs { blood_checkpoint.Checkpointer, blood_checkpoi
     assert life.work == expected.work
     assert life.revisions == expected.revisions
     assert life.memory == expected.memory
+    assert life.payments == expected.payments
 }
 
 test "random workflows survive a storm in memory" (seed: u64) {
