@@ -467,3 +467,42 @@ test "the write ID does not grow with the depth of children" {
         assert ids.len() == 9
     }
 }
+
+test "children of finished steps can go, and the open ones stay" {
+    let w = trip(20)?
+    let desk = booking()?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent, std.tasks.Tasks.Deterministic } {
+        let r = w.start(thread("trip"), "a", Trip { stops: ["Bonn", "Rome"], rounds: 2 })
+        assert drive_trip(w, mut r)? == Status.Tasks
+        let first = office("", true)
+        assert book_all(w, desk, mut r, 2, first)? is .None
+        assert drive_trip(w, mut r)? == Status.Tasks
+        let second = office("", false)
+        assert book_all(w, desk, mut r, 2, second)? == Option.Some(Trouble.Waiting)
+        let asked = open_questions(thread("trip"))?
+        assert asked.len() == 1 && blood_checkpoint.Checkpointer.keys("trip")?.len() == 5
+        assert prune_children(thread("trip"))? == 2 && prune_children(thread("trip"))? == 0
+        assert open_questions(thread("trip"))? == asked
+        // The waiting child continues where it was, so nothing is reserved again.
+        let again = reopen_trip(w, "trip", "b")?
+        let third = office("", true)
+        assert book_all(w, desk, mut again, 2, third)? is .None
+        assert second.reserved.load(.SeqCst) == 2 && third.reserved.load(.SeqCst) == 0
+        assert drive_trip(w, mut again)? == Status.Finished
+        assert again.state().booked == ["R-Bonn", "R-Rome", "R-Bonn", "R-Rome"]
+
+        // This one belongs to the last step of its parent, but the step above is over.
+        let parent = asked[0].key.clone()
+        let head = desk.look<Desk, Booking>(parent) { _ => true }?.revision
+        let own = blood_checkpoint.Key { thread: "trip", scope: ["archive"] }
+        for key in [child_key(parent, "confirm/0@${head.number}", "deep"), own.clone()] {
+            let extra = desk.start(key, "x", Booking { stop: "Bonn" })
+            assert desk.run<Desk, Booking, Trouble>(mut extra) { d, b => serve(d, b, third)? }? == Status.Finished
+        }
+        assert prune_children(thread("trip"))? == 3
+        assert blood_checkpoint.Checkpointer.keys("trip")?.len() == 2
+        assert desk.look<Desk, Booking>(own) { _ => true }?.next == Next.Finished
+        let nobody = try { prune_children(thread("nobody"))? > 9 } catch { Error.Missing => true, _ => ? }
+        assert nobody
+    }
+}

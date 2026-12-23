@@ -57,11 +57,20 @@ priv fn task_name(node: str, index: u64) -> str { "$node/$index" }
 
 priv fn visit_path(task: str, revision: blood_checkpoint.Revision) -> str { "$task@${revision.number}" }
 
+/// The revision in a `visit_path`. `.None` for a scope that the app made.
+priv fn visited_at(visit: str) -> Option<u64> {
+    let parts = visit.split("@")
+    if parts.len() < 2 { return .None }
+    let n = std.num.parse_u64(parts[parts.len() - 1]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(n)
+}
+
 /// A hash, because the ID of a child of a child would hold text in text in text, and grow with each level.
 priv fn child_id(parts: Vec<str>) -> str { std.text.to_hex(std.hash.blake3(std.bytes.of_str(std.json.encode(parts))).to_vec()) }
 
 /// Start or continue a child graph of this execution. It has its own state, steps and saves. A finished
-/// child runs nothing. `name` separates several children. When the child pauses, reply with
+/// child runs nothing. `name` separates several children: a second call with the same name in one step returns the first
+/// child and ignores `state`. When the child pauses, reply with
 /// `Reply.Wait` or `Ticket.wait`, and the next try enters the same child.
 pub fn Workflow.enter<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t: Ticket<P>, name: str, state: S, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
     let .Some(p) = t.parent.clone() else { fail Error.WrongMode }

@@ -51,7 +51,16 @@ priv fn saved_tasks(key: blood_checkpoint.Key, revision: blood_checkpoint.Revisi
     [r.task.clone() for r in blood_checkpoint.TaskJournal.completed(key, revision)?]
 }
 
-/// Open pauses of the children that this task entered. A child without a pause can wait for its own children.
+/// What a run waits for: its own pause, or those of its child graphs. Empty when nobody has to answer. It needs no
+/// workflow, so it works for every thread of a saver. When the run moves on meanwhile, a question can be old or missing.
+/// An old one is harmless, because `Run.answer` refuses it.
+pub fn open_questions(key: blood_checkpoint.Key) -> Vec<Question> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error, Error } {
+    let below = blood_checkpoint.Checkpointer.keys(key.thread)?
+    let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
+    asked_by(below, key, record)?
+}
+
+/// Open pauses of the children that this task entered.
 priv fn questions(keys: Vec<blood_checkpoint.Key>, parent: blood_checkpoint.Key, revision: blood_checkpoint.Revision, task: str) -> Vec<Question> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
     let found = Vec<Question>.new()
     let path = parent.scope.clone()
@@ -59,15 +68,19 @@ priv fn questions(keys: Vec<blood_checkpoint.Key>, parent: blood_checkpoint.Key,
     for key in keys {
         if key.scope.len() != path.len() + 1 || !starts_with(key.scope, path) { continue }
         let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { continue }
-        if record.payload.field<Option<Pause>>("pause")? is .Some(pause) {
-            found.push(Question { key: key.clone(), pause: pause.clone() })
-            continue
-        }
-        let done = saved_tasks(key, record.revision)?
-        for deeper in tasks_below(keys, key, record.revision) {
-            if done.contains(deeper) { continue }
-            for q in questions(keys, key, record.revision, deeper)? { found.push(q.clone()) }
-        }
+        for q in asked_by(keys, key, record)? { found.push(q.clone()) }
+    }
+    found
+}
+
+/// A run without a pause can wait for its children.
+priv fn asked_by(keys: Vec<blood_checkpoint.Key>, key: blood_checkpoint.Key, record: blood_checkpoint.Record) -> Vec<Question> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
+    if record.payload.field<Option<Pause>>("pause")? is .Some(pause) { return [Question { key: key.clone(), pause: pause.clone() }] }
+    let found = Vec<Question>.new()
+    let done = saved_tasks(key, record.revision)?
+    for task in tasks_below(keys, key, record.revision) {
+        if done.contains(task) { continue }
+        for q in questions(keys, key, record.revision, task)? { found.push(q.clone()) }
     }
     found
 }

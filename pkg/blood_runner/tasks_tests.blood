@@ -33,6 +33,7 @@ test "a parallel step tells saved, waiting and open tasks apart" {
         let key = child_key(thread("trip"), "book/0@${before.revision.number}", "booking")
         let question = Question { key, pause: b.pauses()[0].clone() }
         assert states(before.tasks<Trip>(thread("trip"))?) == [TaskState.Waiting([question.clone()]), TaskState.Saved, TaskState.Open]
+        assert open_questions(thread("trip"))? == [question.clone()] && open_questions(question.key)? == [question.clone()]
         // The key opens the child itself.
         assert desk.look<Desk, Booking>(question.key) { _ => true }?.progress.state.stop == "Bonn"
         while true {
@@ -46,7 +47,7 @@ test "a parallel step tells saved, waiting and open tasks apart" {
         }
         assert states(before.tasks<Trip>(thread("trip"))?) == [TaskState.Saved, TaskState.Saved, TaskState.Saved]
         w.join(mut r, b) { s, write => add(s, write.value) }?
-        assert drive_trip(w, mut r)? == Status.Finished
+        assert drive_trip(w, mut r)? == Status.Finished && open_questions(thread("trip"))?.len() == 0
         assert tasks_error(before, thread("trip")) == Option.Some(blood_checkpoint.Error.Conflict)
         assert w.look<Leg, Trip>(thread("trip")) { _ => true }?.tasks<Trip>(thread("trip"))?.len() == 0
     }
@@ -85,8 +86,10 @@ test "a single node shows the question of a child of its child" {
         let middle = child_key(thread("solo"), "only/0@${s.revision.number}", "middle")
         let inner = w.look<Solo, Trip>(middle) { _ => true }?
         let key = child_key(middle, "only/0@${inner.revision.number}", "booking")
-        let expected = [Task { name: "only/0", state: .Waiting([Question { key, pause: asked[0].clone() }]) }]
+        let expected = [Task { name: "only/0", state: .Waiting([Question { key: key.clone(), pause: asked[0].clone() }]) }]
         assert s.tasks<Trip>(thread("solo"))? == expected
+        assert open_questions(thread("solo"))? == [Question { key, pause: asked[0].clone() }]
+        assert prune_children(thread("solo"))? == 0
         // The runner does not use a saved result here, so it must not hide the question.
         let _ = blood_checkpoint.TaskJournal.record(thread("solo"), s.revision, "only/0", w.codec.encode("x")?)?
         assert s.tasks<Trip>(thread("solo"))? == expected
@@ -103,7 +106,7 @@ test "a question from an earlier visit of the node does not count" {
         let old = desk.start(child_key(thread("solo"), "only/0@99", "booking"), "b", Booking { stop: "Rome", asks: true })
         assert desk.run<Desk, Booking, Trouble>(mut old) { d, b => serve(d, b, o)? }? is .Paused(_)
         let s = w.look<Solo, Trip>(thread("solo")) { _ => true }?
-        assert states(s.tasks<Trip>(thread("solo"))?) == [TaskState.Open]
+        assert states(s.tasks<Trip>(thread("solo"))?) == [TaskState.Open] && open_questions(thread("solo"))?.len() == 0
     }
 }
 
@@ -133,6 +136,7 @@ test "a parallel child shows only the questions of its unfinished tasks" {
         let tasks = w.look<Solo, Trip>(thread("solo")) { _ => true }?.tasks<Trip>(thread("solo"))?
         let .Waiting(open) = tasks[0].state else { fail Error.Missing }
         assert tasks.len() == 1 && open.len() == 1 && asked == [open[0].pause.clone()]
+        assert open_questions(thread("solo"))? == open
         assert desk.look<Desk, Booking>(open[0].key) { _ => true }?.progress.state.stop == "Rome"
     }
 }
@@ -143,6 +147,12 @@ test "a paused run has no tasks and needs no journal" {
     provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Disabled, Observer.Silent } {
         paused(w, mut sends)?
         let s = w.look<Step, Payment>(thread("pay")) { p => authorized(p) }?
-        assert s.next is .Paused(_) && s.tasks<Payment>(thread("pay"))?.len() == 0
+        let .Paused(pause) = s.next else { fail Error.NotPaused }
+        assert s.tasks<Payment>(thread("pay"))?.len() == 0
+        provide { blood_checkpoint.TaskJournal.Memory } {
+            assert open_questions(thread("pay"))? == [Question { key: thread("pay"), pause: pause.clone() }]
+            let nobody = try { open_questions(thread("nobody"))?.len() > 9 } catch { Error.Missing => true, _ => ? }
+            assert nobody
+        }
     }
 }

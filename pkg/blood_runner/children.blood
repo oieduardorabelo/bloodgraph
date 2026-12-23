@@ -1,0 +1,35 @@
+namespace blood_runner
+
+/// Delete the child graphs of steps that are over. No later step can enter them again. Children of the current step stay.
+/// Returns how many it deleted. Stop all processes of the thread first: one that still works on an old step would start
+/// its child again and repeat the effects under new keys. Repeat it after a failure.
+pub fn prune_children(key: blood_checkpoint.Key) -> u64 needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error, Error } {
+    // First the keys, then the heads. So a child that starts meanwhile is not in the list.
+    let keys = blood_checkpoint.Checkpointer.keys(key.thread)?
+    let heads = Map.new<blood_checkpoint.Key, u64>()
+    for k in keys {
+        if blood_checkpoint.Checkpointer.latest(k)? is .Some(r) { heads.insert(k.clone(), r.revision.number) }
+    }
+    if heads.get_cloned(key) is .None { fail Error.Missing }
+    let deleted: u64 = 0
+    for k in keys {
+        if !starts_with(k.scope, key.scope) || !is_over(heads, key, k) { continue }
+        blood_checkpoint.delete_key(k)?
+        deleted += 1
+    }
+    deleted
+}
+
+/// Looks at each parent between `top` and `child`. A parent without a head was deleted before.
+priv fn is_over(heads: Map<blood_checkpoint.Key, u64>, top: blood_checkpoint.Key, child: blood_checkpoint.Key) -> bool {
+    let parent = top.clone()
+    let at = top.scope.len()
+    while at + 2 <= child.scope.len() {
+        let .Some(revision) = visited_at(child.scope[at]) else { return false }
+        if (heads.get_cloned(parent) ?? std.u64.MAX) > revision { return true }
+        parent.scope.push(child.scope[at].clone())
+        parent.scope.push(child.scope[at + 1].clone())
+        at += 2
+    }
+    false
+}
