@@ -8,14 +8,6 @@ namespace blood_runner
 @derive(Eq)
 pub enum TaskState { Open, Saved, Waiting(Vec<Question>), Failed { count: u64, at: std.time.Timestamp, reason: Option<str> } }
 
-/// `key` is where the question is saved: a child graph with an open pause, also a child of a child, or a question from
-/// `ask`. Only the first kind works with `look`.
-@derive(Eq)
-pub struct Question {
-    pub key: blood_checkpoint.Key,
-    pub pause: Pause,
-}
-
 /// `name` is the same text as `Ticket.task`.
 @derive(Eq)
 pub struct Task {
@@ -60,82 +52,4 @@ priv fn failure_state(failures: Vec<blood_checkpoint.Failure>, task: str) -> Tas
 
 priv fn saved_tasks(key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Vec<str> needs { blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
     [r.task.clone() for r in blood_checkpoint.TaskJournal.completed(key, revision)?]
-}
-
-/// What a run waits for: its own pause, or those of its child graphs. Empty when nobody has to answer. It needs no
-/// workflow, so it works for every thread of a saver. When the run moves on meanwhile, a question can be old or missing.
-/// An old one is harmless, because `Run.answer` refuses it.
-pub fn open_questions(key: blood_checkpoint.Key) -> Vec<Question> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error, Error } {
-    let below = blood_checkpoint.Checkpointer.keys(key.thread)?
-    let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
-    asked_by(below, key, record)?
-}
-
-/// Open pauses of the children that this task entered.
-priv fn questions(keys: Vec<blood_checkpoint.Key>, parent: blood_checkpoint.Key, revision: blood_checkpoint.Revision, task: str) -> Vec<Question> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
-    let found = Vec<Question>.new()
-    for (key, record) in children_of(keys, parent, revision, task)? {
-        for q in asked_by(keys, key, record)? { found.push(q.clone()) }
-    }
-    found
-}
-
-/// The child graphs and questions of this task, right below `parent`.
-priv fn children_of(keys: Vec<blood_checkpoint.Key>, parent: blood_checkpoint.Key, revision: blood_checkpoint.Revision, task: str) -> Vec<(blood_checkpoint.Key, blood_checkpoint.Record)> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error } {
-    let found = Vec<(blood_checkpoint.Key, blood_checkpoint.Record)>.new()
-    let path = parent.scope.clone()
-    path.push(visit_path(task, revision))
-    for key in keys {
-        if key.scope.len() != path.len() + 1 || !starts_with(key.scope, path) { continue }
-        let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { continue }
-        found.push((key.clone(), record))
-    }
-    for (caller, key, record) in move remembering(keys, parent)? {
-        if caller == (Caller { task: task.clone(), revision }) { found.push((key.clone(), record)) }
-    }
-    found
-}
-
-/// The children from `enter_again` right below `parent`, each with the step that it works for.
-priv fn remembering(keys: Vec<blood_checkpoint.Key>, parent: blood_checkpoint.Key) -> Vec<(Caller, blood_checkpoint.Key, blood_checkpoint.Record)> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error } {
-    let found = Vec<(Caller, blood_checkpoint.Key, blood_checkpoint.Record)>.new()
-    for key in keys {
-        if key.scope.len() != parent.scope.len() + 2 || !starts_with(key.scope, parent.scope) || key.scope[parent.scope.len()] != MEMORY { continue }
-        let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { continue }
-        let .Some(caller) = record.payload.field<Option<Caller>>("caller")? else { fail blood_checkpoint.Error.Corrupt }
-        found.push((caller, key.clone(), record))
-    }
-    found
-}
-
-/// A run without a pause can wait for its children.
-priv fn asked_by(keys: Vec<blood_checkpoint.Key>, key: blood_checkpoint.Key, record: blood_checkpoint.Record) -> Vec<Question> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
-    if record.payload.field<Option<Pause>>("pause")? is .Some(pause) { return [Question { key: key.clone(), pause: pause.clone() }] }
-    let found = Vec<Question>.new()
-    let done = saved_tasks(key, record.revision)?
-    for task in tasks_below(keys, key, record.revision)? {
-        if done.contains(task) { continue }
-        for q in questions(keys, key, record.revision, task)? { found.push(q.clone()) }
-    }
-    found
-}
-
-/// Tasks of `key` at this revision that entered a child.
-priv fn tasks_below(keys: Vec<blood_checkpoint.Key>, key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Vec<str> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error } {
-    let tasks = Vec<str>.new()
-    for k in keys {
-        if k.scope.len() != key.scope.len() + 2 || !starts_with(k.scope, key.scope) { continue }
-        let task = std.text.strip_suffix(k.scope[key.scope.len()], visit_path("", revision)) catch { NotFound => continue }
-        if !tasks.contains(task) { tasks.push(task) }
-    }
-    for (caller, _, _) in remembering(keys, key)? {
-        if caller.revision == revision && !tasks.contains(caller.task) { tasks.push(caller.task.clone()) }
-    }
-    tasks
-}
-
-priv fn starts_with(scope: Vec<str>, path: Vec<str>) -> bool {
-    if scope.len() < path.len() { return false }
-    for i in 0..path.len() { if scope[i] != path[i] { return false } }
-    true
 }

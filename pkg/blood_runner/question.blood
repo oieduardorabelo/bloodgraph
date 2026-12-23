@@ -1,5 +1,13 @@
 namespace blood_runner
 
+/// `key` is where the question is saved: a child graph with an open pause, also a child of a child, or a question from
+/// `ask`. Only the first kind works with `look`.
+@derive(Eq)
+pub struct Question {
+    pub key: blood_checkpoint.Key,
+    pub pause: Pause,
+}
+
 /// What `ask` finds for a question.
 pub enum Asked<A> { Open(Pause), Answered(A) }
 
@@ -18,22 +26,8 @@ priv fn Inquiry.asked<Q, A: std.Clone>(i: Inquiry<Q, A>) -> Asked<A> fails { blo
     fail blood_checkpoint.Error.Corrupt
 }
 
-/// Questions are not runs, so neither `look` nor `enter` can take one for a child graph.
-priv fn inquiries<T>(w: Workflow<T>) -> blood_checkpoint.Codec {
-    let codec = blood_checkpoint.Codec { identity: w.codec.identity.clone(), max_bytes: w.codec.max_bytes }
-    codec.identity.graph = "${codec.identity.graph}/question"
-    codec
-}
-
 priv fn Workflow.question_key<T>(w: Workflow<T>, t: Ticket<T>, name: str) -> blood_checkpoint.Key fails { Error } {
     child_key_of(own_parent(w, t)?, t.task, name)
-}
-
-/// Refuses a ticket of another workflow.
-priv fn own_parent<T>(w: Workflow<T>, t: Ticket<T>) -> Parent fails { Error } {
-    let .Some(p) = t.parent.clone() else { fail Error.WrongMode }
-    if p.identity != w.codec.identity { fail Error.WrongWorkflow }
-    p
 }
 
 /// Save a question to a person, or find its answer. Any node or worker of a durable run can ask, also several questions
@@ -42,7 +36,7 @@ priv fn own_parent<T>(w: Workflow<T>, t: Ticket<T>) -> Parent fails { Error } {
 pub fn Workflow.ask<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, question: Q) -> Asked<A> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
     let key = w.question_key(t, name)?
     let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { return w.put_question<T, Q, A>(t, name, .Missing, question)? }
-    inquiries(w).decode<Inquiry<Q, A>>(record.payload)?.asked()?
+    codec_beside(w, "question").decode<Inquiry<Q, A>>(record.payload)?.asked()?
 }
 
 /// After the answer `wrong`: ask the same person again, for example with a hint in the data. The new question has a new
@@ -51,7 +45,7 @@ pub fn Workflow.ask<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Work
 pub fn Workflow.ask_again<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, wrong: A, question: Q) -> Asked<A> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
     let key = w.question_key(t, name)?
     let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
-    let now = inquiries(w).decode<Inquiry<Q, A>>(record.payload)?.asked()?
+    let now = codec_beside(w, "question").decode<Inquiry<Q, A>>(record.payload)?.asked()?
     if !(now is .Answered(a) && std.json.encode(a) == std.json.encode(wrong)) { return now }
     w.put_question<T, Q, A>(t, name, .At(record.revision), question)?
 }
@@ -63,13 +57,13 @@ priv fn Workflow.put_question<T, Q: std.Json + std.Clone, A: std.Json + std.Clon
     let id = child_id([t.step.clone(), t.task.clone(), name.clone(), "$number"])
     let next = Inquiry<Q, A> { pause: .Some(Pause { name: name.clone(), id: id.clone() }), question: question.clone(), answer: .None }
     try {
-        let _ = blood_checkpoint.Checkpointer.commit(key, head, id, inquiries(w).encode(next)?)?
+        let _ = blood_checkpoint.Checkpointer.commit(key, head, id, codec_beside(w, "question").encode(next)?)?
         next.asked()?
     } catch {
         // Another process of this run asked first. Its question counts.
         blood_checkpoint.Error.Conflict => {
             let .Some(first) = blood_checkpoint.Checkpointer.latest(key)? else { fail blood_checkpoint.Error.Conflict }
-            inquiries(w).decode<Inquiry<Q, A>>(first.payload)?.asked()?
+            codec_beside(w, "question").decode<Inquiry<Q, A>>(first.payload)?.asked()?
         }
         _ => ?
     }
@@ -79,7 +73,7 @@ priv fn Workflow.put_question<T, Q: std.Json + std.Clone, A: std.Json + std.Clon
 /// graph. A plain `Reply.Pause` has no data and fails with `Incompatible`.
 pub fn Workflow.question<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, q: Question) -> Q needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
     let .Some(record) = blood_checkpoint.Checkpointer.latest(q.key)? else { fail Error.Missing }
-    let saved = inquiries(w).decode<Inquiry<Q, A>>(record.payload)?
+    let saved = codec_beside(w, "question").decode<Inquiry<Q, A>>(record.payload)?
     let _ = saved.asked()?
     if saved.pause != Option.Some(q.pause.clone()) { fail Error.WrongPause }
     saved.question.clone()
@@ -90,7 +84,7 @@ pub fn Workflow.question<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w:
 /// that asked, because this runs no handler.
 pub fn Workflow.reply<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, q: Question, answer: A) needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
     let .Some(record) = blood_checkpoint.Checkpointer.latest(q.key)? else { fail Error.Missing }
-    let codec = inquiries(w)
+    let codec = codec_beside(w, "question")
     let saved = codec.decode<Inquiry<Q, A>>(record.payload)?
     let _ = saved.asked()?
     let payload = codec.encode(Inquiry<Q, A> { pause: .None, question: saved.question.clone(), answer: .Some(answer.clone()) })?
@@ -106,4 +100,34 @@ pub fn Workflow.reply<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Wo
         blood_checkpoint.Error.Conflict | blood_checkpoint.Error.WriteIdReused => fail Error.WrongPause,
         _ => ?
     }
+}
+
+/// What a run waits for: its own pause, or those of its child graphs. Empty when nobody has to answer. It needs no
+/// workflow, so it works for every thread of a saver. When the run moves on meanwhile, a question can be old or missing.
+/// An old one is harmless, because `Run.answer` refuses it.
+pub fn open_questions(key: blood_checkpoint.Key) -> Vec<Question> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error, Error } {
+    let below = blood_checkpoint.Checkpointer.keys(key.thread)?
+    let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
+    asked_by(below, key, record)?
+}
+
+/// Open pauses of the children that this task entered.
+priv fn questions(keys: Vec<blood_checkpoint.Key>, parent: blood_checkpoint.Key, revision: blood_checkpoint.Revision, task: str) -> Vec<Question> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
+    let found = Vec<Question>.new()
+    for (key, record) in children_of(keys, parent, revision, task)? {
+        for q in asked_by(keys, key, record)? { found.push(q.clone()) }
+    }
+    found
+}
+
+/// A run without a pause can wait for its children.
+priv fn asked_by(keys: Vec<blood_checkpoint.Key>, key: blood_checkpoint.Key, record: blood_checkpoint.Record) -> Vec<Question> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
+    if record.payload.field<Option<Pause>>("pause")? is .Some(pause) { return [Question { key: key.clone(), pause: pause.clone() }] }
+    let found = Vec<Question>.new()
+    let done = saved_tasks(key, record.revision)?
+    for task in tasks_below(keys, key, record.revision)? {
+        if done.contains(task) { continue }
+        for q in questions(keys, key, record.revision, task)? { found.push(q.clone()) }
+    }
+    found
 }

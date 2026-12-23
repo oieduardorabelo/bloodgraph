@@ -224,7 +224,7 @@ test "when two processes ask or answer, the first one counts" {
         let head = w.look<Solo, Trip>(thread("solo")) { _ => true }?.revision
         let key = child_key(thread("solo"), "only/0@${head.number}", "from")
         let first = Pause { name: "from", id: "first" }
-        let asks = inquiries(w).encode(Inquiry<Offer, Choice> { pause: .Some(first.clone()), question: Offer { hotel: "Oslo" }, answer: .None })?
+        let asks = codec_beside(w, "question").encode(Inquiry<Offer, Choice> { pause: .Some(first.clone()), question: Offer { hotel: "Oslo" }, answer: .None })?
         provide { Rival(key, asks) } {
             let status = w.run<Solo, Trip, Error>(mut r) { t, s =>
                 let asked = w.ask<Solo, Offer, Choice>(t, "from", Offer { hotel: "Rome" }) catch { _ => fail Error.Missing }
@@ -234,7 +234,7 @@ test "when two processes ask or answer, the first one counts" {
             assert status == Status.Waiting([first.clone()])
         }
         let q = Question { key, pause: first }
-        let answers = inquiries(w).encode(Inquiry<Offer, Choice> { pause: .None, question: Offer { hotel: "Oslo" }, answer: .Some(Choice { nights: 1 }) })?
+        let answers = codec_beside(w, "question").encode(Inquiry<Offer, Choice> { pause: .None, question: Offer { hotel: "Oslo" }, answer: .Some(Choice { nights: 1 }) })?
         provide { Rival(q.key, answers) } {
             let late = try {
                 w.reply<Solo, Offer, Choice>(q, Choice { nights: 5 })?
@@ -330,7 +330,7 @@ test "a question that is open and answered at once is damaged" {
         let q = open_questions(thread("t"))?[0].clone()
         let .Some(head) = blood_checkpoint.Checkpointer.latest(q.key)? else { fail Error.Missing }
         let both = Inquiry<Offer, Choice> { pause: .Some(q.pause.clone()), question: Offer { hotel: "Rome" }, answer: .Some(Choice { nights: 1 }) }
-        let _ = blood_checkpoint.Checkpointer.commit(q.key, .At(head.revision), "bad", inquiries(w).encode(both)?)?
+        let _ = blood_checkpoint.Checkpointer.commit(q.key, .At(head.revision), "bad", codec_beside(w, "question").encode(both)?)?
         let shown = try {
             let _ = w.question<Solo, Offer, Choice>(q)?
             false
