@@ -17,9 +17,8 @@ December 2026.
 - [x] A handler sees how many steps are left
 - [x] Checks before the run: missing routes, unreachable nodes, dead ends, missing handlers
 - [x] SVG and Mermaid diagrams
-- [ ] **M** Parallel branches with several steps and different lengths. Today each parallel task is one node, and longer work
-  needs a child graph.
-- [ ] **M** Different kinds of workers in one fan-out, and fixed tasks together with counted ones
+- [x] Parallel branches with several steps and different lengths, each as a child graph *(recipe)*
+- [x] Different kinds of work in one fan-out, chosen by the item *(recipe)*. The diagram shows one worker node.
 
 ## Saves and threads
 
@@ -109,14 +108,13 @@ Only [examples/agent](../examples/agent/) exists, with a fake model.
 
 ## Order
 
-1. **Core:** longer and mixed parallel branches.
-2. **Node policies and tracing:** retry, timeouts, recovery, the OpenTelemetry layer.
-3. **`Store` and `Cache`**, with memory and SQLite.
-4. **Agents:** messages, one model provider, tools, the agent loop. Then the real app.
-5. **More machines and search:** Postgres, Redis, search by meaning, time travel inside child graphs.
-6. **CI.**
+1. **Node policies and tracing:** retry, timeouts, recovery, the OpenTelemetry layer.
+2. **`Store` and `Cache`**, with memory and SQLite.
+3. **Agents:** messages, one model provider, tools, the agent loop. Then the real app.
+4. **More machines and search:** Postgres, Redis, search by meaning, time travel inside child graphs.
+5. **CI.**
 
-Steps 4 and 5 can use Blood's `http`, `pg` and `redis` packages. Their TLS is unaudited and not for production yet.
+Steps 3 and 4 can use Blood's `http`, `pg` and `redis` packages. Their TLS is unaudited and not for production yet.
 
 ## Different on purpose
 

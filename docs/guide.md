@@ -100,6 +100,9 @@ w.join(mut run, batch) { s, write => Job { words: s.words + write.value, ..s.clo
   could not save still counts here, and the observer gets `SaveFailed`.
 - Give a failed task a reason with `ticket.explain("hotel is full")` before it fails. See [Long-lived runs](#long-lived-runs).
 - An ephemeral batch uses `settle_ephemeral`.
+- **Different work for each item:** put the kind of work into the item, for example an enum, and let the worker `match` it.
+- **A branch with many steps:** let the worker `enter` a child graph. Each branch has its own length and saves, and the join waits
+  for all of them. [branch_recipe_tests.blood](../pkg/blood_runner/branch_recipe_tests.blood) has both.
 - `next(4)` hands out at most four tasks at a time.
 - A worker ends with `w.record(ticket, writes)`, which saves its result. `ticket.done(writes)` does not save it.
 - `join` applies the writes in task order. Two writes to one field need the rule `.Reduced`.
