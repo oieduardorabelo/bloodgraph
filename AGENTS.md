@@ -6,7 +6,8 @@ effect has a key that makes a repeat safe.
 **Direction:** the abilities of LangGraph, made for Blood and safe after a crash. Not its API. `docs/roadmap.md` lists per domain
 what is done and what is missing.
 
-**Scope today:** the graph core, the runner and the file and SQLite savers. Do not start another roadmap item unless the user
+**Scope:** the graph core, the runner and the file and SQLite savers. Models, tools, messages and agents belong in other
+repositories. Do not start another roadmap item unless the user
 asks. `examples/agent` is only an example with a fake model.
 
 ## Route

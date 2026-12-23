@@ -1,8 +1,8 @@
 # Roadmap
 
-**Goal:** everything you can build with [LangGraph](https://docs.langchain.com/oss/javascript/langgraph/overview), you can build
-with BloodGraph. We copy the abilities, not the API: each one is made for Blood's types and must keep the
-[promises](design.md#promises) after a crash.
+**Goal:** every workflow you can build with the graph runtime of
+[LangGraph](https://docs.langchain.com/oss/javascript/langgraph/overview), you can build with BloodGraph. We copy the abilities, not
+the API: each one is made for Blood's types and must keep the [promises](design.md#promises) after a crash.
 
 `[x]` is done and tested. *(recipe)* means tested example code that you copy into your app. `[ ]` is missing, with its size:
 **S** is small, **M** needs a short design, **L** is a new package or a deep change. Compared with the LangGraph JavaScript docs of
@@ -76,7 +76,6 @@ December 2026.
 - [x] Text and other data from inside a step *(recipe)*
 - [x] The state after each step *(recipe)*
 - [x] One stream with events, state and custom data together *(recipe)*
-- [ ] **M** A ready-made OpenTelemetry layer for `Observer`
 
 ## Memory
 
@@ -84,39 +83,34 @@ December 2026.
 - [x] Summarize old messages, so that saves stay small *(recipe)*
 - [ ] **L** `Store`, for data shared by threads: get, put, delete, search by namespace, list namespaces, filter by value.
   Memory and SQLite first.
-- [ ] **L** Search by meaning in `Store`. Needs a model provider.
-
-## Cache
-
-- [ ] **M** `Cache`, for results of pure work, with a key and a time to live. Memory and SQLite first.
-
-## Agents
-
-Only [examples/agent](../examples/agent/) exists, with a fake model.
-
-- [ ] **L** Model providers, with streamed tokens and typed output
-- [ ] **L** Tools: typed input, errors that go back to the model, progress events, questions before a dangerous call
-- [ ] **M** Messages: add, replace, remove, trim, count tokens
-- [ ] **M** A ready-made agent loop from the parts above
-- [ ] **S** Examples: prompt chain, router, orchestrator with workers, evaluator loop, search in documents
 
 ## Tests and trust
 
 - [x] Handlers are plain functions, and all services have fake layers for tests
 - [x] Kill test and racing processes on a real program with questions, child graphs and failures, simulated power loss, random workflows against a model
 - [ ] **S** CI on GitHub, also on Linux. Today all checks run on one Mac.
-- [ ] **M** One real app on BloodGraph
+- [ ] **M** One real agent on BloodGraph, in its own repository
 
 ## Order
 
-1. **One real agent**, as an app: a real model through [openrouter-blood-sdk](https://github.com/oieduardorabelo/openrouter-blood-sdk),
-   streamed text, two or three tools, and a question before a dangerous one. The tests keep a fake model.
-2. **Packages from what worked there:** messages, tools, the agent loop.
-3. **What the agent missed most.** Probably `Store` and ready-made retry.
-4. **Later:** OpenTelemetry, `Cache`, a schema of the answer, Postgres, Redis, search by meaning, time travel inside child graphs.
-5. **CI.**
+1. **One real agent, in its own repository:** a real model through
+   [openrouter-blood-sdk](https://github.com/oieduardorabelo/openrouter-blood-sdk), streamed text, two or three tools, and a question
+   before a dangerous one. It uses BloodGraph like any other app.
+2. **What the agent missed most.** Probably `Store` and ready-made retry.
+3. **Later:** a schema of the answer, idle timeout, Postgres, Redis, time travel inside child graphs.
+4. **CI.**
 
 A real app comes before more core features, so that needs choose them and not a comparison.
+
+## Not part of BloodGraph
+
+BloodGraph runs a graph, saves each step and makes a repeat safe. These belong in other packages or in your app:
+
+- Model providers, tools, messages and ready-made agents
+- Search by meaning, because it needs a model
+- A cache for results and an OpenTelemetry exporter, until an app shows that they need the core. A layer for `Observer` can already
+  export events.
+- A hosted platform, a visual studio, React hooks, and the data format or API of LangGraph
 
 ## Different on purpose
 
@@ -131,5 +125,3 @@ A real app comes before more core features, so that needs choose them and not a 
 | Runtime context and unsaved state | Blood services and layers. |
 | Input, output and private schemas | Each graph has one typed state. A child graph has its own. |
 | Tasks inside a node | A step of its own, or parallel tasks with `record`. |
-
-Not planned: a hosted platform, a visual studio, React hooks, and the data format or API of LangGraph.

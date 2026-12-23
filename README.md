@@ -118,11 +118,12 @@ Read AGENTS.md and examples/refund, then build me a BloodGraph workflow that ...
 | Types | Steps, state and errors are checked by the compiler. Route names are checked when the graph is built and when a step returns. | Python or JavaScript, with optional type checks |
 | Program | One native file | Python or Node.js |
 | Savers | Memory, files, SQLite | Memory, SQLite, Postgres and more |
-| Token streaming, model and tool packages | Not yet | Yes |
+| Token streaming | [As a recipe](docs/guide.md#stream-text-to-a-screen) | Yes |
+| Model, tool and agent packages | No, [other packages do that](docs/roadmap.md#not-part-of-bloodgraph) | Yes |
 | Hosting and tracing products | No | Yes, LangSmith |
 | Used in production | No | Yes, by many companies |
 
-Need Postgres, streaming or ready-made agents today? Use LangGraph.
+Need Postgres or ready-made agents today? Use LangGraph.
 
 ## Why trust it?
 
