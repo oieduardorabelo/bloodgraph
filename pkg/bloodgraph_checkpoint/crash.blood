@@ -1,0 +1,171 @@
+namespace bloodgraph_checkpoint
+
+@derive(Copy) priv struct Life { at: u64 = 0, after: bool = false, saves: u64 = 0, dead: bool = false }
+
+@derive(Copy) priv enum Fate { Lives, DiesBefore, DiesAfter }
+
+/// Kills the savers of `Mortal` on command. `crash_sweep` does it for you.
+pub shareable service Crash {
+    /// Starts a new life. It ends at save number `at`, counted from 1, and with `after` that save is still stored. With 0 it
+    /// does not end. All writes count, also when the journal forgets old tasks.
+    fn plan(at: u64, after: bool);
+    /// A new process starts. True when the old one died.
+    fn restart() -> bool;
+}
+
+/// From the planned save on every call fails with `Unavailable`, like in a process that is gone.
+pub layer Mortal: Checkpointer, TaskJournal, Store, Crash needs { Checkpointer, TaskJournal, Store } {
+    let life: std.sync.Shared<std.sync.Mutex<Life>> = std.sync.Shared.new_mutex<Life>(Life {})
+
+    fn latest(key: Key) -> Option<Record> fails { Error } {
+        alive(life)?
+        Checkpointer.latest(key)?
+    }
+    fn commit(key: Key, expected: Head, write_id: str, payload: Payload) -> Revision fails { Error } {
+        let after = before_save(life)?
+        let revision = Checkpointer.commit(key, expected, write_id, payload)?
+        if after { fail Error.Unavailable }
+        revision
+    }
+    fn remove(key: Key, expected: Revision) fails { Error } {
+        let after = before_save(life)?
+        Checkpointer.remove(key, expected)?
+        if after { fail Error.Unavailable }
+    }
+    fn keys(thread: str) -> Vec<Key> fails { Error } {
+        alive(life)?
+        Checkpointer.keys(thread)?
+    }
+    fn threads() -> Vec<Thread> fails { Error } {
+        alive(life)?
+        Checkpointer.threads()?
+    }
+
+    fn completed(key: Key, parent: Revision) -> Vec<TaskResult> fails { Error } {
+        alive(life)?
+        TaskJournal.completed(key, parent)?
+    }
+    fn record(key: Key, parent: Revision, task: str, payload: Payload) -> Payload fails { Error } {
+        let after = before_save(life)?
+        let first = TaskJournal.record(key, parent, task, payload)?
+        if after { fail Error.Unavailable }
+        first
+    }
+    fn note_failure(key: Key, parent: Revision, task: str, attempt: str, reason: Option<str>) fails { Error } {
+        let after = before_save(life)?
+        TaskJournal.note_failure(key, parent, task, attempt, reason)?
+        if after { fail Error.Unavailable }
+    }
+    fn failures(key: Key, parent: Revision) -> Vec<Failure> fails { Error } {
+        alive(life)?
+        TaskJournal.failures(key, parent)?
+    }
+    fn forget(key: Key, before: Revision) fails { Error } {
+        let after = before_save(life)?
+        TaskJournal.forget(key, before)?
+        if after { fail Error.Unavailable }
+    }
+
+    fn get(space: Vec<str>, name: str) -> Option<Item> fails { Error } {
+        alive(life)?
+        Store.get(space, name)?
+    }
+    fn put(space: Vec<str>, name: str, value: str, expected: Expect, write_id: str) -> Revision fails { Error } {
+        let after = before_save(life)?
+        let revision = Store.put(space, name, value, expected, write_id)?
+        if after { fail Error.Unavailable }
+        revision
+    }
+    fn delete(space: Vec<str>, name: str, expected: Expect, write_id: str) fails { Error } {
+        let after = before_save(life)?
+        Store.delete(space, name, expected, write_id)?
+        if after { fail Error.Unavailable }
+    }
+    fn search(what: Search) -> Vec<Item> fails { Error } {
+        alive(life)?
+        Store.search(what)?
+    }
+    fn spaces(below: Vec<str>) -> Vec<Vec<str>> fails { Error } {
+        alive(life)?
+        Store.spaces(below)?
+    }
+
+    fn plan(at: u64, after: bool) { std.sync.Shared.with_mutex(life, |mut l: Life| -> () { l = Life { at, after } }) }
+    fn restart() -> bool {
+        std.sync.Shared.with_mutex(life, |mut l: Life| -> bool {
+            let died = l.dead
+            l = Life {}
+            died
+        })
+    }
+}
+
+priv fn alive(life: std.sync.Shared<std.sync.Mutex<Life>>) fails { Error } {
+    if std.sync.Shared.with_mutex(life, |mut l: Life| -> bool { l.dead }) { fail Error.Unavailable }
+}
+
+/// Counts one save. True when the process dies right after it.
+priv fn before_save(life: std.sync.Shared<std.sync.Mutex<Life>>) -> bool fails { Error } {
+    let fate = std.sync.Shared.with_mutex(life, |mut l: Life| -> Fate {
+        if l.dead { return .DiesBefore }
+        l.saves += 1
+        if l.saves != l.at { return .Lives }
+        l.dead = true
+        if l.after { .DiesAfter } else { .DiesBefore }
+    })
+    match fate { .Lives => false, .DiesAfter => true, .DiesBefore => fail Error.Unavailable }
+}
+
+/// For tests: savers in memory that `crash_sweep` can kill.
+pub bundle CrashTest = { Checkpointer.Memory, TaskJournal.Memory, Store.Memory, Mortal }
+
+@derive(Copy) priv struct Blow { at: u64, after: bool }
+
+/// Plays a whole run again and again and kills it before and after every single save. Then `play` runs once more, like a new
+/// process, and that one is killed at each of its saves too. Returns what went wrong, so an empty list is good.
+///
+/// `play` gets the name of a thread. It resumes that run or starts it, brings it to its end and returns what must be the same
+/// with and without a crash, for example the state and the effects. When a call fails it returns `.None`.
+///
+/// A run with n saves is played about 2n² times, so keep it short.
+pub fn crash_sweep<R: std.Json>(play: |str| -> Option<R> from {}) -> Vec<str> needs { Crash } {
+    Crash.plan(0, false)
+    let .Some(first) = play("sweep ${std.sync.next_unique_id()}") else { return ["no crash: it did not end"] }
+    let expected = std.json.encode(first)
+    let problems = Vec<str>.new()
+    let crashes: u64 = 0
+    let plans: Vec<Vec<Blow>> = [[Blow { at: 1, after: false }], [Blow { at: 1, after: true }]]
+    let next: u64 = 0
+    while next < plans.len() {
+        let blows = plans[next].clone()
+        next += 1
+        let thread = "sweep ${std.sync.next_unique_id()}"
+        let story = "no crash"
+        // The last life has no crash.
+        for i in 0..=blows.len() {
+            let blow = if i < blows.len() { blows[i] } else { Blow { at: 0, after: false } }
+            Crash.plan(blow.at, blow.after)
+            let end = play(thread)
+            let died = Crash.restart()
+            let problem = if end is .Some(e) {
+                let got = std.json.encode(e)
+                if got != expected { "$story: it ended with $got and not with $expected" } else { "" }
+            } else if died { "" } else { "$story: it did not end" }
+            if problem != "" && !problems.contains(problem) { problems.push(problem) }
+            if !died {
+                // It ended before the planned save, so there are no later ones.
+                if i < blows.len() { break }
+                let later = blows.clone()
+                later[i - 1].at += 1
+                plans.push(later)
+                if i == 1 { for after in [false, true] { plans.push([blows[0], Blow { at: 1, after }]) } }
+                break
+            }
+            crashes += 1
+            let place = "${if blow.after { "after" } else { "before" }} save ${blow.at}"
+            story = if i == 0 { "crash $place" } else { "$story, then $place" }
+        }
+    }
+    if crashes == 0 { return ["no crash: it saved nothing with the savers of `Mortal`"] }
+    problems
+}

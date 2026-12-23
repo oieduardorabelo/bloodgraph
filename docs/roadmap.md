@@ -88,6 +88,7 @@ December 2026.
 ## Tests and trust
 
 - [x] Handlers are plain functions, and all services have fake layers for tests
+- [x] `crash_sweep`: kills your own run before and after every save, in a normal test
 - [x] Kill test and racing processes on a real program with questions, child graphs and failures, simulated power loss, random workflows against a model
 - [ ] **S** CI on GitHub, also on Linux. Today all checks run on one Mac.
 - [x] One real agent on BloodGraph, in its own repository

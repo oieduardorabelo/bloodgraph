@@ -116,6 +116,24 @@ pay(s)?
 
 See [claim_tests.blood](../pkg/bloodgraph_runner/claim_tests.blood) and [design](design.md#claims).
 
+## Test every crash
+
+`crash_sweep` plays your run again and again, kills it before and after every save, kills the recovery at each of its
+saves too, and checks that it always ends the same:
+
+```blood
+test "the refund happens once" {
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.CrashTest, bloodgraph_runner.Observer.Silent } {
+        assert bloodgraph_checkpoint.crash_sweep<Refund> { thread => play(thread) } == []
+    }
+}
+```
+
+`play` works like a new process: it resumes the run of this thread or starts it, brings it to its end, and returns the state and
+the effects. When a call fails it returns `.None`. It kills only at saves, so a crash between two effects of one step is not tested.
+
+See [sweep_tests.blood](../pkg/bloodgraph_runner/sweep_tests.blood).
+
 ## Data for all threads
 
 The state belongs to one thread. `Store` holds what many threads share, for example what a person likes. `bloodgraph_checkpoint.sqlite.Open`

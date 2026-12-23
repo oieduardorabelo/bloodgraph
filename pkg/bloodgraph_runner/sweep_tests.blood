@@ -1,0 +1,72 @@
+namespace bloodgraph_runner
+
+/// Pays once and returns the number of payments. A person looks at the bank before an answer.
+priv fn pay_all(w: Workflow<Clerk>, name: str, mut paid: Map<str, u64>, careful: bool) -> Option<u64> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } {
+    let ended: Option<Status> = try {
+        let r = w.resume<Clerk, Notes>(thread(name), new_attempt("process")) { _ => true } catch {
+            Error.Missing => w.start(thread(name), new_attempt("process"), Notes {}),
+            _ => ?
+        }
+        let status = Status.Finished
+        for _ in 0..3 {
+            status = w.run<Clerk, Notes, Trouble>(mut r) { t, n =>
+                let payments = paid.get_cloned(name) ?? 0
+                if careful || t.tag == .Sum {
+                    let next = pay_step(w, t, n, .Never, mut payments)?
+                    paid.insert(name.clone(), payments)
+                    return next
+                }
+                paid.insert(name.clone(), payments + 1)
+                (n.clone(), .Next(.Plain))
+            }?
+            if !(status is .Waiting(_)) { break }
+            for q in open_questions(thread(name))? { w.reply<Clerk, str, Verdict>(q, if (paid.get_cloned(name) ?? 0) > 0 { .ItHappened } else { .Repeat })? }
+        }
+        status
+    }
+    if ended == Option.Some(Status.Finished) { paid.get_cloned(name) } else { .None }
+}
+
+test "with a claim a payment happens once, whatever save the process dies at" {
+    let w = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.CrashTest, Observer.Silent } {
+        let paid = Map.new<str, u64>()
+        assert bloodgraph_checkpoint.crash_sweep<u64> { name => pay_all(w, name, mut paid, true) } == []
+        assert paid.len() > 6 && [true for n in paid.values() if n != 1].len() == 0
+    }
+}
+
+test "the sweep finds a payment without a claim" {
+    let w = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.CrashTest, Observer.Silent } {
+        let paid = Map.new<str, u64>()
+        let problems = bloodgraph_checkpoint.crash_sweep<u64> { name => pay_all(w, name, mut paid, false) }
+        assert problems[0] == "crash before save 2: it ended with 2 and not with 1"
+    }
+}
+
+/// Parallel workers with child graphs, one of them with a question.
+priv fn travel(w: Workflow<Leg>, desk: Workflow<Desk>, name: str, o: Office) -> Option<Trip> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer, std.tasks.Tasks } {
+    let end: Option<Option<Trip>> = try {
+        let r = reopen_trip(w, name, new_attempt("process")) catch {
+            Error.Missing => w.start(thread(name), new_attempt("process"), Trip { stops: ["Oslo", "Rome"], rounds: 2 }),
+            _ => ?
+        }
+        let status = drive_trip(w, mut r)?
+        while status == .Tasks {
+            if book_all(w, desk, mut r, 1, o)? is .Some(_) { break }
+            status = drive_trip(w, mut r)?
+        }
+        if status == .Finished { Option.Some(r.state().to_owned()) } else { Option<Trip>.None }
+    }
+    end ?? .None
+}
+
+test "parallel tasks, child graphs and questions end the same, whatever save the process dies at" {
+    let w = trip(20)?
+    let desk = booking()?
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, bloodgraph_checkpoint.CrashTest, Observer.Silent } {
+        let o = office("", true)
+        assert bloodgraph_checkpoint.crash_sweep<Trip> { name => travel(w, desk, name, o) } == []
+    }
+}

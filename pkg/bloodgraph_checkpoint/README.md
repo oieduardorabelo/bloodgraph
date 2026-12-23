@@ -10,6 +10,7 @@ The contract between a workflow and its saver. It needs only `.Clock`, for the s
 | `Store` | Data that many threads share, by path and name |
 
 - Layers for tests: `Checkpointer.Memory`, `History.Memory`, `TaskJournal.Memory`, `Store.Memory`, and `Disabled` and `Faulty` layers.
+- `crash_sweep` with the bundle `CrashTest` kills a run before and after every save and compares the ends.
 - The savers need a `std.sys.Clock` from your app, for the save time. Tests can use `std.sys.Clock.Fixed`.
 - `Codec` checks format, size, graph and versions before it reads a state.
 

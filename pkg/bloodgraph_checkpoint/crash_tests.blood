@@ -1,0 +1,74 @@
+namespace bloodgraph_checkpoint
+
+/// Saves once with each saver and returns the head. A `careless` one does not look if an earlier life already saved.
+priv fn save_all(name: str, careless: bool) -> Option<str> needs { Checkpointer, TaskJournal, Store } {
+    let end: Option<str> = try {
+        let key = Key { thread: name.clone() }
+        let old = Checkpointer.latest(key)?
+        let text = if old is .Some(r) { notes().decode<Note>(r.payload)?.text } else { "" }
+        let revision = if old is .Some(r) && !careless { r.revision } else {
+            let head = if old is .Some(r) { Head.At(r.revision) } else { Head.Missing }
+            text = "${text}a"
+            Checkpointer.commit(key, head, text, notes().encode(Note { text: text.clone() })?)?
+        }
+        let _ = TaskJournal.record(key, revision, "task", notes().encode(Note { text: "b" })?)?
+        let _ = Store.put([name.clone()], "item", "1", .Any, "a")?
+        text
+    }
+    end
+}
+
+test "a sweep crashes at every save and finds a repeat" {
+    provide { std.sys.Clock.Fixed, CrashTest } {
+        assert crash_sweep<str> { name => save_all(name, false) } == []
+        let problems = crash_sweep<str> { name => save_all(name, true) }
+        let once = [p.split(":")[0].clone() for p in problems if !p.contains("then")]
+        assert once == ["crash after save 1", "crash before save 2", "crash after save 2", "crash before save 3", "crash after save 3"]
+        assert [true for p in problems if p.starts_with("crash before save 1, then after save 1: ")].len() == 1
+    }
+}
+
+test "a sweep that never saves or never ends is a problem" {
+    provide { std.sys.Clock.Fixed, CrashTest } {
+        assert crash_sweep<u64> { _ => .Some(1) } == ["no crash: it saved nothing with the savers of `Mortal`"]
+        assert crash_sweep<u64> { _ => .None } == ["no crash: it did not end"]
+        // Ends only when nothing ever failed.
+        let failed = Vec<str>.new()
+        let problems = crash_sweep<u64> { name =>
+            if failed.contains(name) { return .None }
+            if save_all(name, false) is .Some(_) { return .Some(1) }
+            failed.push(name.clone())
+            .None
+        }
+        assert problems[0] == "crash before save 1: it did not end"
+    }
+}
+
+test "a life that fails without its crash is a problem" {
+    provide { std.sys.Clock.Fixed, CrashTest } {
+        let lives: u64 = 0
+        let problems = crash_sweep<str> { name =>
+            lives += 1
+            if lives == 2 { return .None }
+            save_all(name, false)
+        }
+        assert problems == ["no crash: it did not end"]
+    }
+}
+
+test "a dead process reads and writes nothing until the restart" {
+    provide { std.sys.Clock.Fixed, CrashTest } {
+        let key = Key { thread: "t" }
+        let payload = notes().encode(Note { text: "a" })?
+        let _ = Crash.plan(1, true)
+        for _ in 0..2 {
+            let saved: Option<Revision> = try Checkpointer.commit(key, .Missing, "a", payload)
+            let read: Option<Option<Record>> = try Checkpointer.latest(key)
+            let found: Option<Vec<Item>> = try Store.search(Search {})
+            let done: Option<Vec<TaskResult>> = try TaskJournal.completed(key, Revision { number: 1 })
+            assert saved is .None && read is .None && found is .None && done is .None
+        }
+        assert Crash.restart() && !Crash.restart()
+        assert Checkpointer.latest(key)? is .Some(_)
+    }
+}
