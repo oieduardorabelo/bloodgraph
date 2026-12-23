@@ -308,3 +308,92 @@ pub fn check_delete_thread() needs { blood_checkpoint.Checkpointer, blood_checkp
     assert failed(key("gone"), seen[0])?.len() == 0 && failed(child, seen[1])?.len() == 0 && failed(key("stays"), seen[2])? == ["b=1 -"]
     assert stored(key("stays"))? == Option.Some("one") && results(key("stays"), seen[2])? == ["a=result"]
 }
+
+priv fn put(name: str, value: str, expected: blood_checkpoint.Expect, id: str) -> Result<blood_checkpoint.Revision, blood_checkpoint.Error> needs { blood_checkpoint.Store } { try blood_checkpoint.Store.put(["users", "1"], name, value, expected, id) }
+
+priv fn value_of(name: str) -> str needs { blood_checkpoint.Store } fails { blood_checkpoint.Error } { if blood_checkpoint.Store.get(["users", "1"], name)? is .Some(i) { i.value.clone() } else { "" } }
+
+priv fn found(what: blood_checkpoint.Search) -> Vec<str> needs { blood_checkpoint.Store } fails { blood_checkpoint.Error } { ["${std.text.join(i.space, "/")}:${i.name}" for i in blood_checkpoint.Store.search(what)?] }
+
+pub fn check_store() needs { blood_checkpoint.Store, std.test.Asserts } fails { blood_checkpoint.Error } {
+    let one: Vec<str> = ["users", "1"]
+    assert blood_checkpoint.Store.get(one, "tea")? is .None && found(.{})? == [] && blood_checkpoint.Store.spaces([])? == []
+    let first = blood_checkpoint.Store.put(one, "tea", r#"{"likes":true,"cups":2}"#, .Missing, "a")?
+    let .Some(i) = blood_checkpoint.Store.get(one, "tea")? else { fail blood_checkpoint.Error.Unavailable }
+    assert i.space == one && i.name == "tea" && i.value == r#"{"likes":true,"cups":2}"# && i.revision == first
+
+    // What a writer expects.
+    assert refused(put("tea", "1", .Missing, "b"), .Conflict) && refused(put("new", "1", .At(first), "b"), .Conflict)
+    assert refused(put("tea", "no json", .Any, "b"), .Incompatible)
+    let second = blood_checkpoint.Store.put(one, "tea", "2", .At(first), "b")?
+    assert second.number > first.number && refused(put("tea", "3", .At(first), "c"), .Conflict) && value_of("tea")? == "2"
+
+    // A step that repeats after a crash writes once, also after another writer and with another value.
+    assert blood_checkpoint.Store.put(one, "tea", "99", .Missing, "a")? == first && blood_checkpoint.Store.put(one, "tea", "99", .Any, "b")? == second
+    assert value_of("tea")? == "2"
+
+    // A delete keeps the revision and the write IDs.
+    blood_checkpoint.Store.delete(one, "tea", .At(second), "d")?
+    assert blood_checkpoint.Store.get(one, "tea")? is .None && blood_checkpoint.Store.put(one, "tea", "2", .Any, "b")? == second && value_of("tea")? == ""
+    assert refused(put("tea", "3", .At(second), "e"), .Conflict)
+    let third = blood_checkpoint.Store.put(one, "tea", "3", .Missing, "e")?
+    blood_checkpoint.Store.delete(one, "tea", .Any, "d")?
+    assert third.number > second.number + 1 && value_of("tea")? == "3"
+    blood_checkpoint.Store.delete(one, "never", .Any, "x")?
+    let _ = blood_checkpoint.Store.put(one, "never", "1", .Missing, "y")?
+    blood_checkpoint.Store.delete(one, "never", .Any, "x")?
+    assert value_of("never")? == "1"
+
+    // The last 16 writes are known.
+    for n in 0u64..15 { let _ = blood_checkpoint.Store.put(one, "tea", "$n", .Any, "n$n")? }
+    assert blood_checkpoint.Store.put(one, "tea", "0", .Any, "e")? == third && value_of("tea")? == "14"
+    let _ = blood_checkpoint.Store.put(one, "tea", "15", .Any, "n15")?
+    assert blood_checkpoint.Store.put(one, "tea", "16", .Any, "e")? != third
+}
+
+pub fn check_store_search() needs { blood_checkpoint.Store, std.test.Asserts } fails { blood_checkpoint.Error } {
+    let made = Vec<blood_checkpoint.Revision>.new()
+    let all: Vec<(Vec<str>, str, str)> = [(["a"], "x", r#"{"kind":"food","n":1}"#), (["a", "b"], "x", r#"{"n":1,"kind":"food"}"#), (["ab"], "x", r#"{"kind":"food"}"#), (["a", "b"], "y", r#"[1]"#), (["a\"b"], "z", "null")]
+    for (space, name, value) in all { made.push(blood_checkpoint.Store.put(space, name, value, .Any, "w")?) }
+    assert found(.{})? == ["a\"b:z", "a/b:y", "ab:x", "a/b:x", "a:x"]
+    assert found(.{ space: ["a"] })? == ["a/b:y", "a/b:x", "a:x"] && found(.{ space: ["b"] })? == []
+    assert found(.{ like: r#"{"kind":"food"}"# })? == ["ab:x", "a/b:x", "a:x"] && found(.{ space: ["a"], like: r#"{"kind":"food","n":1}"# })? == ["a/b:x", "a:x"]
+    assert found(.{ like: r#"{"kind":"foo"}"# })? == [] && found(.{ like: r#"{"other":null}"# })? == []
+    assert found(.{ limit: 2 })? == ["a\"b:z", "a/b:y"] && found(.{ limit: 2, before: .Some(made[3]) })? == ["ab:x", "a/b:x"] && found(.{ limit: 0 })? == []
+    let bad = try { let _ = blood_checkpoint.Store.search(.{ like: "[]" })?; false } catch { e => e == .Incompatible }
+    assert bad
+    blood_checkpoint.Store.delete(["a", "b"], "y", .Any, "gone")?
+    assert blood_checkpoint.Store.spaces(["a"])?.len() == 2 && blood_checkpoint.Store.spaces([])?.len() == 4
+    // A change brings an item to the front.
+    let _ = blood_checkpoint.Store.put(["a"], "x", "1", .Any, "again")?
+    assert found(.{ limit: 1 })? == ["a:x"]
+    // More items than one page of a store.
+    for n in 0u64..251 { let _ = blood_checkpoint.Store.put(["many"], "$n", "{\"even\":${n % 2 == 0}}", .Any, "w")? }
+    let even = found(.{ space: ["many"], like: r#"{"even":true}"#, limit: 1000 })?
+    assert even.len() == 126 && even[0] == "many:250" && even[125] == "many:0" && found(.{ space: ["ab"] })? == ["ab:x"]
+}
+
+/// Many writers count up one item, each with a read, a change and its own ID. No count may be lost or made twice.
+pub fn check_store_race() needs { blood_checkpoint.Store, std.tasks.Tasks, std.test.Asserts } fails { blood_checkpoint.Error } {
+    let all = std.tasks.par_map([0u64, 1, 2, 3]) { w => try count_up(w) }
+    for done in all { assert done is .Ok(_) }
+    let .Some(i) = blood_checkpoint.Store.get(["race"], "n")? else { fail blood_checkpoint.Error.Unavailable }
+    assert i.read<u64>()? == 20
+}
+
+priv fn count_up(writer: u64) needs { blood_checkpoint.Store } fails { blood_checkpoint.Error } {
+    for n in 0u64..5 { while !count_one(writer, n)? {} }
+}
+
+/// False when another writer was faster.
+priv fn count_one(writer: u64, n: u64) -> bool needs { blood_checkpoint.Store } fails { blood_checkpoint.Error } {
+    let now = blood_checkpoint.Store.get(["race"], "n")?
+    let (count, expected) = if now is .Some(i) { (i.read<u64>()?, blood_checkpoint.Expect.At(i.revision)) } else { (0u64, blood_checkpoint.Expect.Missing) }
+    let _ = blood_checkpoint.Store.put(["race"], "n", "${count + 1}", expected, "$writer $n") catch {
+        blood_checkpoint.Error.Conflict => return false,
+        _ => ?
+    }
+    // The repeat after a crash.
+    let _ = blood_checkpoint.Store.put(["race"], "n", "0", .Any, "$writer $n")?
+    true
+}

@@ -56,6 +56,7 @@ make -j3 verify                                           # before a commit, abo
   execution has it. It holds the parent revision.
 - **A waiting parent saves nothing.** A new parent revision would give its child a new key, and the child would be lost.
 - **Revisions only grow for a key,** also after a delete. A late writer must never fit.
+- **The first write with an ID wins** in `Store`, also after other writes and a delete.
 - **The first task result wins.** Joins apply updates in declared task order, never in completion order.
 - **Refuse, do not repair.** Damaged or foreign data fails with `Corrupt` or `Incompatible`. It is never read as missing.
 - **`blood_graph` has `caps: []`, and `blood_runner` and `blood_checkpoint` have only `.Clock`.** Only `blood_runner` imports the

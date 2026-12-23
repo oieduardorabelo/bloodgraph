@@ -62,3 +62,11 @@ test "memory history follows the saver and history contracts" {
 test "deleting a thread in memory removes its children and task results" {
     provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory } { check_delete_thread()? }
 }
+
+test "the memory store follows the store contract" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        provide { blood_checkpoint.Store.Memory } { blood_checkpoint.contract.check_store()? }
+        provide { blood_checkpoint.Store.Memory } { blood_checkpoint.contract.check_store_search()? }
+        provide { blood_checkpoint.Store.Memory } { blood_checkpoint.contract.check_store_race()? }
+    }
+}

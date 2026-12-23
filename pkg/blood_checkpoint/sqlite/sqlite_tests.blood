@@ -15,6 +15,16 @@ test "the SQLite saver follows the saver contract" {
     }
 }
 
+test "the SQLite saver follows the store contract" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("one.db")?, .{}) } { blood_checkpoint.contract.check_store()? }
+        provide { Open(tmp.join("two.db")?, .{}) } { blood_checkpoint.contract.check_store_search()? }
+        provide { Open(tmp.join("three.db")?, .{}) } { blood_checkpoint.contract.check_store_race()? }
+    }
+}
+
 test "the SQLite saver follows the journal contract" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
@@ -173,6 +183,33 @@ test "changed rows, other versions, foreign files and large payloads are refused
         let other = tmp.join("notes.txt")?
         std.sys.Fs.write(other, std.bytes.of_str("this is not a database, it is a text file ".repeat(40)))?
         provide { Open(other, .{}) } { assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Corrupt) }
+    }
+}
+
+test "changed items are refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("runs.db")?
+        provide { Open(path, .{}) } {
+            let _ = blood_checkpoint.Store.put(["a"], "x", "1", .Any, "w")?
+            for (broken, fixed) in [("revision = 7", "revision = 1"), ("state = 'live '", "state = 'live'"), ("name = 'y'", "name = 'x'"), ("space = '[ \"a\"]'", "space = '[\"a\"]'")] {
+                tamper(path, "UPDATE items SET $broken")?
+                let found = try blood_checkpoint.Store.search(.{})
+                let got = try blood_checkpoint.Store.get(["a"], if broken.contains("name") { "y" } else { "x" })
+                assert got is .Err(.Corrupt) || (broken.contains("space") && got is .Ok(.None))
+                assert found is .Err(.Corrupt) || (broken.contains("state") && found is .Ok(_))
+                tamper(path, "UPDATE items SET $fixed")?
+            }
+            tamper(path, "UPDATE items SET body = x'00'")?
+            let got = try blood_checkpoint.Store.get(["a"], "x")
+            let put = try blood_checkpoint.Store.put(["a"], "x", "2", .Any, "w2")
+            assert got is .Err(.Corrupt) && put is .Err(.Corrupt)
+        }
+        provide { Open(tmp.join("small.db")?, .{ max_bytes: 200 }) } {
+            let large = try blood_checkpoint.Store.put(["a"], "x", std.json.encode("a".repeat(200)), .Any, "w")
+            assert large is .Err(.PayloadTooLarge)
+        }
     }
 }
 

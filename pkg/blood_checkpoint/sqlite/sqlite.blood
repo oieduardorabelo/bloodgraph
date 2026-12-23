@@ -1,13 +1,15 @@
 namespace blood_checkpoint.sqlite
 
-/// The letters `BG` and the version 4. A small number could belong to another program.
-priv const VERSION: i64 = 0x42470004
+/// The letters `BG` and the version 5. A small number could belong to another program.
+priv const VERSION: i64 = 0x42470005
 
 priv const TABLES: str = r#"
 CREATE TABLE records(thread TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL, parent INTEGER, write_id TEXT NOT NULL, saved_ns INTEGER NOT NULL, format TEXT NOT NULL, body BLOB NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope, revision));
 CREATE TABLE issued(thread TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope));
 CREATE TABLE tasks(thread TEXT NOT NULL, scope TEXT NOT NULL, parent INTEGER NOT NULL, task TEXT NOT NULL, format TEXT NOT NULL, body BLOB NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope, parent, task));
 CREATE TABLE failures(thread TEXT NOT NULL, scope TEXT NOT NULL, parent INTEGER NOT NULL, task TEXT NOT NULL, format TEXT NOT NULL, body BLOB NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope, parent, task));
+CREATE TABLE items(space TEXT NOT NULL, name TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL, format TEXT NOT NULL, body BLOB NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(space, name));
+CREATE INDEX items_by_revision ON items(revision);
 "#
 
 @derive(Copy, Eq)
@@ -20,7 +22,7 @@ priv const PAUSE_NS: i64 = 5_000_000
 /// on one machine can share the file. Network disks are not supported, because their locks are not reliable.
 /// Keep the folder private: anyone who can write there can replace saves. A file that stays busy for about ten
 /// seconds fails with `Unavailable`.
-pub layer Open(path: str, options: blood_checkpoint.Options): blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History needs { std.sys.Fs, std.sys.Clock } {
+pub layer Open(path: str, options: blood_checkpoint.Options): blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History, blood_checkpoint.Store needs { std.sys.Fs, std.sys.Clock } {
     fn latest(key: blood_checkpoint.Key) -> Option<blood_checkpoint.Record> fails { blood_checkpoint.Error } {
         settled<Option<blood_checkpoint.Record>>(path, .None) { mut db => try head_of(mut db, key, options.max_bytes) }?
     }
@@ -78,6 +80,26 @@ pub layer Open(path: str, options: blood_checkpoint.Options): blood_checkpoint.C
     fn prune(key: blood_checkpoint.Key, before: blood_checkpoint.Revision) fails { blood_checkpoint.Error } {
         if options.retention != .All { fail blood_checkpoint.Error.Disabled }
         change<()>(path) { mut db => try prune_in(mut db, options.max_bytes, key, before) }?
+    }
+
+    fn get(space: Vec<str>, name: str) -> Option<blood_checkpoint.Item> fails { blood_checkpoint.Error } {
+        settled<Option<blood_checkpoint.Item>>(path, .None) { mut db => try item_in(mut db, options.max_bytes, space, name) }?
+    }
+
+    fn put(space: Vec<str>, name: str, value: str, expected: blood_checkpoint.Expect, write_id: str) -> blood_checkpoint.Revision fails { blood_checkpoint.Error } {
+        change<blood_checkpoint.Revision>(path) { mut db => try keep_in(mut db, options.max_bytes, space, name, .Some(value.clone()), expected, write_id) }?
+    }
+
+    fn delete(space: Vec<str>, name: str, expected: blood_checkpoint.Expect, write_id: str) fails { blood_checkpoint.Error } {
+        let _ = change<blood_checkpoint.Revision>(path) { mut db => try keep_in(mut db, options.max_bytes, space, name, .None, expected, write_id) }?
+    }
+
+    fn search(what: blood_checkpoint.Search) -> Vec<blood_checkpoint.Item> fails { blood_checkpoint.Error } {
+        settled<Vec<blood_checkpoint.Item>>(path, []) { mut db => try search_in(mut db, options.max_bytes, what) }?
+    }
+
+    fn spaces(below: Vec<str>) -> Vec<Vec<str>> fails { blood_checkpoint.Error } {
+        settled<Vec<Vec<str>>>(path, []) { mut db => try spaces_in(mut db, below) }?
     }
 }
 
@@ -456,4 +478,84 @@ priv fn list_in(mut db: bsqlite.Database, max_bytes: u64, key: blood_checkpoint.
 priv fn prune_in(mut db: bsqlite.Database, max_bytes: u64, key: blood_checkpoint.Key, before: blood_checkpoint.Revision) needs { std.sys.Fs } fails { Trouble } {
     let .Some(head) = head_of(mut db, key, max_bytes)? else { return }
     drop_records(mut db, key, if before.number < head.revision.number { before.number } else { head.revision.number })?
+}
+
+priv const ITEM: str = "blood_checkpoint.item.v1"
+
+priv fn item_place(space: Vec<str>, name: str) -> Vec<bsqlite.OwnedVal> { [bsqlite.OwnedVal.text(std.json.encode(space)), bsqlite.OwnedVal.text(name)] }
+
+priv fn item_facts(space: Vec<str>, name: str, revision: u64, state: str) -> Vec<str> { ["items", std.json.encode(space), name.clone(), "$revision", state.clone()] }
+
+/// A row is `revision, state, format, body, sum`, from column `i` on.
+priv fn kept_at(row: Vec<bsqlite.OwnedVal>, i: u64, space: Vec<str>, name: str, max_bytes: u64) -> blood_checkpoint.Kept fails { Trouble } {
+    let revision = number_at(row, i)?
+    let state = text_at(row, i + 1)?
+    let payload = payload_at(row, i + 2, item_facts(space, name, revision, state), max_bytes)?
+    if payload.format != ITEM { fail Trouble.Failed(.Incompatible) }
+    let kept = std.json.decode_bytes<blood_checkpoint.Kept>(payload.bytes) catch { std.json.Bad { .. } => fail Trouble.Failed(.Corrupt) }
+    if kept.revision.number != revision || kept.value.is_some() != (state == LIVE) { fail Trouble.Failed(.Corrupt) }
+    kept
+}
+
+priv fn kept_in(mut db: bsqlite.Database, max_bytes: u64, space: Vec<str>, name: str) -> Option<blood_checkpoint.Kept> needs { std.sys.Fs } fails { Trouble } {
+    let found = rows(mut db, "SELECT revision, state, format, body, sum FROM items WHERE space = ? AND name = ?", item_place(space, name))?
+    if found.len() == 0 { return .None }
+    .Some(kept_at(found[0], 0, space, name, max_bytes)?)
+}
+
+priv fn item_in(mut db: bsqlite.Database, max_bytes: u64, space: Vec<str>, name: str) -> Option<blood_checkpoint.Item> needs { std.sys.Fs } fails { Trouble } {
+    let .Some(kept) = kept_in(mut db, max_bytes, space, name)? else { return .None }
+    kept.item(space, name)
+}
+
+priv fn keep_in(mut db: bsqlite.Database, max_bytes: u64, space: Vec<str>, name: str, value: Option<str>, expected: blood_checkpoint.Expect, write_id: str) -> blood_checkpoint.Revision needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let last = kept_in(mut db, max_bytes, space, name)?
+    let top = rows(mut db, "SELECT revision FROM items ORDER BY revision DESC LIMIT 1", [])?
+    let newest = if top.len() == 0 { 0 } else { number_at(top[0], 0)? }
+    let next = blood_checkpoint.next_kept(last, value, expected, write_id, newest, std.sys.Clock.wall()) catch { e => fail Trouble.Failed(e) }
+    let kept = match next {
+        .Known(revision) => return revision,
+        .Next(kept) => kept.clone(),
+    }
+    let payload = blood_checkpoint.Payload { format: ITEM.clone(), bytes: std.bytes.of_str(std.json.encode(kept)) }
+    if payload.bytes.len() > max_bytes { fail Trouble.Failed(.PayloadTooLarge) }
+    let state = if kept.value.is_some() { LIVE } else { REMOVED }
+    let params = item_place(space, name)
+    params.push(integer(kept.revision.number))
+    params.push(bsqlite.OwnedVal.text(state))
+    push_payload(mut params, item_facts(space, name, kept.revision.number, state), payload)
+    run(mut db, "INSERT OR REPLACE INTO items(space, name, revision, state, format, body, sum) VALUES (?, ?, ?, ?, ?, ?, ?)", params)?
+    kept.revision
+}
+
+priv fn space_of(text: str) -> Vec<str> fails { Trouble } {
+    let space = std.json.decode<Vec<str>>(text) catch { std.json.Bad { .. } => fail Trouble.Failed(.Corrupt) }
+    if std.json.encode(space) != text { fail Trouble.Failed(.Corrupt) }
+    space
+}
+
+priv const PAGE: u64 = 100
+
+priv fn search_in(mut db: bsqlite.Database, max_bytes: u64, what: blood_checkpoint.Search) -> Vec<blood_checkpoint.Item> needs { std.sys.Fs } fails { Trouble } {
+    let out = Vec<blood_checkpoint.Item>.new()
+    let before = if what.before is .Some(b) { b.number } else { std.u64.MAX }
+    while out.len() < what.limit {
+        let page = rows(mut db, "SELECT space, name, revision, state, format, body, sum FROM items WHERE state = '$LIVE' AND revision < ? ORDER BY revision DESC LIMIT $PAGE", [integer(before)])?
+        for row in page {
+            before = number_at(row, 2)?
+            let space = space_of(text_at(row, 0)?)?
+            if out.len() == what.limit || !blood_checkpoint.is_below(space, what.space) { continue }
+            let name = text_at(row, 1)?
+            let .Some(item) = kept_at(row, 2, space, name, max_bytes)?.item(space, name) else { fail Trouble.Failed(.Corrupt) }
+            let like = blood_checkpoint.is_like(item.value, what.like) catch { e => fail Trouble.Failed(e) }
+            if like { out.push(item) }
+        }
+        if page.len() < PAGE { break }
+    }
+    out
+}
+
+priv fn spaces_in(mut db: bsqlite.Database, below: Vec<str>) -> Vec<Vec<str>> needs { std.sys.Fs } fails { Trouble } {
+    let all = [space_of(text_at(row, 0)?)? for row in rows(mut db, "SELECT DISTINCT space FROM items WHERE state = '$LIVE'", [])?]
+    [s.clone() for s in all if blood_checkpoint.is_below(s, below)]
 }

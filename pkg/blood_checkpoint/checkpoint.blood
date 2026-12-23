@@ -55,7 +55,7 @@ pub fn threads_of(heads: Vec<Thread>) -> Vec<Thread> {
 /// - `Unavailable`: nothing was written.
 /// - `Incompatible`: valid data from another format, graph, state schema or policy.
 /// - `CommitUnknown`: the write may or may not be stored. Repeat the same commit to find out.
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Show)
 pub enum Error { Disabled, Conflict, WriteIdReused, Unavailable, Corrupt, Incompatible, PayloadTooLarge, CommitUnknown }
 
 pub shareable service Checkpointer {

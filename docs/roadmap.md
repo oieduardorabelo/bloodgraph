@@ -81,8 +81,9 @@ December 2026.
 
 - [x] Short-term: the state of a thread stays over turns and restarts
 - [x] Summarize old messages, so that saves stay small *(recipe)*
-- [ ] **L** `Store`, for data shared by threads: get, put, delete, search by namespace, list namespaces, filter by value.
-  Memory and SQLite first.
+- [x] `Store`, for data shared by threads: get, put, delete, search by path and by value, list paths. In memory and in SQLite. A step
+  that repeats after a crash writes once.
+- [ ] **S** `Store` in files
 
 ## Tests and trust
 
@@ -96,8 +97,7 @@ December 2026.
 `bloodgraph-agent` is a library for agents with its own roadmap. It is the first user of BloodGraph and pins an exact commit. An item
 comes into the core only when a workflow without a model needs it too.
 
-1. **What blocks an example there.** Expected: `Store` for an agent that remembers a person in a new chat, and ready-made retry for a
-   model or a tool that fails. Neither starts before its example shows the need.
+1. **What blocks an example there.** `Store` came from an agent that remembers a person in a new chat.
 2. **CI,** also on Linux.
 3. **Later:** a schema of the answer, idle timeout, Postgres, Redis, time travel inside child graphs.
 

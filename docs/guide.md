@@ -104,6 +104,25 @@ pay(s)?
 
 See [claim_tests.blood](../pkg/blood_runner/claim_tests.blood) and [design](design.md#claims).
 
+## Data for all threads
+
+The state belongs to one thread. `Store` holds what many threads share, for example what a person likes. `blood_checkpoint.sqlite.Open`
+serves it from the same file as the saves, and `Store.Memory` is for tests.
+
+```blood
+let _ = Store.put(["users", user], "language", std.json.encode("pt"), .Any, ticket.key)?
+if Store.get(["users", user], "language")? is .Some(item) { greet(item.read<str>()?) }
+for item in Store.search(.{ space: ["users"], like: r#"{"kind":"food"}"#, limit: 20 })? { .. }
+```
+
+- **Once after a crash:** a step that repeats sends the same `ticket.key`, and the first write stays. When one step changes the same item
+  twice, add a suffix to the key.
+- **Two writers:** pass `.At(item.revision)`, and read again on `Conflict`.
+- A space is a path. Take the user from your own login and never from the text of a model.
+- There is no search by meaning, and no item expires.
+
+See [store_recipe_tests.blood](../pkg/blood_runner/store_recipe_tests.blood).
+
 ## Work in parallel
 
 `fan_out(.Fixed, ..)` starts different nodes. `fan_out(.Spawned, ..)` runs one worker node many times, and the source replies

@@ -7,8 +7,9 @@ The contract between a workflow and its saver. It needs only `.Clock`, for the s
 | `Checkpointer` | The latest state per key, its save time, and the list of threads |
 | `TaskJournal` | Results of parallel tasks that wait for their join, and failed tries |
 | `History` | Old revisions, with `Retention.All` |
+| `Store` | Data that many threads share, by path and name |
 
-- Layers for tests: `Checkpointer.Memory`, `History.Memory`, `TaskJournal.Memory`, and `Disabled` and `Faulty` layers.
+- Layers for tests: `Checkpointer.Memory`, `History.Memory`, `TaskJournal.Memory`, `Store.Memory`, and `Disabled` and `Faulty` layers.
 - The savers need a `std.sys.Clock` from your app, for the save time. Tests can use `std.sys.Clock.Fixed`.
 - `Codec` checks format, size, graph and versions before it reads a state.
 
@@ -17,6 +18,7 @@ The contract between a workflow and its saver. It needs only `.Clock`, for the s
 | | [`blood_checkpoint.file`](file/) | [`blood_checkpoint.sqlite`](sqlite/) |
 |---|---|---|
 | Good for | Files you can look at | One file, faster commits |
+| `Store` | No | Yes |
 | Extra dependency | None | Blood's own `bsqlite`, which is young |
 | Time per small step on one laptop | About 9 ms | About 6 ms |
 
@@ -36,6 +38,8 @@ need this package.
   both succeed. On `Conflict`, reload before you decide.
 - **Retry.** The same write ID with the same bytes returns the first revision while it is the head. After
   `CommitUnknown`, repeat the same commit. Never repeat a model or tool call to fix a storage error.
+- **Store.** An item remembers its last 16 write IDs. A known one changes nothing and returns its first revision, also with another
+  value, so a repeated step writes once. `next_kept` has all rules, for every store.
 - **Payload.** Opaque bytes with a format name. The [codec](codec.blood) checks format, size, graph,
   versions and state. The app checks the state against the replayed route.
 - **Secrets.** Saves are not encrypted. Keep credentials out of the state.

@@ -134,6 +134,7 @@ Then run `blood pkg lock`.
 | Types | Steps, state and errors are checked by the compiler. Route names are checked when the graph is built and when a step returns. | Python or JavaScript, with optional type checks |
 | Program | One native file | Python or Node.js |
 | Savers | Memory, files, SQLite | Memory, SQLite, Postgres and more |
+| Data for all threads | `Store`, by path and value | `Store`, also by meaning |
 | Token streaming | [As a recipe](docs/guide.md#stream-text-to-a-screen) | Yes |
 | Model, tool and agent packages | No, [other packages do that](docs/roadmap.md#not-part-of-bloodgraph) | Yes |
 | Hosting and tracing products | No | Yes, LangSmith |

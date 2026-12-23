@@ -6,7 +6,7 @@ Saves runs in one SQLite 3 file with Blood's own `bsqlite`.
 provide { blood_checkpoint.sqlite.Open("runs.db", .{ retention: .All }) } { .. }
 ```
 
-`Open(path, options)` serves `Checkpointer`, `TaskJournal` and `History`. `options` is `blood_checkpoint.Options`: `max_bytes`
+`Open(path, options)` serves `Checkpointer`, `TaskJournal`, `History` and `Store`. `options` is `blood_checkpoint.Options`: `max_bytes`
 per payload (16 MiB) and `retention` (`.Latest`).
 
 - WAL mode with a full flush on each commit. Each row has a checksum.
