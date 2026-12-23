@@ -62,6 +62,7 @@ test "one of many concurrent SQLite writers wins" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         provide { Open(tmp.join("saves/runs.db")?, .{}) } {
             blood_checkpoint.check_saver_race()?
+            blood_checkpoint.check_read_race()?
             blood_checkpoint.check_journal_race()?
         }
     }
@@ -130,11 +131,12 @@ test "changed rows, other versions, foreign files and large payloads are refused
             let keys = try blood_checkpoint.Checkpointer.keys("t")
             assert listed is .Err(.Corrupt) && keys is .Err(.Corrupt)
             tamper(path, "UPDATE records SET scope = '[]'")?
-            tamper(path, "PRAGMA user_version = 1")?
+            // The number that another program would use.
+            tamper(path, "PRAGMA user_version = 2")?
             assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Incompatible)
             tamper(path, "PRAGMA user_version = 0")?
             assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Incompatible)
-            tamper(path, "PRAGMA user_version = 2")?
+            tamper(path, "PRAGMA user_version = $VERSION")?
             assert latest_error(key("t")) is .None
             // After a delete only the counter keeps old writers out.
             let _ = blood_checkpoint.Checkpointer.commit(key("c"), .Missing, "w1", text("one"))?
@@ -170,6 +172,30 @@ test "changed rows, other versions, foreign files and large payloads are refused
         let other = tmp.join("notes.txt")?
         std.sys.Fs.write(other, std.bytes.of_str("this is not a database, it is a text file ".repeat(40)))?
         provide { Open(other, .{}) } { assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Corrupt) }
+    }
+}
+
+test "a lost head does not bring back the revision before it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("runs.db")?
+        provide { Open(path, .{ retention: .All }) } {
+            let one = blood_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("one"))?
+            let _ = blood_checkpoint.Checkpointer.commit(key("t"), .At(one), "w2", text("two"))?
+            tamper(path, "DELETE FROM records WHERE revision = 2")?
+            let removed = try blood_checkpoint.Checkpointer.remove(key("t"), one)
+            assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Corrupt) && removed is .Err(.Corrupt)
+            let listed = try blood_checkpoint.History.list(key("t"), .None, 9)
+            let old = try blood_checkpoint.History.read(key("t"), one)
+            assert listed is .Err(.Corrupt) && old is .Err(.Corrupt)
+            // Without any record a run that was not deleted is not a new one.
+            tamper(path, "DELETE FROM records")?
+            let again = try blood_checkpoint.Checkpointer.commit(key("t"), .Missing, "w3", text("three"))
+            assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Corrupt) && again is .Err(.Corrupt)
+            let threads = try blood_checkpoint.Checkpointer.threads()
+            assert threads is .Err(.Corrupt) && blood_checkpoint.Checkpointer.keys("t")? == [key("t")]
+        }
     }
 }
 

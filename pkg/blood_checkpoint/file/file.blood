@@ -69,7 +69,7 @@ pub layer Open(root: str, options: blood_checkpoint.Options): blood_checkpoint.C
 
     fn remove(key: blood_checkpoint.Key, expected: blood_checkpoint.Revision) fails { blood_checkpoint.Error } {
         let dir = folder(root, key)
-        if read("$dir/head", key, options.max_bytes)? is .None { fail blood_checkpoint.Error.Conflict }
+        if read_head(dir, key, options.max_bytes)? is .None { fail blood_checkpoint.Error.Conflict }
         std.sys.Fs.with_lock("$dir/lock", .Exclusive) { => remove_in(dir, options.max_bytes, key, expected)? } catch {
             std.sys.IoError { .. } => fail blood_checkpoint.Error.Unavailable,
             _ => ?
@@ -121,7 +121,7 @@ pub layer Open(root: str, options: blood_checkpoint.Options): blood_checkpoint.C
     fn list(key: blood_checkpoint.Key, before: Option<blood_checkpoint.Revision>, limit: u64) -> Vec<blood_checkpoint.Revision> fails { blood_checkpoint.Error } {
         if options.retention != .All { fail blood_checkpoint.Error.Disabled }
         let dir = folder(root, key)
-        if read("$dir/head", key, options.max_bytes)? is .None { return [] }
+        if read_head(dir, key, options.max_bytes)? is .None { return [] }
         // No writer may change the head while the older files are listed.
         std.sys.Fs.with_lock("$dir/lock", .Exclusive) { => list_in(dir, options.max_bytes, key, before, limit)? } catch {
             std.sys.IoError { .. } => fail blood_checkpoint.Error.Unavailable,
@@ -132,7 +132,7 @@ pub layer Open(root: str, options: blood_checkpoint.Options): blood_checkpoint.C
     fn prune(key: blood_checkpoint.Key, before: blood_checkpoint.Revision) fails { blood_checkpoint.Error } {
         if options.retention != .All { fail blood_checkpoint.Error.Disabled }
         let dir = folder(root, key)
-        if read("$dir/head", key, options.max_bytes)? is .None { return }
+        if read_head(dir, key, options.max_bytes)? is .None { return }
         std.sys.Fs.with_lock("$dir/lock", .Exclusive) { => prune_in(dir, options.max_bytes, key, before)? } catch {
             std.sys.IoError { .. } => fail blood_checkpoint.Error.Unavailable,
             _ => ?
@@ -164,7 +164,7 @@ priv fn hashed(names: Vec<str>) -> Vec<str> { [n.clone() for n in names if n.len
 priv fn heads_in(root: str, home: str, max_bytes: u64) -> Vec<(blood_checkpoint.Key, std.time.Timestamp)> needs { std.sys.Fs } fails { blood_checkpoint.Error } {
     let out = Vec<(blood_checkpoint.Key, std.time.Timestamp)>.new()
     for name in hashed(names_in(home)?) {
-        let .Some(s) = read_any("$home/$name/head", max_bytes)? else { continue }
+        let .Some(s) = read_any_head("$home/$name", max_bytes)? else { continue }
         let key = blood_checkpoint.Key { thread: s.header.thread.clone(), scope: s.header.scope.clone() }
         if folder(root, key) != "$home/$name" { fail blood_checkpoint.Error.Corrupt }
         // A removal must be on disk before its key counts as gone.
@@ -196,8 +196,27 @@ priv fn prepare(root: str, key: blood_checkpoint.Key) -> str needs { std.sys.Fs 
 
 priv fn read(path: str, key: blood_checkpoint.Key, max_bytes: u64) -> Option<Stored> needs { std.sys.Fs } fails { blood_checkpoint.Error } {
     let .Some(s) = read_any(path, max_bytes)? else { return .None }
-    if s.header.thread != key.thread || s.header.scope != key.scope { fail blood_checkpoint.Error.Corrupt }
+    .Some(expect_key(s, key)?)
+}
+
+/// Without a head there are no older records and no task results. If there are, the head was lost, and a new one
+/// would repeat old revisions.
+priv fn read_any_head(dir: str, max_bytes: u64) -> Option<Stored> needs { std.sys.Fs } fails { blood_checkpoint.Error } {
+    if read_any("$dir/head", max_bytes)? is .Some(s) { return .Some(s) }
+    if archived(dir, std.u64.MAX)?.len() + tasks_in(dir)?.len() == 0 { return .None }
+    // Another process may have saved between the two reads.
+    let .Some(s) = read_any("$dir/head", max_bytes)? else { fail blood_checkpoint.Error.Corrupt }
     .Some(s)
+}
+
+priv fn read_head(dir: str, key: blood_checkpoint.Key, max_bytes: u64) -> Option<Stored> needs { std.sys.Fs } fails { blood_checkpoint.Error } {
+    let .Some(s) = read_any_head(dir, max_bytes)? else { return .None }
+    .Some(expect_key(s, key)?)
+}
+
+priv fn expect_key(s: Stored, key: blood_checkpoint.Key) -> Stored fails { blood_checkpoint.Error } {
+    if s.header.thread != key.thread || s.header.scope != key.scope { fail blood_checkpoint.Error.Corrupt }
+    s.clone()
 }
 
 priv fn read_any(path: str, max_bytes: u64) -> Option<Stored> needs { std.sys.Fs } fails { blood_checkpoint.Error } {
@@ -261,7 +280,7 @@ priv fn record_of(s: Stored) -> Option<blood_checkpoint.Record> fails { blood_ch
 priv fn commit_in(dir: str, max_bytes: u64, retention: blood_checkpoint.Retention, key: blood_checkpoint.Key, expected: blood_checkpoint.Head, write_id: str, payload: blood_checkpoint.Payload) -> blood_checkpoint.Revision needs { std.sys.Fs, std.sys.Clock } fails { blood_checkpoint.Error } {
     let head = blood_checkpoint.Head.Missing
     let issued: u64 = 0
-    if read("$dir/head", key, max_bytes)? is .Some(s) {
+    if read_head(dir, key, max_bytes)? is .Some(s) {
         issued = s.header.revision
         if record_of(s)? is .Some(r) {
             if r.write_id == write_id {
@@ -283,7 +302,7 @@ priv fn commit_in(dir: str, max_bytes: u64, retention: blood_checkpoint.Retentio
 }
 
 priv fn remove_in(dir: str, max_bytes: u64, key: blood_checkpoint.Key, expected: blood_checkpoint.Revision) needs { std.sys.Fs } fails { blood_checkpoint.Error } {
-    let .Some(s) = read("$dir/head", key, max_bytes)? else { fail blood_checkpoint.Error.Conflict }
+    let .Some(s) = read_head(dir, key, max_bytes)? else { fail blood_checkpoint.Error.Conflict }
     let live = record_of(s)? is .Some(_)
     if !live || s.header.revision != expected.number { fail blood_checkpoint.Error.Conflict }
     // The head goes last, so a stopped removal can be repeated.
@@ -294,7 +313,7 @@ priv fn remove_in(dir: str, max_bytes: u64, key: blood_checkpoint.Key, expected:
 priv fn archive_file(revision: u64) -> str { "rev-$revision" }
 
 priv fn archive(dir: str, max_bytes: u64, key: blood_checkpoint.Key) needs { std.sys.Fs } fails { blood_checkpoint.Error } {
-    let .Some(s) = read("$dir/head", key, max_bytes)? else { return }
+    let .Some(s) = read_head(dir, key, max_bytes)? else { return }
     if s.header.entry is .Removed { return }
     write("$dir/${archive_file(s.header.revision)}", key, s.header.revision, s.header.entry, payload_of(s))?
 }
@@ -325,7 +344,7 @@ priv fn delete_files(dir: str, names: Vec<str>) needs { std.sys.Fs } fails { blo
 
 /// A stopped writer may have left a head that is visible but not flushed.
 priv fn head_record(dir: str, max_bytes: u64, key: blood_checkpoint.Key) -> Option<blood_checkpoint.Record> needs { std.sys.Fs } fails { blood_checkpoint.Error } {
-    let .Some(s) = read("$dir/head", key, max_bytes)? else { return .None }
+    let .Some(s) = read_head(dir, key, max_bytes)? else { return .None }
     flush(dir)?
     record_of(s)?
 }
@@ -354,7 +373,7 @@ priv fn read_revision(dir: str, max_bytes: u64, key: blood_checkpoint.Key, revis
 }
 
 priv fn prune_in(dir: str, max_bytes: u64, key: blood_checkpoint.Key, before: blood_checkpoint.Revision) needs { std.sys.Fs } fails { blood_checkpoint.Error } {
-    if read("$dir/head", key, max_bytes)? is .Some(s) {
+    if read_head(dir, key, max_bytes)? is .Some(s) {
         drop_archived(dir, if before.number < s.header.revision { before.number } else { s.header.revision })?
     }
 }

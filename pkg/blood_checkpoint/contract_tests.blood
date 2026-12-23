@@ -46,7 +46,10 @@ test "repeating a commit with a lost acknowledgement returns the stored revision
 }
 
 test "one of many concurrent writers wins" {
-    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, Checkpointer.Memory } { check_saver_race()? }
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, Checkpointer.Memory } {
+        check_saver_race()?
+        check_read_race()?
+    }
 }
 
 test "memory history follows the saver and history contracts" {

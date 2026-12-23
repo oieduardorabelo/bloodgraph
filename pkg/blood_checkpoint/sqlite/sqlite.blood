@@ -1,10 +1,11 @@
 namespace blood_checkpoint.sqlite
 
-priv const VERSION: i64 = 2
+/// The letters `BG` and the version 3. A small number could belong to another program.
+priv const VERSION: i64 = 0x42470003
 
 priv const TABLES: str = r#"
 CREATE TABLE records(thread TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL, parent INTEGER, write_id TEXT NOT NULL, saved_ns INTEGER NOT NULL, format TEXT NOT NULL, body BLOB NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope, revision));
-CREATE TABLE issued(thread TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope));
+CREATE TABLE issued(thread TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope));
 CREATE TABLE tasks(thread TEXT NOT NULL, scope TEXT NOT NULL, parent INTEGER NOT NULL, task TEXT NOT NULL, format TEXT NOT NULL, body BLOB NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope, parent, task));
 "#
 
@@ -62,7 +63,7 @@ pub layer Open(path: str, options: blood_checkpoint.Options): blood_checkpoint.C
 
     fn list(key: blood_checkpoint.Key, before: Option<blood_checkpoint.Revision>, limit: u64) -> Vec<blood_checkpoint.Revision> fails { blood_checkpoint.Error } {
         if options.retention != .All { fail blood_checkpoint.Error.Disabled }
-        settled<Vec<blood_checkpoint.Revision>>(path, []) { mut db => try list_in(mut db, key, before, limit) }?
+        settled<Vec<blood_checkpoint.Revision>>(path, []) { mut db => try list_in(mut db, options.max_bytes, key, before, limit) }?
     }
 
     fn prune(key: blood_checkpoint.Key, before: blood_checkpoint.Revision) fails { blood_checkpoint.Error } {
@@ -122,6 +123,8 @@ priv fn inspect<R: std.Clone>(path: str, empty: R, body: |mut bsqlite.Database| 
 priv fn look<R: std.Clone>(path: str, empty: R, body: |mut bsqlite.Database| -> Result<R, Trouble> from {}) -> R needs { std.sys.Fs } fails { Trouble } {
     let db = bsqlite.Database.open(path) catch { e => fail trouble(e) }
     defer bsqlite.Database.close(move db)
+    // One snapshot for all queries, or a commit between two of them looks like damage.
+    script(mut db, "BEGIN")?
     if version(mut db)? == 0 { return empty.clone() }
     body(mut db)?
 }
@@ -150,6 +153,8 @@ priv fn change<R: std.Clone>(path: str, body: |mut bsqlite.Database| -> Result<R
 priv fn transact<R>(path: str, body: |mut bsqlite.Database| -> Result<R, Trouble> from {}) -> R needs { std.sys.Fs } fails { Trouble } {
     let db = bsqlite.Database.open_rw_trusted(path) catch { e => fail trouble(e) }
     defer bsqlite.Database.close(move db)
+    // Before the first change, so the file of another program stays as it is.
+    let _ = version(mut db)?
     script(mut db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON")?
     script(mut db, "BEGIN IMMEDIATE")?
     if version(mut db)? == 0 { script(mut db, "$TABLES PRAGMA user_version = $VERSION")? }
@@ -217,8 +222,11 @@ priv fn checksum(facts: Vec<str>, payload: blood_checkpoint.Payload) -> str {
     std.text.to_hex(h.finish().to_vec())
 }
 
-priv fn counter_sum(key: blood_checkpoint.Key, last: u64) -> str {
-    checksum([key.thread.clone(), scope_of(key), "$last"], blood_checkpoint.Payload { format: "", bytes: [] })
+priv const LIVE: str = "live"
+priv const REMOVED: str = "removed"
+
+priv fn counter_sum(key: blood_checkpoint.Key, last: u64, state: str) -> str {
+    checksum([key.thread.clone(), scope_of(key), "$last", state.clone()], blood_checkpoint.Payload { format: "", bytes: [] })
 }
 
 priv fn record_facts(key: blood_checkpoint.Key, revision: u64, parent: blood_checkpoint.Head, write_id: str, saved_at: std.time.Timestamp) -> Vec<str> {
@@ -250,8 +258,33 @@ priv fn record_at(row: Vec<bsqlite.OwnedVal>, key: blood_checkpoint.Key, max_byt
 
 priv fn head_of(mut db: bsqlite.Database, key: blood_checkpoint.Key, max_bytes: u64) -> Option<blood_checkpoint.Record> needs { std.sys.Fs } fails { Trouble } {
     let found = rows(mut db, "SELECT revision, parent, write_id, saved_ns, format, body, sum FROM records WHERE thread = ? AND scope = ? ORDER BY revision DESC LIMIT 1", place(key))?
-    if found.len() == 0 { return .None }
-    .Some(record_at(found[0], key, max_bytes)?)
+    let (last, live) = last_issued(mut db, key)?
+    if found.len() == 0 {
+        if live { fail Trouble.Failed(.Corrupt) }
+        return .None
+    }
+    let head = record_at(found[0], key, max_bytes)?
+    // An older record is no head. Its next step ran already.
+    if !live || head.revision.number != last { fail Trouble.Failed(.Corrupt) }
+    .Some(head)
+}
+
+/// The last revision and if it is still there. 0 for a new key. The number outlives a removal, so a late writer never fits a recreated key.
+priv fn last_issued(mut db: bsqlite.Database, key: blood_checkpoint.Key) -> (u64, bool) needs { std.sys.Fs } fails { Trouble } {
+    let found = rows(mut db, "SELECT revision, state, sum FROM issued WHERE thread = ? AND scope = ?", place(key))?
+    if found.len() == 0 { return (0, false) }
+    let last = number_at(found[0], 0)?
+    let state = text_at(found[0], 1)?
+    if text_at(found[0], 2)? != counter_sum(key, last, state) { fail Trouble.Failed(.Corrupt) }
+    (last, state == LIVE)
+}
+
+priv fn issue(mut db: bsqlite.Database, key: blood_checkpoint.Key, revision: u64, state: str) needs { std.sys.Fs } fails { Trouble } {
+    let params = place(key)
+    params.push(integer(revision))
+    params.push(bsqlite.OwnedVal.text(state))
+    params.push(bsqlite.OwnedVal.text(counter_sum(key, revision, state)))
+    run(mut db, "INSERT OR REPLACE INTO issued(thread, scope, revision, state, sum) VALUES (?, ?, ?, ?, ?)", params)?
 }
 
 priv fn drop_records(mut db: bsqlite.Database, key: blood_checkpoint.Key, before: u64) needs { std.sys.Fs } fails { Trouble } {
@@ -270,16 +303,8 @@ priv fn commit_in(mut db: bsqlite.Database, max_bytes: u64, retention: blood_che
         head = .At(r.revision)
     }
     if head != expected { fail Trouble.Failed(.Conflict) }
-    // Outlives a removal, so a late writer never fits a recreated key.
-    let issued = rows(mut db, "SELECT revision, sum FROM issued WHERE thread = ? AND scope = ?", place(key))?
-    let last = if issued.len() == 0 { 0 } else { number_at(issued[0], 0)? }
-    if issued.len() > 0 && text_at(issued[0], 1)? != counter_sum(key, last) { fail Trouble.Failed(.Corrupt) }
-    if head is .At(r) && r.number != last { fail Trouble.Failed(.Corrupt) }
-    let revision = last + 1
-    let counter = place(key)
-    counter.push(integer(revision))
-    counter.push(bsqlite.OwnedVal.text(counter_sum(key, revision)))
-    run(mut db, "INSERT OR REPLACE INTO issued(thread, scope, revision, sum) VALUES (?, ?, ?, ?)", counter)?
+    let revision = last_issued(mut db, key)?.0 + 1
+    issue(mut db, key, revision, LIVE)?
     let params = place(key)
     params.push(integer(revision))
     params.push(if expected is .At(r) { integer(r.number) } else { .Null })
@@ -313,13 +338,16 @@ priv fn record_in(mut db: bsqlite.Database, max_bytes: u64, key: blood_checkpoin
 priv fn remove_in(mut db: bsqlite.Database, max_bytes: u64, key: blood_checkpoint.Key, expected: blood_checkpoint.Revision) needs { std.sys.Fs } fails { Trouble } {
     let matches = if head_of(mut db, key, max_bytes)? is .Some(r) { r.revision == expected } else { false }
     if !matches { fail Trouble.Failed(.Conflict) }
+    issue(mut db, key, expected.number, REMOVED)?
     run(mut db, "DELETE FROM records WHERE thread = ? AND scope = ?", place(key))?
     run(mut db, "DELETE FROM tasks WHERE thread = ? AND scope = ?", place(key))?
 }
 
 priv fn keys_in(mut db: bsqlite.Database, thread: str) -> Vec<blood_checkpoint.Key> needs { std.sys.Fs } fails { Trouble } {
     let out = Vec<blood_checkpoint.Key>.new()
-    for row in rows(mut db, "SELECT DISTINCT scope FROM records WHERE thread = ?", [bsqlite.OwnedVal.text(thread)])? {
+    // Both tables, so a run that lost its records is listed and then refused.
+    let twice: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(thread), bsqlite.OwnedVal.text(thread)]
+    for row in rows(mut db, "SELECT scope FROM records WHERE thread = ? UNION SELECT scope FROM issued WHERE thread = ? AND state = '$LIVE'", twice)? {
         out.push(key_of(thread, text_at(row, 0)?)?)
     }
     out
@@ -336,7 +364,7 @@ priv fn key_of(thread: str, scope: str) -> blood_checkpoint.Key fails { Trouble 
 /// Reads each head in full, because only then its checksum proves the time.
 priv fn threads_in(mut db: bsqlite.Database, max_bytes: u64) -> Vec<blood_checkpoint.Thread> needs { std.sys.Fs } fails { Trouble } {
     let all = Vec<blood_checkpoint.Thread>.new()
-    for row in rows(mut db, "SELECT DISTINCT thread, scope FROM records", [])? {
+    for row in rows(mut db, "SELECT thread, scope FROM records UNION SELECT thread, scope FROM issued WHERE state = '$LIVE'", [])? {
         let name = text_at(row, 0)?
         if head_of(mut db, key_of(name, text_at(row, 1)?)?, max_bytes)? is .Some(r) { all.push(blood_checkpoint.Thread { name, saved_at: r.saved_at }) }
     }
@@ -361,12 +389,14 @@ priv fn drop_tasks(mut db: bsqlite.Database, key: blood_checkpoint.Key, before: 
 }
 
 priv fn revision_of(mut db: bsqlite.Database, max_bytes: u64, key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Option<blood_checkpoint.Record> needs { std.sys.Fs } fails { Trouble } {
+    if head_of(mut db, key, max_bytes)? is .None { return .None }
     let found = rows(mut db, "SELECT revision, parent, write_id, saved_ns, format, body, sum FROM records WHERE thread = ? AND scope = ? AND revision = ?", at(key, revision))?
     if found.len() == 0 { return .None }
     .Some(record_at(found[0], key, max_bytes)?)
 }
 
-priv fn list_in(mut db: bsqlite.Database, key: blood_checkpoint.Key, before: Option<blood_checkpoint.Revision>, limit: u64) -> Vec<blood_checkpoint.Revision> needs { std.sys.Fs } fails { Trouble } {
+priv fn list_in(mut db: bsqlite.Database, max_bytes: u64, key: blood_checkpoint.Key, before: Option<blood_checkpoint.Revision>, limit: u64) -> Vec<blood_checkpoint.Revision> needs { std.sys.Fs } fails { Trouble } {
+    if head_of(mut db, key, max_bytes)? is .None { return [] }
     let params = at(key, before ?? blood_checkpoint.Revision { number: std.u64.MAX })
     params.push(integer(limit))
     let out = Vec<blood_checkpoint.Revision>.new()

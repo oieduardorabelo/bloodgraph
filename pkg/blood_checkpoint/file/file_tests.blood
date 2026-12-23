@@ -20,6 +20,7 @@ test "the contracts hold on a real disk with concurrent writers" {
             blood_checkpoint.check_saver()?
             blood_checkpoint.check_journal()?
             blood_checkpoint.check_saver_race()?
+            blood_checkpoint.check_read_race()?
             blood_checkpoint.check_journal_race()?
             blood_checkpoint.check_delete_thread()?
         }
@@ -120,13 +121,13 @@ test "damaged, foreign and oversized files are refused" {
 
 test "leftovers of a stopped write are not results" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{}) } {
-        let one = blood_checkpoint.Revision { number: 1 }
+        let one = blood_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("one"))?
         let _ = blood_checkpoint.TaskJournal.record(key("t"), one, "a", text("x"))?
         let dir = folder("/saves", key("t"))
         std.sys.Fs.write("$dir/task-1-half.tmp", std.bytes.of_str("{"))?
         std.sys.Fs.write("$dir/.head.tmp", std.bytes.of_str("{"))?
         assert blood_checkpoint.TaskJournal.completed(key("t"), one)?.len() == 1
-        assert blood_checkpoint.Checkpointer.latest(key("t"))? is .None
+        assert blood_checkpoint.Checkpointer.latest(key("t"))? is .Some(r) && r.revision == one
     }
 }
 
@@ -167,6 +168,7 @@ test "history holds on a real disk with concurrent writers" {
         provide { Open(tmp.join("saves")?, .{ retention: .All }) } {
             blood_checkpoint.check_history()?
             blood_checkpoint.check_saver_race()?
+            blood_checkpoint.check_read_race()?
             assert blood_checkpoint.History.list(key("race"), .None, 10)?.len() == 2
         }
     }
@@ -180,6 +182,27 @@ test "a saver that keeps the latest record has no history" {
             false
         } catch { e => e == blood_checkpoint.Error.Disabled }
         assert refused
+    }
+}
+
+test "a lost head is not a new key" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{ retention: .All }) } {
+        let k = key("t")
+        let one = blood_checkpoint.Checkpointer.commit(k, .Missing, "w1", text("one"))?
+        let _ = blood_checkpoint.Checkpointer.commit(k, .At(one), "w2", text("two"))?
+        std.sys.Fs.remove("${folder("/saves", k)}/head")?
+        // A new head would get revision 1 again, and with it the old effect keys.
+        let read = try blood_checkpoint.Checkpointer.latest(k)
+        let saved = try blood_checkpoint.Checkpointer.commit(k, .Missing, "w3", text("three"))
+        let listed = try blood_checkpoint.Checkpointer.keys("t")
+        let old = try blood_checkpoint.History.list(k, .None, 9)
+        assert read is .Err(.Corrupt) && saved is .Err(.Corrupt) && listed is .Err(.Corrupt) && old is .Err(.Corrupt)
+        let j = key("j")
+        let first = blood_checkpoint.Checkpointer.commit(j, .Missing, "w1", text("one"))?
+        let _ = blood_checkpoint.TaskJournal.record(j, first, "a", text("result"))?
+        std.sys.Fs.remove("${folder("/saves", j)}/head")?
+        let waiting = try blood_checkpoint.Checkpointer.latest(j)
+        assert waiting is .Err(.Corrupt)
     }
 }
 

@@ -128,6 +128,27 @@ pub fn check_threads() needs { Checkpointer, std.sys.Clock, std.test.Asserts } f
     assert thread_times()? == ["b=${times[2]}"]
 }
 
+/// A reader sees a whole save while another task commits, never a mix of two.
+pub fn check_read_race() needs { Checkpointer, std.tasks.Tasks, std.test.Asserts } fails { Error } {
+    let key = Key { thread: "read-race" }
+    let first = Checkpointer.commit(key, .Missing, "r0", payload("0"))?
+    let results = std.tasks.par_map([0u64, 1, 2]) { role => try read_or_write(role, key, first) }
+    for r in results { assert r is .Ok(_) }
+}
+
+priv fn read_or_write(role: u64, key: Key, first: Revision) needs { Checkpointer } fails { Error } {
+    let head = first
+    for i in 1..150u64 {
+        if role == 0 {
+            head = Checkpointer.commit(key, .At(head), "r$i", payload("$i"))?
+        } else {
+            let .Some(r) = Checkpointer.latest(key)? else { fail Error.Corrupt }
+            if r.revision.number < head.number { fail Error.Conflict }
+            head = r.revision
+        }
+    }
+}
+
 /// For savers with concurrent writers.
 pub fn check_saver_race() needs { Checkpointer, std.tasks.Tasks, std.test.Asserts } fails { Error } {
     let first = Checkpointer.commit(key("race"), .Missing, "w0", payload("start"))?
