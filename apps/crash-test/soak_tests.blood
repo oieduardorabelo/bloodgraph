@@ -49,9 +49,12 @@ priv shareable service World {
     fn effect(key: str, what: str);
     fn done() -> Vec<str>;
     fn mixed() -> bool;
+    /// `Snapshot.tasks` showed something that cannot be.
+    fn misread();
+    fn misreads() -> u64;
 }
 
-priv struct Deeds { by_key: Map<str, str>, mixed: bool = false }
+priv struct Deeds { by_key: Map<str, str>, mixed: bool = false, misreads: u64 = 0 }
 
 priv layer Watched: World {
     let deeds: std.sync.Shared<std.sync.Mutex<Deeds>> = std.sync.Shared.new_mutex<Deeds>(Deeds { by_key: Map.new<str, str>() })
@@ -70,6 +73,8 @@ priv layer Watched: World {
         })
     }
     fn mixed() -> bool { std.sync.Shared.with_mutex(deeds, |mut d: Deeds| -> bool { d.mixed }) }
+    fn misread() { std.sync.Shared.with_mutex(deeds, |mut d: Deeds| -> () { d.misreads += 1 }) }
+    fn misreads() -> u64 { std.sync.Shared.with_mutex(deeds, |mut d: Deeds| -> u64 { d.misreads }) }
 }
 
 priv layer Storm(percent: u64): blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Dice } {
@@ -263,8 +268,42 @@ priv fn enter_tale(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, id: str) -> b
     }
 }
 
+/// `Racing`: another process works on the same run, so only the errors are known.
+@derive(Copy, Eq) priv enum View { Alone, Racing }
+
+/// Every task is saved or asks, and `asked` are all the questions.
+priv fn check_view(w: blood_runner.Workflow<Spot>, name: str, asked: Vec<blood_runner.Pause>, view: View) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, World } fails { blood_checkpoint.Error, blood_runner.Error } {
+    let sane = try {
+        let now = w.look<Spot, Tale>(soak_key(name)) { p => sound(p) }?
+        let tasks = now.tasks<Tale>(soak_key(name))?
+        let nodes: Vec<str> = match now.next {
+            .Node(node) => [node.clone()],
+            .Tasks(list) => list.clone(),
+            _ => [],
+        }
+        let expected = ["${nodes[i]}/$i" for i in 0..nodes.len()]
+        let seen = Vec<blood_runner.Pause>.new()
+        let open = false
+        for t in tasks {
+            match t.state {
+                .Open => { open = true }
+                .Saved => (),
+                .Waiting(list) => { for q in list { seen.push(q.pause.clone()) } }
+            }
+        }
+        view == .Racing || (!open && seen == asked && [t.name.clone() for t in tasks] == expected)
+    } catch {
+        blood_checkpoint.Error.Unavailable => view == .Racing,
+        blood_checkpoint.Error.Conflict => view == .Racing,
+        blood_checkpoint.Error.Corrupt => false,
+        blood_checkpoint.Error.Incompatible => false,
+        _ => ?
+    }
+    if !sane { World.misread() }
+}
+
 /// True at the very end.
-priv fn advance(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, mut r: blood_runner.Run<Tale>, mut answers: Vec<blood_runner.Pause>, risk: u64) -> bool needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Boom } {
+priv fn advance(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, name: str, view: View, mut r: blood_runner.Run<Tale>, mut answers: Vec<blood_runner.Pause>, risk: u64) -> bool needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Boom } {
     let known = answers.clone()
     let status = w.run<Spot, Tale, Boom>(mut r) { t, s => act(plan, kid, t, s, known, risk)? }?
     match status {
@@ -277,13 +316,17 @@ priv fn advance(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runne
         }
         .Paused(p) => r.answer(p) { mut s => s.answer = .Some(7) }?,
         .Stopped => (),
-        .Waiting(open) => { for p in open { answers.push(p.clone()) } }
+        .Waiting(open) => {
+            check_view(w, name, open, view)?
+            for p in open { answers.push(p.clone()) }
+        }
         .Tasks => {
             let b = w.open<Spot, Tale, u64>(r)?
             while true {
                 let tickets = b.next(1 + Dice.below(3))?
                 if tickets.len() == 0 {
                     let open = b.pauses()
+                    check_view(w, name, open, view)?
                     if open.len() == 0 { break }
                     for p in open { answers.push(p.clone()) }
                     b.wake()
@@ -319,7 +362,7 @@ priv fn live(plan: Vec<Seg>, risk: u64) -> Tale needs { blood_checkpoint.Checkpo
         }
         let i = Dice.below(2)
         let r = runs[i].clone()
-        let result: Option<bool> = try advance(w, plan, kid, mut r, mut answers, risk)
+        let result: Option<bool> = try advance(w, plan, kid, "soak", .Racing, mut r, mut answers, risk)
         match result {
             .Some(end) => {
                 if end { return r.state().to_owned() }
@@ -409,8 +452,16 @@ priv fn whole_life(plan: Vec<Seg>, risk: u64) -> Life needs { blood_checkpoint.C
         let f = w.fork<Spot, Tale>(from, soak_key("fork"), "f", { mut _ => () }, { p => sound(p) })?
         let kid = kid_flow()?
         let answers = Vec<blood_runner.Pause>.new()
-        while !advance(w, plan, kid, mut f, mut answers, 0)? { () }
-        assert f.state() == end
+        let resumed: u64 = 0
+        while !advance(w, plan, kid, "fork", .Alone, mut f, mut answers, 0)? {
+            if chance(50) {
+                resumed += 1
+                f = w.resume<Spot, Tale>(soak_key("fork"), "f$resumed") { p => sound(p) }?
+            }
+        }
+        assert f.state() == end && World.misreads() == 0
+        assert w.look<Spot, Tale>(soak_key("fork")) { p => sound(p) }?.progress.origin == Option.Some(from.clone())
+        assert w.look<Spot, Tale>(soak_key("soak")) { p => sound(p) }?.progress.origin is .None
         for name in ["soak", "fork"] {
             blood_checkpoint.delete_thread(name)?
             assert blood_checkpoint.Checkpointer.keys(name)?.len() == 0
