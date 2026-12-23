@@ -1,9 +1,5 @@
 # Roadmap
 
-## Next
-
-- Find a wrong branch name at compile time.
-
 ## Done
 
 - Graph: branches, loops, fan-outs, joins, step limit, diagrams, saved positions
@@ -13,7 +9,7 @@
 
 ## Later
 
-- Agents, model providers and token streaming
+- Agents and model providers
 - `Store`, for data shared between threads
 - `Cache`, for results of pure work
 

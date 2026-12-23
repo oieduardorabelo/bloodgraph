@@ -9,6 +9,9 @@ Two programs show most of this: [refund](../examples/refund/main.blood) waits fo
 2. `link` pairs each node with a variant of your own enum.
 3. Put both in a `Workflow` with a `Codec`, a step limit, and the fields that parallel tasks write.
 
+Node and branch names are text, because they are part of each save. Keep a name that you use twice in a constant. A wrong branch
+fails that step, and nothing of it is saved.
+
 The codec `Identity` holds the graph name and three versions. Raise one when old runs must not continue.
 
 ## Start and continue
@@ -85,6 +88,19 @@ Tests with full code: [turns and migration](../pkg/blood_runner/turn_tests.blood
 
 These are plain code in a handler. [recipe_tests.blood](../pkg/blood_runner/recipe_tests.blood) has one recipe for each. Use the
 same `Ticket.key` for every attempt.
+
+## Stream text to a screen
+
+A handler can show its work before it returns, for example the words of a model. Send chunks through a service of your app into
+a `std.sync.Channel`. [recipe_tests.blood](../pkg/blood_runner/recipe_tests.blood) has the full code.
+
+- Chunks are only a preview. They are not saved. At the end show `run.state()`.
+- Give each chunk `Ticket.key`, an attempt and its place. After a crash the key is the same and the attempt is new, so the
+  screen drops the old text.
+- Use `try_send`, which never waits. A slow screen then loses chunks and the run goes on.
+- When the source breaks, fail the handler. Never return half a text.
+
+Blood's `http` package can read a model's reply piece by piece. Its README calls the TLS code unaudited and not for production.
 
 ## Watch a run
 

@@ -111,3 +111,122 @@ test "a graceful stop finishes the current step and another process continues" {
         assert drive(w, mut next, mut calls)? == Status.Finished && calls == 4 && next.state().value == 2
     }
 }
+
+@derive(Copy, Eq) priv enum Author { Write }
+
+@derive(Eq, std.Json) priv struct Draft { text: str = "" }
+
+@derive(Copy, Eq) priv struct Cut {}
+
+/// The key stays the same after a crash, the attempt does not.
+priv struct Chunk { key: str, attempt: str, place: u64, text: str }
+
+/// Shows text before it is saved. It belongs to the app, so chunks can have any type.
+priv shareable service Preview {
+    fn begin() -> str;
+    fn show(chunk: Chunk);
+}
+
+priv layer Preview.Live(sink: std.sync.Sink<Chunk>, invocation: str): Preview {
+    let tries: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn begin() -> str {
+        let number = std.sync.Shared.with_mutex(tries, |mut n: u64| -> u64 {
+            n += 1
+            n
+        })
+        "$invocation/$number"
+    }
+
+    /// Never waits. A slow or closed screen loses chunks, and the run goes on.
+    fn show(chunk: Chunk) { let _ = sink.try_send(chunk.clone()) }
+}
+
+priv fn author() -> Workflow<Author> fails { blood_graph.Error } {
+    let g = blood_graph.StateGraph {}
+    g.add_node("write", "Write", [])
+    g.add_edge(blood_graph.START, "write")
+    g.add_edge("write", blood_graph.END)
+    Workflow { graph: g.compile()?.link<Author>([blood_graph.Handler { node: "write", tag: Author.Write }])?, codec: codec("author"), limit: 1 }
+}
+
+/// Stops after `words` words, like a lost connection. Fail then, and never return half a text.
+priv fn dictate(w: Workflow<Author>, mut r: Run<Draft>, words: u64) -> bool needs { blood_checkpoint.Checkpointer, Observer, Preview } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+    try {
+        let _ = w.run<Author, Draft, Cut>(mut r) { t, _ =>
+            let attempt = Preview.begin()
+            let text = ""
+            for (place, word) in [(0u64, "save "), (1, "before "), (2, "continue")] {
+                if place == words { fail Cut {} }
+                Preview.show(Chunk { key: t.key.clone(), attempt: attempt.clone(), place, text: word.clone() })
+                text = "$text$word"
+            }
+            (Draft { text }, .Next(.Plain))
+        }?
+        true
+    } catch {
+        Cut {} => false,
+        _ => ?
+    }
+}
+
+/// What a screen shows for one key: only the last attempt, and whether a chunk was lost.
+priv fn screen(chunks: Vec<Chunk>, key: str) -> (str, bool) {
+    let attempt = ""
+    let text = ""
+    let next: u64 = 0
+    let lost = false
+    for c in chunks {
+        if c.key != key { continue }
+        if c.attempt != attempt {
+            attempt = c.attempt.clone()
+            text = ""
+            next = 0
+            lost = false
+        }
+        if c.place != next { lost = true }
+        next = c.place + 1
+        text = "$text${c.text}"
+    }
+    (text, lost)
+}
+
+/// The first process stops after two words and the second one finishes.
+priv fn stream(channel: std.sync.Channel<Chunk>) -> str needs { blood_checkpoint.Checkpointer, Observer, std.test.Asserts } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+    let w = author()?
+    let first = channel.sink()
+    defer std.sync.Sink.release(move first)
+    provide { Preview.Live(first, "a") } {
+        let r = w.start(thread("t"), "a", Draft {})
+        assert !dictate(w, mut r, 2)? && r.state().text == ""
+    }
+    let second = channel.sink()
+    defer std.sync.Sink.release(move second)
+    provide { Preview.Live(second, "b") } {
+        let r = w.resume<Author, Draft>(thread("t"), "b") { _ => true }?
+        assert dictate(w, mut r, 9)?
+        r.state().text.clone()
+    }
+}
+
+test "streamed text is a preview, and a new attempt replaces the old one" {
+    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let channel = std.sync.Channel.new<Chunk>(16)
+        let saved = stream(channel) ?? "failed"
+        let chunks = std.sync.Channel.into_vec(move channel)
+        assert saved == "save before continue" && chunks.len() == 5
+        assert chunks[0].key == chunks[4].key && chunks[0].attempt != chunks[4].attempt
+        assert screen(chunks, chunks[0].key) == (saved, false)
+        assert screen([chunks[0].clone(), chunks[1].clone()], chunks[0].key) == ("save before ", false)
+        assert screen([chunks[2].clone(), chunks[4].clone()], chunks[0].key).1
+    }
+}
+
+test "a full screen loses chunks and does not change the run" {
+    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let channel = std.sync.Channel.new<Chunk>(1)
+        let saved = stream(channel) ?? "failed"
+        let chunks = std.sync.Channel.into_vec(move channel)
+        assert saved == "save before continue" && chunks.len() == 1
+    }
+}
