@@ -144,5 +144,12 @@ Blood's `http` package can read a model's reply piece by piece. Its README calls
 
 ## Watch a run
 
-Provide a layer for `Observer` to get an event for each step, or `Observer.Silent`. Events hold names but no state. The name
-of a pause is one of them, so keep secrets out of it.
+Provide a layer for `Observer` to get an event for each step, or `Observer.Silent`. Each event comes with its `Source`: the key
+of the run, or the ID of an ephemeral one. A child graph has its own key, so you can tell it from its parent.
+
+Events hold names but no state. The name of a pause is one of them, so keep secrets out of it.
+
+To show the state after each step, let the observer send a tick on `Committed`, and let the screen call `look`. A slow screen
+can skip steps, but the waiting tick brings it to the newest save. The screen must also call `look` once when it starts, because
+a crash can lose a tick, and repeat a `look` that failed. See `Follow` in
+[recipe_tests.blood](../pkg/blood_runner/recipe_tests.blood).
