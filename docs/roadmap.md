@@ -41,6 +41,8 @@ December 2026.
 - [x] Lost workers, graceful stop, restart of a hung process *(recipe)*
 - [ ] **M** Ready-made retry, timeout and recovery for a node, with defaults for the whole graph
 - [ ] **M** Idle timeout: stop a step that shows no progress
+- [ ] **M** A node that never repeats without a check, for services that ignore the key. Its start is saved. When it comes back
+  after a crash without a result, it checks the other system or asks a person.
 
 ## Questions to a person
 
@@ -108,7 +110,7 @@ Only [examples/agent](../examples/agent/) exists, with a fake model.
 
 ## Order
 
-1. **Node policies and tracing:** retry, timeouts, recovery, the OpenTelemetry layer.
+1. **Node policies and tracing:** retry, timeouts, recovery, check before a repeat, the OpenTelemetry layer.
 2. **`Store` and `Cache`**, with memory and SQLite.
 3. **Agents:** messages, one model provider, tools, the agent loop. Then the real app.
 4. **More machines and search:** Postgres, Redis, search by meaning, time travel inside child graphs.
