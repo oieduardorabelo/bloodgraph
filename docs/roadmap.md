@@ -2,7 +2,8 @@
 
 ## Next
 
-- Keep the current position in memory, so a step does not replay the whole [route](design.md#saved-route).
+- Test two real processes on one run. Today they are simulated in one process.
+- Find a wrong branch name at compile time.
 
 ## Done
 

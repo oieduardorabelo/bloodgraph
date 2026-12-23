@@ -107,7 +107,7 @@ test "a graceful stop finishes the current step and another process continues" {
         }
         assert stopped && calls == 2
         let next = w.resume<Count, Counter>(thread("t"), "b") { p => counted(p) }?
-        assert next.confirmed.position.outcomes.len() == 2
+        assert next.confirmed.progress.position.outcomes.len() == 2
         assert drive(w, mut next, mut calls)? == Status.Finished && calls == 4 && next.state().value == 2
     }
 }

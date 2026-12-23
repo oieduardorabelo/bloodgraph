@@ -178,7 +178,7 @@ test "a migration is saved before any handler, also for a finished run" {
             }
             assert finished == (route.len() == 3)
             let saved = w.resume<Count, Tally>(thread("old"), "c") { _ => true }?
-            assert saved.state().note == "moved" && saved.confirmed.position.outcomes.len() == route.len()
+            assert saved.state().note == "moved" && saved.confirmed.progress.position.outcomes.len() == route.len()
         }
     }
 }

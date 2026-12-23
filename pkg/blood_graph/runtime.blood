@@ -136,6 +136,8 @@ pub enum Ready {
 pub struct Cursor {
     priv current: Ready,
     priv remaining: u64,
+    /// How many outcomes led here.
+    priv moves: u64 = 0,
 }
 
 priv fn destination(name: str) -> Ready {
@@ -169,6 +171,12 @@ pub fn Cursor.next(s: Cursor) -> Option<NodeId> fails { Error } {
 
 /// The input cursor stays valid, so save the result before you use it.
 pub fn Compiled.transition(c: Compiled, s: Cursor, outcome: Outcome) -> Cursor fails { Error } {
+    let next = c.follow(s, outcome)?
+    next.moves = s.moves + 1
+    next
+}
+
+priv fn Compiled.follow(c: Compiled, s: Cursor, outcome: Outcome) -> Cursor fails { Error } {
     match s.ready()? {
         .End => fail Error { kind: .Finished, reason: "Graph finished" },
         .Node(id) => {

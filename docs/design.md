@@ -26,9 +26,9 @@ For less saving, put cheap pure work in one handler, or run a small graph with `
 
 ## Saved route
 
-A save holds every outcome of the run. `resume` replays them without handlers, which proves that the route is legal for this
-graph. The cost is that each step replays the route and each save contains it. On one laptop a step took 6.0 ms in a run of 100
-steps and 7.4 ms in a run of 3000. A new turn starts with an empty route.
+A save holds every outcome of the current turn. `resume` replays them once, without handlers, which proves that the route is legal for
+this graph. After that the run keeps its place in memory and each step only moves it. Each save still contains the whole route,
+so saves of a very long run grow. A new turn starts with an empty route.
 
 - Node IDs and branch labels are part of a save. Titles are not.
 - A changed handler is not visible in a save. Raise a version in the codec `Identity` when old runs must not continue.

@@ -4,7 +4,7 @@ namespace blood_runner
 pub fn Workflow.recall<T, S: std.Json>(w: Workflow<T>, key: blood_checkpoint.Key, revision: blood_checkpoint.Revision, consistent: |Progress<S>| -> bool from {}) -> Progress<S> needs { blood_checkpoint.History } fails { blood_checkpoint.Error, Error } {
     let .Some(record) = blood_checkpoint.History.read(key, revision)? else { fail Error.Missing }
     let saved = w.codec.decode<Progress<S>>(record.payload)?
-    check_progress(w, saved, consistent)?
+    let _ = check_progress(w, saved, consistent)?
     saved
 }
 
@@ -27,7 +27,8 @@ pub fn Workflow.fork<T, S: std.Json + std.Clone>(w: Workflow<T>, from: Origin, k
         parts.push(id.clone())
         next.pause = .Some(Pause { name: old.name.clone(), id: "fork:${std.json.encode(parts)}" })
     }
-    check_progress(w, next, consistent)?
+    let cursor = check_progress(w, next, consistent)?
+    let first = Place { progress: next, cursor }
     let mode = Mode.Durable { key: key.clone(), writes: 0, head: .Missing }
-    Run { id: id.clone(), identity: w.codec.identity.clone(), mode, confirmed: next.clone(), pending: .Some(next) }
+    Run { id: id.clone(), identity: w.codec.identity.clone(), mode, confirmed: first.clone(), pending: .Some(first) }
 }

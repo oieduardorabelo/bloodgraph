@@ -131,8 +131,8 @@ test "a saved join restores and format 1 stays for graphs without a fan-out" {
     let c = survey(all()).compile()?
     let p = c.position(5)
     assert p.format == 2
-    let _ = c.record(mut p, 5, .Plain)?
-    let _ = c.record(mut p, 5, .Joined(3))?
+    let fan = c.record(mut p, c.start(5), .Plain)?
+    let _ = c.record(mut p, fan, .Joined(3))?
     let saved = std.json.decode<Position>(std.json.encode(p))?
     assert names(c.restore(saved, 5)?)? == ["merge"]
     // Another task order can change the merged state.
@@ -212,7 +212,7 @@ test "only a worker fan-out takes a count" {
 test "a saved worker count restores and cannot grow" {
     let c = crawl()?
     let p = c.position(4)
-    let _ = c.record(mut p, 4, .Spawn { branch: "go", count: 3 })?
+    let _ = c.record(mut p, c.start(4), .Spawn { branch: "go", count: 3 })?
     let saved = std.json.decode<Position>(std.json.encode(p))?
     assert names(c.restore(saved, 4)?)?.len() == 3
     saved.outcomes[0] = .Spawn { branch: "go", count: 4 }

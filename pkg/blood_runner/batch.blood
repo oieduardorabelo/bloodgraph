@@ -82,9 +82,9 @@ pub fn Workflow.open_ephemeral<T: std.Clone, S, U>(w: Workflow<T>, r: Run<S>) ->
 priv fn new_batch<T: std.Clone, S, U>(w: Workflow<T>, r: Run<S>) -> Batch<T, U> fails { blood_graph.Error, Error } {
     expect_workflow<T, S>(w, r)?
     if r.pending.is_some() { fail Error.Unsettled }
-    let ready = w.graph.graph().restore(r.confirmed.position, w.limit)?.ready()?
+    let ready = r.confirmed.cursor.ready()?
     let .Tasks(nodes) = ready else { fail Error.NotParallel }
-    let b = Batch<T, U> { id: step_id(r), step: r.confirmed.position.outcomes.len(), tickets: [], slots: [] }
+    let b = Batch<T, U> { id: step_id(r), step: r.confirmed.progress.position.outcomes.len(), tickets: [], slots: [] }
     for i in 0..nodes.len() {
         b.tickets.push(new_ticket<T, S>(w, r, nodes[i], i)?)
         b.slots.push(.Waiting)
@@ -187,7 +187,7 @@ pub fn Workflow.join<T, S: std.Clone, U: std.Clone>(w: Workflow<T>, mut r: Run<S
     }
     let next = r.confirmed.clone()
     try {
-        let _ = w.graph.graph().record(mut next.position, w.limit, .Joined(b.tickets.len()))?
+        next.cursor = w.graph.graph().record(mut next.progress.position, next.cursor, .Joined(b.tickets.len()))?
         blood_graph.check_writes(w.fields, writes)?
     } catch {
         e => {
@@ -195,7 +195,7 @@ pub fn Workflow.join<T, S: std.Clone, U: std.Clone>(w: Workflow<T>, mut r: Run<S
             fail e
         }
     }
-    for write in writes { next.state = apply(next.state, write) }
+    for write in writes { next.progress.state = apply(next.progress.state, write) }
     r.pending = .Some(next)
     Observer.emit(.Joined { step: b.step, tasks: b.tickets.len() })
 }

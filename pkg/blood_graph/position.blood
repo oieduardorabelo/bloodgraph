@@ -34,11 +34,14 @@ pub fn Compiled.position(c: Compiled, limit: u64) -> Position {
 
 pub fn Cursor.remaining(s: Cursor) -> u64 { s.remaining }
 
-/// Replays routes only. Pass the original limit, so a saved run cannot gain steps.
+/// The same graph and limit. It does not check the outcomes.
+pub fn Compiled.accepts(c: Compiled, saved: Position, limit: u64) -> bool {
+    saved.format == format(c) && saved.limit == limit && saved.outcomes.len() <= limit && saved.topology == topology(c)
+}
+
+/// Replays the whole route, but no handler. Pass the original limit, so a saved run cannot gain steps.
 pub fn Compiled.restore(c: Compiled, saved: Position, limit: u64) -> Cursor fails { Error } {
-    if saved.format != format(c) || saved.limit != limit || saved.outcomes.len() > limit || saved.topology != topology(c) {
-        fail Error { kind: .Incompatible, reason: "Incompatible graph position" }
-    }
+    if !c.accepts(saved, limit) { fail Error { kind: .Incompatible, reason: "Incompatible graph position" } }
     let cursor = c.start(limit)
     for outcome in saved.outcomes {
         cursor = c.transition(cursor, outcome)?
@@ -46,10 +49,11 @@ pub fn Compiled.restore(c: Compiled, saved: Position, limit: u64) -> Cursor fail
     cursor
 }
 
-/// Replays the whole prefix on each call, so keep runs short.
-pub fn Compiled.record(c: Compiled, mut p: Position, limit: u64, outcome: Outcome) -> Cursor fails { Error } {
-    let current = c.restore(p, limit)?
-    let candidate = c.transition(current, outcome)?
+/// `at` must be the cursor of `p`, from `start`, `restore` or the last `record`. Nothing is replayed, only an older or
+/// newer cursor is noticed.
+pub fn Compiled.record(c: Compiled, mut p: Position, at: Cursor, outcome: Outcome) -> Cursor fails { Error } {
+    if at.moves != p.outcomes.len() { fail Error { kind: .Incompatible, reason: "The cursor is not at the end of this route" } }
+    let next = c.transition(at, outcome)?
     p.outcomes.push(outcome.clone())
-    candidate
+    next
 }

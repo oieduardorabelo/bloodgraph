@@ -39,7 +39,8 @@ priv struct Counter {
 
 priv fn increment(app: Compiled, mut state: Counter) needs { Saver } fails { Error, Unavailable } {
     let candidate = state.clone()
-    let _ = app.record(mut candidate.position, 2, .Plain)?
+    let at = app.restore(candidate.position, 2)?
+    let _ = app.record(mut candidate.position, at, .Plain)?
     candidate.count += 1
     Saver.commit(std.json.encode(candidate))?
     state = candidate

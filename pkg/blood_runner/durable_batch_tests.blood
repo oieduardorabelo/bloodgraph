@@ -120,7 +120,7 @@ test "two processes at one fan-out publish one join" {
         w.join(mut first, a) { s, u => merge(s, u) }?
         w.join(mut second, b) { s, u => merge(s, u) }?
         let .Some(merged) = second.pending.clone() else { fail Error.Missing }
-        assert merged.state == joined()
+        assert merged.progress.state == joined()
         assert saved(w, mut first)? == Status.Finished
         let conflict = try {
             let _ = saved(w, mut second)?

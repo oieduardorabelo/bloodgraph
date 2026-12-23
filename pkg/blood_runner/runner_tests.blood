@@ -199,7 +199,7 @@ priv fn authorized(p: Progress<Payment>) -> bool {
 }
 
 priv fn waiting(r: Run<Payment>) -> Pause fails { Error } {
-    let .Some(pause) = r.confirmed.pause.clone() else { fail Error.NotPaused }
+    let .Some(pause) = r.confirmed.progress.pause.clone() else { fail Error.NotPaused }
     pause
 }
 

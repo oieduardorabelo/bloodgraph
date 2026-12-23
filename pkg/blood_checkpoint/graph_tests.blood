@@ -62,7 +62,8 @@ priv fn advance(app: blood_graph.Linked<Task>, id: str, s: Counter, mut calls: u
         }
         .Check => .Branch(verdict(state.count)),
     }
-    let _ = app.graph().record(mut state.position, LIMIT, outcome)?
+    let at = app.graph().restore(state.position, LIMIT)?
+    let _ = app.graph().record(mut state.position, at, outcome)?
     let write_id = "$id/${state.position.outcomes.len()}"
     .Some(Candidate { state, write_id })
 }

@@ -87,7 +87,8 @@ priv fn refusal(move handlers: Vec<Handler<Task>>) -> (Option<Error.Kind>, u64) 
 
 test "a renamed display title still restores and links" {
     let saved = approval("Review")?.position(8)
-    let _ = approval("Review")?.record(mut saved, 8, .Plain)?
+    let app = approval("Review")?
+    let _ = app.record(mut saved, app.start(8), .Plain)?
     let linked = approval("Human check")?.link(complete())?
     let cursor = linked.graph().restore(saved, 8)?
     let .Some(id) = cursor.next()? else { fail Error { reason: "Expected a live node" } }
