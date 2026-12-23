@@ -135,7 +135,7 @@ Need Postgres, streaming or ready-made agents today? Use LangGraph.
 
 - A real program is killed up to 30 times per run, on both savers. It must continue, not start
   over, and end with the same result and the same effect keys as a run without kills.
-- Three real processes race on one run while some are killed. The history has each step once, and no two
+- Three real processes race on one run while some are killed. The history has the right length, and no two
   processes report the same save.
 - 1162 random workflows run with failing saves, crashes and two competing processes, simulated in one. An independent model says how each
   must end.

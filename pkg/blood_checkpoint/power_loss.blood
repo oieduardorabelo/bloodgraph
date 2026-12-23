@@ -80,9 +80,9 @@ priv fn observe(retention: Retention) -> State needs { Checkpointer, TaskJournal
 }
 
 @derive(Copy)
-priv enum Look { Latest, Keys, Tasks, List, Read }
+priv enum Look { Latest, Keys, Tasks, List, ReadNew, ReadOld }
 
-priv const LOOKS: Vec<Look> = [.Latest, .Keys, .Tasks, .List, .Read]
+priv const LOOKS: Vec<Look> = [.Latest, .Keys, .Tasks, .List, .ReadNew, .ReadOld]
 
 /// One kind of read alone, because the flush of one read would hide a missing flush in another.
 priv fn look(at: Look, retention: Retention, head: u64) -> str needs { Checkpointer, TaskJournal, History } fails { Error } {
@@ -94,7 +94,9 @@ priv fn look(at: Look, retention: Retention, head: u64) -> str needs { Checkpoin
         .Keys => "${Checkpointer.keys("power")?.len()}",
         .Tasks => std.json.encode(tasks_of(head)?),
         .List => if retention == .All { "${History.list(key("power"), .None, 10)?.len()}" } else { "" },
-        .Read => if retention == .All { "${readable(head + 1)?}" } else { "" },
+        .ReadNew => if retention == .All { "${readable(head + 1)?}" } else { "" },
+        // The one that `Prune` drops.
+        .ReadOld => if retention == .All { "${readable(1)?}" } else { "" },
     }
 }
 

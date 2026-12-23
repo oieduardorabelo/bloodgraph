@@ -65,6 +65,15 @@ priv fn append(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoErro
 
 priv fn effect(folder: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError } { append("$folder/effects", key)? }
 
+/// Losing a race is normal here. Any other failed save is a fault, also when the run could go on.
+priv layer Watch(folder: str): blood_runner.Observer needs { std.sys.Fs, std.sys.Stdio } {
+    fn emit(event: blood_runner.Event) {
+        if event is .SaveFailed { error, .. } && error != .Conflict {
+            append("$folder/faults", "a save failed") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot write the fault log") }
+        }
+    }
+}
+
 /// Logs who saved each revision, because equal processes save equal content.
 priv layer Signed(folder: str, process: str): blood_checkpoint.Checkpointer needs { blood_checkpoint.Checkpointer, std.sys.Fs } {
     fn latest(key: blood_checkpoint.Key) -> Option<blood_checkpoint.Record> fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.latest(key)? }
@@ -154,8 +163,8 @@ priv const USAGE: str = "Usage: crash-test kill|race file|sqlite RUNS\n       cr
 priv fn run(folder: str, attempt: str, saver: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, Broken } {
     let options = blood_checkpoint.Options { retention: .All }
     let report = match saver {
-        "file" => provide { blood_checkpoint.file.Open("$folder/saves", options), Signed(folder, attempt), blood_runner.Observer.Silent } { finish(folder, attempt)? },
-        "sqlite" => provide { blood_checkpoint.sqlite.Open("$folder/saves/runs.db", options), Signed(folder, attempt), blood_runner.Observer.Silent } { finish(folder, attempt)? },
+        "file" => provide { blood_checkpoint.file.Open("$folder/saves", options), Signed(folder, attempt), Watch(folder) } { finish(folder, attempt)? },
+        "sqlite" => provide { blood_checkpoint.sqlite.Open("$folder/saves/runs.db", options), Signed(folder, attempt), Watch(folder) } { finish(folder, attempt)? },
         _ => fail Broken { reason: USAGE.clone() },
     }
     std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
