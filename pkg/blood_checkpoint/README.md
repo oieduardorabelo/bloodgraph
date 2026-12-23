@@ -1,6 +1,6 @@
 # blood_checkpoint
 
-The contract between a workflow and its saver. `caps: []`.
+The contract between a workflow and its saver. It needs only `.Clock`, for the save time.
 
 | Service | Holds |
 |---|---|
@@ -25,8 +25,9 @@ The contract between a workflow and its saver. `caps: []`.
 - `Retention.Latest` keeps no older saves. A switch from `Retention.All` leaves the old ones on disk, and what `.Latest`
   replaced stays missing from the history.
 
-A new saver runs the `check_*` functions of [contract.blood](contract.blood) and, on a disk, of
-[power_loss.blood](power_loss.blood) from its own tests.
+A new saver runs the `check_*` functions of [`blood_checkpoint.contract`](contract/) from its own
+tests: all of [contract.blood](contract/contract.blood) and, on a disk, [power_loss.blood](contract/power_loss.blood). An app does not
+need this package.
 
 ## Rules
 

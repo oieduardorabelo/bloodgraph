@@ -1,4 +1,4 @@
-namespace blood_checkpoint
+namespace blood_checkpoint.contract
 
 @derive(Eq)
 priv enum Step { Commit(str), Record(str), Fail(str), Forget(u64), Prune(u64), Remove(u64) }
@@ -17,7 +17,7 @@ priv struct State {
 pub enum PowerScript { Save, Delete }
 
 /// Each step with the state after it.
-priv fn steps_of(script: PowerScript, retention: Retention) -> Vec<(Step, State)> {
+priv fn steps_of(script: PowerScript, retention: blood_checkpoint.Retention) -> Vec<(Step, State)> {
     let all: Vec<(Step, State)> = match script {
         .Save => [
             (.Commit("one"), State { head: 1, text: "one", history: [1] }),
@@ -51,35 +51,35 @@ priv fn steps_of(script: PowerScript, retention: Retention) -> Vec<(Step, State)
 priv fn state_after(steps: Vec<(Step, State)>, done: u64) -> State { if done == 0 { State {} } else { steps[done - 1].1.clone() } }
 
 /// The text of revision N is the same in both scripts.
-priv fn readable(revision: u64) -> bool needs { History } fails { Error } {
-    let .Some(r) = History.read(key("power"), Revision { number: revision })? else { return false }
+priv fn readable(revision: u64) -> bool needs { blood_checkpoint.History } fails { blood_checkpoint.Error } {
+    let .Some(r) = blood_checkpoint.History.read(key("power"), blood_checkpoint.Revision { number: revision })? else { return false }
     r.payload == payload(["one", "two", "three"][revision - 1])
 }
 
-priv fn history_of(retention: Retention) -> Vec<u64> needs { History } fails { Error } {
+priv fn history_of(retention: blood_checkpoint.Retention) -> Vec<u64> needs { blood_checkpoint.History } fails { blood_checkpoint.Error } {
     if retention != .All { return [] }
     let out = Vec<u64>.new()
-    for r in History.list(key("power"), .None, 10)? {
-        if !readable(r.number)? { fail Error.Corrupt }
+    for r in blood_checkpoint.History.list(key("power"), .None, 10)? {
+        if !readable(r.number)? { fail blood_checkpoint.Error.Corrupt }
         out.push(r.number)
     }
     out
 }
 
 /// Results for the parent `head`. After `Remove` those of revision 2 must be gone.
-priv fn step_of(head: u64) -> Revision { Revision { number: if head == 0 { 2 } else { head } } }
+priv fn step_of(head: u64) -> blood_checkpoint.Revision { blood_checkpoint.Revision { number: if head == 0 { 2 } else { head } } }
 
-priv fn tasks_of(head: u64) -> Vec<str> needs { TaskJournal } fails { Error } {
-    results(key("power"), step_of(head)) catch { std.Malformed { .. } => fail Error.Corrupt, _ => ? }
+priv fn tasks_of(head: u64) -> Vec<str> needs { blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
+    results(key("power"), step_of(head)) catch { std.Malformed { .. } => fail blood_checkpoint.Error.Corrupt, _ => ? }
 }
 
-priv fn head_of() -> (u64, str) needs { Checkpointer } fails { Error } {
-    let .Some(r) = Checkpointer.latest(key("power"))? else { return (0, "") }
-    let text = std.bytes.to_str(r.payload.bytes) catch { std.Malformed { .. } => fail Error.Corrupt }
+priv fn head_of() -> (u64, str) needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error } {
+    let .Some(r) = blood_checkpoint.Checkpointer.latest(key("power"))? else { return (0, "") }
+    let text = std.bytes.to_str(r.payload.bytes) catch { std.Malformed { .. } => fail blood_checkpoint.Error.Corrupt }
     (r.revision.number, text.clone())
 }
 
-priv fn observe(retention: Retention) -> State needs { Checkpointer, TaskJournal, History } fails { Error } {
+priv fn observe(retention: blood_checkpoint.Retention) -> State needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History } fails { blood_checkpoint.Error } {
     let (head, text) = head_of()?
     State { head, text, history: history_of(retention)?, tasks: tasks_of(head)?, failures: failed(key("power"), step_of(head))? }
 }
@@ -90,38 +90,38 @@ priv enum Look { Latest, Keys, Threads, Tasks, Failures, List, ReadNew, ReadOld 
 priv const LOOKS: Vec<Look> = [.Latest, .Keys, .Threads, .Tasks, .Failures, .List, .ReadNew, .ReadOld]
 
 /// One kind of read alone, because the flush of one read would hide a missing flush in another.
-priv fn look(at: Look, retention: Retention, head: u64) -> str needs { Checkpointer, TaskJournal, History } fails { Error } {
+priv fn look(at: Look, retention: blood_checkpoint.Retention, head: u64) -> str needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History } fails { blood_checkpoint.Error } {
     match at {
         .Latest => {
             let (revision, text) = head_of()?
             "$revision=$text"
         }
-        .Keys => "${Checkpointer.keys("power")?.len()}",
+        .Keys => "${blood_checkpoint.Checkpointer.keys("power")?.len()}",
         .Threads => std.json.encode(thread_times()?),
         .Tasks => std.json.encode(tasks_of(head)?),
         .Failures => std.json.encode(failed(key("power"), step_of(head))?),
-        .List => if retention == .All { "${History.list(key("power"), .None, 10)?.len()}" } else { "" },
+        .List => if retention == .All { "${blood_checkpoint.History.list(key("power"), .None, 10)?.len()}" } else { "" },
         .ReadNew => if retention == .All { "${readable(head + 1)?}" } else { "" },
         // The one that `Prune` drops.
         .ReadOld => if retention == .All { "${readable(1)?}" } else { "" },
     }
 }
 
-priv fn perform(step: Step, before: State) needs { Checkpointer, TaskJournal, History } fails { Error } {
+priv fn perform(step: Step, before: State) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History } fails { blood_checkpoint.Error } {
     let k = key("power")
-    let head = Revision { number: before.head }
+    let head = blood_checkpoint.Revision { number: before.head }
     match step {
-        .Commit(text) => { let _ = Checkpointer.commit(k, if before.head == 0 { Head.Missing } else { Head.At(head) }, text, payload(text))? }
-        .Record(task) => { let _ = TaskJournal.record(k, head, task, payload(task))? }
-        .Fail(task) => TaskJournal.note_failure(k, head, task, "try 1", .None)?,
-        .Forget(number) => TaskJournal.forget(k, Revision { number })?,
-        .Prune(number) => History.prune(k, Revision { number })?,
-        .Remove(number) => Checkpointer.remove(k, Revision { number })?,
+        .Commit(text) => { let _ = blood_checkpoint.Checkpointer.commit(k, if before.head == 0 { blood_checkpoint.Head.Missing } else { blood_checkpoint.Head.At(head) }, text, payload(text))? }
+        .Record(task) => { let _ = blood_checkpoint.TaskJournal.record(k, head, task, payload(task))? }
+        .Fail(task) => blood_checkpoint.TaskJournal.note_failure(k, head, task, "try 1", .None)?,
+        .Forget(number) => blood_checkpoint.TaskJournal.forget(k, blood_checkpoint.Revision { number })?,
+        .Prune(number) => blood_checkpoint.History.prune(k, blood_checkpoint.Revision { number })?,
+        .Remove(number) => blood_checkpoint.Checkpointer.remove(k, blood_checkpoint.Revision { number })?,
     }
 }
 
 /// The steps that returned before the power went.
-priv fn confirmed(steps: Vec<(Step, State)>) -> u64 needs { Checkpointer, TaskJournal, History } {
+priv fn confirmed(steps: Vec<(Step, State)>) -> u64 needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History } {
     for i in 0..steps.len() {
         let result = try perform(steps[i].0, state_after(steps, i))
         if result is .Err(_) { return i }
@@ -137,7 +137,7 @@ priv fn half_removed(seen: State, old: State) -> bool {
     seen.head == old.head && seen.text == old.text && (old.history.len() == 0 || seen.history.contains(old.head))
 }
 
-priv fn recovered(retention: Retention, steps: Vec<(Step, State)>, done: u64) -> bool needs { Checkpointer, TaskJournal, History } fails { Error } {
+priv fn recovered(retention: blood_checkpoint.Retention, steps: Vec<(Step, State)>, done: u64) -> bool needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History } fails { blood_checkpoint.Error } {
     let old = state_after(steps, done)
     let seen = observe(retention)?
     if done == steps.len() { return seen == old }
@@ -153,14 +153,14 @@ priv fn recovered(retention: Retention, steps: Vec<(Step, State)>, done: u64) ->
 }
 
 /// What one read saw must survive the next power loss.
-priv fn read_stays(at: Look, retention: Retention, head: u64, seed: u64) -> bool needs { Checkpointer, TaskJournal, History, std.sim.Disk } fails { Error } {
+priv fn read_stays(at: Look, retention: blood_checkpoint.Retention, head: u64, seed: u64) -> bool needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History, std.sim.Disk } fails { blood_checkpoint.Error } {
     let seen = look(at, retention, head)?
     std.sim.Disk.crash(seed)
     look(at, retention, head)? == seen
 }
 
 /// A repeat that succeeds confirms the step, also when the first try had already written it.
-priv fn repeat_stays(retention: Retention, steps: Vec<(Step, State)>, done: u64, seed: u64) -> bool needs { Checkpointer, TaskJournal, History, std.sim.Disk } fails { Error } {
+priv fn repeat_stays(retention: blood_checkpoint.Retention, steps: Vec<(Step, State)>, done: u64, seed: u64) -> bool needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History, std.sim.Disk } fails { blood_checkpoint.Error } {
     // `remove` cannot be repeated once it is done.
     if done == steps.len() || steps[done].0 is .Remove(_) { return true }
     perform(steps[done].0, state_after(steps, done))?
@@ -173,7 +173,7 @@ priv fn repeat_stays(retention: Retention, steps: Vec<(Step, State)>, done: u64,
 @derive(Copy)
 pub enum Loss { Power, Read, Repeat }
 
-priv fn survives(loss: Loss, at: u64, retention: Retention, steps: Vec<(Step, State)>, done: u64, seed: u64) -> bool needs { Checkpointer, TaskJournal, History, std.sim.Disk } fails { Error } {
+priv fn survives(loss: Loss, at: u64, retention: blood_checkpoint.Retention, steps: Vec<(Step, State)>, done: u64, seed: u64) -> bool needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History, std.sim.Disk } fails { blood_checkpoint.Error } {
     match loss {
         .Power => recovered(retention, steps, done)?,
         .Read => read_stays(LOOKS[(at + seed) % LOOKS.len()], retention, state_after(steps, done).head, seed)? && recovered(retention, steps, done)?,
@@ -184,7 +184,7 @@ priv fn survives(loss: Loss, at: u64, retention: Retention, steps: Vec<(Step, St
 /// For savers on a disk. Run it over `std.sim.SimDisk` and `std.sys.SimFs`. It stops the script before every write, flush
 /// and rename. A confirmed step must stay. An open one is there or not, only `remove` can be half done. Each seed decides
 /// which unflushed names and bytes survive. Test all of `Loss`, in one test or in several that run at the same time.
-pub fn check_power_loss(script: PowerScript, retention: Retention, losses: Vec<Loss>, seeds: u64) needs { Checkpointer, TaskJournal, History, std.sim.Disk, std.test.Asserts } fails { std.sys.IoError } {
+pub fn check_power_loss(script: PowerScript, retention: blood_checkpoint.Retention, losses: Vec<Loss>, seeds: u64) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History, std.sim.Disk, std.test.Asserts } fails { std.sys.IoError } {
     let steps = steps_of(script, retention)
     let _ = std.sim.Disk.run(.Cut { at: 0, before: true })?
     std.r#test.assert_msg(confirmed(steps) == steps.len(), "the script runs without a power loss")

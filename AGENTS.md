@@ -18,7 +18,7 @@ asks. `examples/agent` is only an example with a fake model.
 | Names and style | `blood guide naming`, `blood guide style` |
 | Use the library | `docs/guide.md`, `examples/` |
 | Change routing, joins, child graphs or forks | `docs/design.md` |
-| Change or add a saver | `pkg/blood_checkpoint/README.md`, `pkg/blood_checkpoint/contract.blood` |
+| Change or add a saver | `pkg/blood_checkpoint/README.md`, `pkg/blood_checkpoint/contract/` |
 | Failure policies: timeout, retry, lost worker, graceful stop | `pkg/blood_runner/recipe_tests.blood` |
 | Restart a hung process | `apps/crash-test/watchdog.blood` |
 | What is done and open | `docs/roadmap.md` |
@@ -58,7 +58,8 @@ make -j3 verify                                           # before a commit, abo
 - **Revisions only grow for a key,** also after a delete. A late writer must never fit.
 - **The first task result wins.** Joins apply updates in declared task order, never in completion order.
 - **Refuse, do not repair.** Damaged or foreign data fails with `Corrupt` or `Incompatible`. It is never read as missing.
-- **`blood_graph`, `blood_runner` and `blood_checkpoint` have `caps: []`.** Only `blood_runner` imports the other two.
+- **`blood_graph` has `caps: []`, and `blood_runner` and `blood_checkpoint` have only `.Clock`.** Only `blood_runner` imports the
+  other two. An outside app must grant each capability by hand, and the compiler checks also what the app does not use.
 - **Change of a saved format:** raise its version (`FORMAT`, `VERSION`). There is no backward compatibility before 1.0, so
   delete the old path.
 

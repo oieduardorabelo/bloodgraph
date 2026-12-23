@@ -2,6 +2,5 @@
 Package {
     name: "blood_checkpoint"
     version: "0.0.1"
-    caps: []
-    test_caps: [.Clock, .Scheduler]
+    caps: [.Clock]
 }

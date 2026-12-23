@@ -7,8 +7,8 @@ priv fn text(value: str) -> blood_checkpoint.Payload { blood_checkpoint.Payload 
 
 test "the file saver follows the saver and journal contracts" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{}) } {
-        blood_checkpoint.check_saver()?
-        blood_checkpoint.check_journal()?
+        blood_checkpoint.contract.check_saver()?
+        blood_checkpoint.contract.check_journal()?
     }
 }
 
@@ -17,12 +17,12 @@ test "the contracts hold on a real disk with concurrent writers" {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
         provide { Open(tmp.join("saves")?, .{}) } {
-            blood_checkpoint.check_saver()?
-            blood_checkpoint.check_journal()?
-            blood_checkpoint.check_saver_race()?
-            blood_checkpoint.check_read_race()?
-            blood_checkpoint.check_journal_race()?
-            blood_checkpoint.check_delete_thread()?
+            blood_checkpoint.contract.check_saver()?
+            blood_checkpoint.contract.check_journal()?
+            blood_checkpoint.contract.check_saver_race()?
+            blood_checkpoint.contract.check_read_race()?
+            blood_checkpoint.contract.check_journal_race()?
+            blood_checkpoint.contract.check_delete_thread()?
         }
     }
 }
@@ -30,7 +30,7 @@ test "the contracts hold on a real disk with concurrent writers" {
 test "the file saver lists its threads and skips foreign files" {
     for retention in [blood_checkpoint.Retention.Latest, .All] {
         provide { std.sys.Clock.Test, std.sys.MemFs, Open("/saves", .{ retention }) } {
-            blood_checkpoint.check_threads()?
+            blood_checkpoint.contract.check_threads()?
             for dir in ["/saves", thread_folder("/saves", "b")] { std.sys.Fs.write("$dir/.DS_Store", std.bytes.of_str("x"))? }
             assert blood_checkpoint.Checkpointer.threads()?.len() == 1 && blood_checkpoint.Checkpointer.keys("b")?.len() == 1
         }
@@ -155,7 +155,7 @@ test "a copied task file cannot stand for another task or parent" {
 
 test "the file saver counts failures, and a copied note is refused" {
     provide { std.sys.Clock.Test, std.sys.MemFs, Open("/saves", .{}) } {
-        blood_checkpoint.check_failures()?
+        blood_checkpoint.contract.check_failures()?
         let one = blood_checkpoint.Revision { number: 1 }
         blood_checkpoint.TaskJournal.note_failure(key("n"), one, "a", "try 1", .None)?
         let dir = folder("/saves", key("n"))
@@ -185,9 +185,9 @@ test "a repeated failure note finishes the cleanup of the first try" {
 
 test "all records are kept and follow the history contract" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{ retention: .All }) } {
-        blood_checkpoint.check_saver()?
-        blood_checkpoint.check_journal()?
-        blood_checkpoint.check_history()?
+        blood_checkpoint.contract.check_saver()?
+        blood_checkpoint.contract.check_journal()?
+        blood_checkpoint.contract.check_history()?
     }
 }
 
@@ -196,9 +196,9 @@ test "history holds on a real disk with concurrent writers" {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
         provide { Open(tmp.join("saves")?, .{ retention: .All }) } {
-            blood_checkpoint.check_history()?
-            blood_checkpoint.check_saver_race()?
-            blood_checkpoint.check_read_race()?
+            blood_checkpoint.contract.check_history()?
+            blood_checkpoint.contract.check_saver_race()?
+            blood_checkpoint.contract.check_read_race()?
             assert blood_checkpoint.History.list(key("race"), .None, 10)?.len() == 2
         }
     }
@@ -278,24 +278,24 @@ test "a record saved without history leaves the older ones alone" {
 
 test "the file saver survives a power loss while it saves" {
     provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .Latest }) } {
-        blood_checkpoint.check_power_loss(.Save, .Latest, [.Power, .Read, .Repeat], 16)?
+        blood_checkpoint.contract.check_power_loss(.Save, .Latest, [.Power, .Read, .Repeat], 16)?
     }
 }
 
 test "the file saver survives a power loss while it saves with history" {
     provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .All }) } {
-        blood_checkpoint.check_power_loss(.Save, .All, [.Power, .Read, .Repeat], 16)?
+        blood_checkpoint.contract.check_power_loss(.Save, .All, [.Power, .Read, .Repeat], 16)?
     }
 }
 
 test "the file saver survives a power loss while it deletes" {
     provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .Latest }) } {
-        blood_checkpoint.check_power_loss(.Delete, .Latest, [.Power, .Read, .Repeat], 16)?
+        blood_checkpoint.contract.check_power_loss(.Delete, .Latest, [.Power, .Read, .Repeat], 16)?
     }
 }
 
 test "the file saver survives a power loss while it deletes with history" {
     provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{ retention: .All }) } {
-        blood_checkpoint.check_power_loss(.Delete, .All, [.Power, .Read, .Repeat], 16)?
+        blood_checkpoint.contract.check_power_loss(.Delete, .All, [.Power, .Read, .Repeat], 16)?
     }
 }

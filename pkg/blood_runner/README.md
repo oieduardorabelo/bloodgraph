@@ -1,7 +1,7 @@
 # blood_runner
 
 Runs the handlers of a [`blood_graph`](../blood_graph/) and saves every step with a
-[`blood_checkpoint`](../blood_checkpoint/) saver. `caps: []`.
+[`blood_checkpoint`](../blood_checkpoint/) saver. It needs only `.Clock`, for the savers in memory.
 
 | Need | Call |
 |---|---|

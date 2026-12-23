@@ -109,6 +109,22 @@ Or give this prompt to your coding agent:
 Read AGENTS.md and examples/refund, then build me a BloodGraph workflow that ...
 ```
 
+## Use it in your app
+
+There is no release yet, so pin a commit. In your `package.blood`, with the same `rev` for all:
+
+```blood
+deps: [
+    Dep { name: "blood_graph", source: .Git { url: "https://github.com/oieduardorabelo/bloodgraph.git", rev: "COMMIT", path: "pkg/blood_graph" }, caps: [] }
+    Dep { name: "blood_checkpoint", source: .Git { url: "https://github.com/oieduardorabelo/bloodgraph.git", rev: "COMMIT", path: "pkg/blood_checkpoint" }, caps: [.Clock] }
+    Dep { name: "blood_checkpoint.sqlite", source: .Git { url: "https://github.com/oieduardorabelo/bloodgraph.git", rev: "COMMIT", path: "pkg/blood_checkpoint/sqlite" }, caps: [.Clock, .Fs, .Stdio] }
+    Dep { name: "blood_runner", source: .Git { url: "https://github.com/oieduardorabelo/bloodgraph.git", rev: "COMMIT", path: "pkg/blood_runner" }, caps: [.Clock] }
+]
+grants: [Grant { via: ["blood_checkpoint.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }]
+```
+
+Then run `blood pkg lock`.
+
 ## Compared to LangGraph
 
 | | BloodGraph | LangGraph |
@@ -146,9 +162,10 @@ A power loss is tested on a simulated disk, not on real hardware.
 |---|---|
 | [`blood_graph`](pkg/blood_graph/) | Graph, checks, step limit, SVG and Mermaid. Pure, no host access. |
 | [`blood_runner`](pkg/blood_runner/) | Runs handlers and saves every step |
-| [`blood_checkpoint`](pkg/blood_checkpoint/) | Saver contract, memory layers and tests for new savers |
+| [`blood_checkpoint`](pkg/blood_checkpoint/) | Saver contract and memory layers |
 | [`blood_checkpoint.file`](pkg/blood_checkpoint/file/) | Saves in files |
 | [`blood_checkpoint.sqlite`](pkg/blood_checkpoint/sqlite/) | Saves in one SQLite file |
+| [`blood_checkpoint.contract`](pkg/blood_checkpoint/contract/) | Tests that every saver must pass |
 
 ## License
 

@@ -1,0 +1,310 @@
+namespace blood_checkpoint.contract
+
+// Rules for every saver and journal. Run them from the tests of the saver, each on an empty store.
+
+priv fn payload(text: str) -> blood_checkpoint.Payload {
+    blood_checkpoint.Payload { format: "text.v1", bytes: std.bytes.of_str(text) }
+}
+
+priv fn key(thread: str) -> blood_checkpoint.Key { blood_checkpoint.Key { thread: thread.clone() } }
+
+priv fn commit(k: blood_checkpoint.Key, expected: blood_checkpoint.Head, id: str, text: str) -> Result<blood_checkpoint.Revision, blood_checkpoint.Error> needs { blood_checkpoint.Checkpointer } {
+    try blood_checkpoint.Checkpointer.commit(k, expected, id, payload(text))
+}
+
+priv fn stored(k: blood_checkpoint.Key) -> Option<str> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, std.Malformed } {
+    let .Some(r) = blood_checkpoint.Checkpointer.latest(k)? else { return .None }
+    .Some(std.bytes.to_str(r.payload.bytes)?)
+}
+
+priv fn refused(result: Result<blood_checkpoint.Revision, blood_checkpoint.Error>, expected: blood_checkpoint.Error) -> bool {
+    match result { .Ok(_) => false, .Err(e) => e == expected }
+}
+
+priv fn round_trip() needs { blood_checkpoint.Checkpointer, std.test.Asserts } fails { blood_checkpoint.Error, std.Malformed } {
+    let k = key("round-trip")
+    assert stored(k)? is .None
+    let first = blood_checkpoint.Checkpointer.commit(k, .Missing, "w1", payload("one"))?
+    let second = blood_checkpoint.Checkpointer.commit(k, .At(first), "w2", payload("two"))?
+    assert first != second
+    let .Some(r) = blood_checkpoint.Checkpointer.latest(k)? else { fail blood_checkpoint.Error.Unavailable }
+    assert r.revision == second && r.parent == blood_checkpoint.Head.At(first) && r.write_id == "w2"
+    assert r.payload == payload("two")
+}
+
+priv fn conflicts() needs { blood_checkpoint.Checkpointer, std.test.Asserts } fails { blood_checkpoint.Error, std.Malformed } {
+    let k = key("conflicts")
+    let first = blood_checkpoint.Checkpointer.commit(k, .Missing, "w1", payload("one"))?
+    assert refused(commit(k, .Missing, "w2", "duplicate create"), .Conflict)
+    let second = blood_checkpoint.Checkpointer.commit(k, .At(first), "w2", payload("two"))?
+    assert refused(commit(k, .At(first), "w3", "stale"), .Conflict)
+    assert refused(commit(k, .Missing, "w1", "one"), .Conflict)
+    assert refused(commit(key("never-created"), .At(second), "w1", "x"), .Conflict)
+    assert stored(k)? == Option.Some("two")
+}
+
+priv fn repeated_writes() needs { blood_checkpoint.Checkpointer, std.test.Asserts } fails { blood_checkpoint.Error, std.Malformed } {
+    let k = key("repeated")
+    let first = blood_checkpoint.Checkpointer.commit(k, .Missing, "w1", payload("one"))?
+    assert blood_checkpoint.Checkpointer.commit(k, .Missing, "w1", payload("one"))? == first
+    assert refused(commit(k, .Missing, "w1", "other content"), .WriteIdReused)
+    assert refused(commit(k, .At(first), "w1", "one"), .WriteIdReused)
+    assert stored(k)? == Option.Some("one")
+}
+
+priv fn isolation() needs { blood_checkpoint.Checkpointer, std.test.Asserts } fails { blood_checkpoint.Error, std.Malformed } {
+    let root = key("shared")
+    let child = blood_checkpoint.Key { thread: "shared", scope: ["child"] }
+    let nested = blood_checkpoint.Key { thread: "shared", scope: ["child", "leaf"] }
+    let joined = blood_checkpoint.Key { thread: "shared", scope: ["childleaf"] }
+    let other = key("other")
+    let all = [root, child, nested, joined, other]
+    for i in 0..all.len() {
+        let _ = blood_checkpoint.Checkpointer.commit(all[i], .Missing, "w1", payload("$i"))?
+    }
+    for i in 0..all.len() { assert stored(all[i])? == Option.Some("$i") }
+    let found = blood_checkpoint.Checkpointer.keys("shared")?
+    assert found.len() == 4 && blood_checkpoint.Checkpointer.keys("nobody")?.len() == 0
+    for i in 0..4 { assert found.contains(all[i]) }
+}
+
+priv fn deletion() needs { blood_checkpoint.Checkpointer, std.test.Asserts } fails { blood_checkpoint.Error, std.Malformed } {
+    let k = key("deleted")
+    let first = blood_checkpoint.Checkpointer.commit(k, .Missing, "w1", payload("one"))?
+    let second = blood_checkpoint.Checkpointer.commit(k, .At(first), "w2", payload("two"))?
+    let stale = try {
+        blood_checkpoint.Checkpointer.remove(k, first)?
+        false
+    } catch { e => e == blood_checkpoint.Error.Conflict }
+    assert stale
+    blood_checkpoint.Checkpointer.remove(k, second)?
+    assert stored(k)? is .None && blood_checkpoint.Checkpointer.keys("deleted")?.len() == 0
+    // A recreated key must not accept a writer from before the delete.
+    let recreated = blood_checkpoint.Checkpointer.commit(k, .Missing, "w1", payload("new"))?
+    assert recreated != first && recreated != second
+    assert refused(commit(k, .At(second), "w3", "late writer"), .Conflict)
+    assert stored(k)? == Option.Some("new")
+}
+
+pub fn check_saver() needs { blood_checkpoint.Checkpointer, std.test.Asserts } fails { blood_checkpoint.Error, std.Malformed } {
+    round_trip()?
+    conflicts()?
+    repeated_writes()?
+    isolation()?
+    deletion()?
+}
+
+priv fn saved_at(k: blood_checkpoint.Key) -> i64 needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error } {
+    let .Some(r) = blood_checkpoint.Checkpointer.latest(k)? else { fail blood_checkpoint.Error.Unavailable }
+    r.saved_at.ns
+}
+
+priv fn thread_times() -> Vec<str> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error } {
+    let out = ["${t.name}=${t.saved_at.ns}" for t in blood_checkpoint.Checkpointer.threads()?]
+    out.sort()
+    out
+}
+
+/// Needs a clock that moves when it sleeps.
+pub fn check_threads() needs { blood_checkpoint.Checkpointer, std.sys.Clock, std.test.Asserts } fails { blood_checkpoint.Error } {
+    assert thread_times()?.len() == 0
+    let child = blood_checkpoint.Key { thread: "a", scope: ["child"] }
+    let made = Vec<blood_checkpoint.Revision>.new()
+    let times = Vec<i64>.new()
+    for k in [key("a"), child.clone(), key("b")] {
+        let start = std.sys.Clock.wall().ns
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        made.push(blood_checkpoint.Checkpointer.commit(k, .Missing, "w1", payload("one"))?)
+        let time = saved_at(k)?
+        assert time > start && time <= std.sys.Clock.wall().ns
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        assert blood_checkpoint.Checkpointer.commit(k, .Missing, "w1", payload("one"))? == made[made.len() - 1] && saved_at(k)? == time
+        times.push(time)
+    }
+    assert thread_times()? == ["a=${times[1]}", "b=${times[2]}"]
+    blood_checkpoint.Checkpointer.remove(child, made[1])?
+    assert thread_times()? == ["a=${times[0]}", "b=${times[2]}"]
+    blood_checkpoint.Checkpointer.remove(key("a"), made[0])?
+    assert thread_times()? == ["b=${times[2]}"]
+}
+
+/// A reader sees a whole save while another task commits, never a mix of two.
+pub fn check_read_race() needs { blood_checkpoint.Checkpointer, std.tasks.Tasks, std.test.Asserts } fails { blood_checkpoint.Error } {
+    let key = blood_checkpoint.Key { thread: "read-race" }
+    let first = blood_checkpoint.Checkpointer.commit(key, .Missing, "r0", payload("0"))?
+    let results = std.tasks.par_map([0u64, 1, 2]) { role => try read_or_write(role, key, first) }
+    for r in results { assert r is .Ok(_) }
+}
+
+priv fn read_or_write(role: u64, key: blood_checkpoint.Key, first: blood_checkpoint.Revision) needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error } {
+    let head = first
+    for i in 1..150u64 {
+        if role == 0 {
+            head = blood_checkpoint.Checkpointer.commit(key, .At(head), "r$i", payload("$i"))?
+        } else {
+            let .Some(r) = blood_checkpoint.Checkpointer.latest(key)? else { fail blood_checkpoint.Error.Corrupt }
+            if r.revision.number < head.number { fail blood_checkpoint.Error.Conflict }
+            head = r.revision
+        }
+    }
+}
+
+/// For savers with concurrent writers.
+pub fn check_saver_race() needs { blood_checkpoint.Checkpointer, std.tasks.Tasks, std.test.Asserts } fails { blood_checkpoint.Error } {
+    let first = blood_checkpoint.Checkpointer.commit(key("race"), .Missing, "w0", payload("start"))?
+    let writers: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8]
+    let results = std.tasks.par_map(writers, { i => commit(key("race"), .At(first), "w$i", "$i") })
+    let wins: u64 = 0
+    let .Some(head) = blood_checkpoint.Checkpointer.latest(key("race"))? else { fail blood_checkpoint.Error.Unavailable }
+    for i in 0..results.len() {
+        match results[i] {
+            .Ok(revision) => {
+                wins += 1
+                assert head.revision == revision && head.payload == payload("${writers[i]}")
+            }
+            .Err(e) => { assert e == blood_checkpoint.Error.Conflict }
+        }
+    }
+    assert wins == 1
+}
+
+priv fn recorded(k: blood_checkpoint.Key, parent: blood_checkpoint.Revision, task: str, text: str) -> Option<blood_checkpoint.Error> needs { blood_checkpoint.TaskJournal } {
+    let _ = blood_checkpoint.TaskJournal.record(k, parent, task, payload(text)) catch { e => return .Some(e) }
+    .None
+}
+
+priv fn results(k: blood_checkpoint.Key, parent: blood_checkpoint.Revision) -> Vec<str> needs { blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error, std.Malformed } {
+    let out = Vec<str>.new()
+    for r in blood_checkpoint.TaskJournal.completed(k, parent)? { out.push("${r.task}=${std.bytes.to_str(r.payload.bytes)?}") }
+    out.sort()
+    out
+}
+
+pub fn check_journal() needs { blood_checkpoint.TaskJournal, std.test.Asserts } fails { blood_checkpoint.Error, std.Malformed } {
+    let one = blood_checkpoint.Revision { number: 1 }
+    let two = blood_checkpoint.Revision { number: 2 }
+    let child = blood_checkpoint.Key { thread: "t", scope: ["child"] }
+    assert results(key("t"), one)?.len() == 0
+    assert recorded(key("t"), one, "a", "first") is .None && recorded(key("t"), one, "b", "other") is .None
+    assert recorded(key("t"), one, "a", "first") is .None
+    assert blood_checkpoint.TaskJournal.record(key("t"), one, "a", payload("second"))? == payload("first")
+    assert recorded(key("t"), two, "a", "later") is .None && recorded(child, one, "a", "inner") is .None
+    assert results(key("t"), one)? == ["a=first", "b=other"]
+    assert results(key("t"), two)? == ["a=later"]
+    blood_checkpoint.TaskJournal.forget(key("t"), two)?
+    assert results(key("t"), one)?.len() == 0
+    assert results(key("t"), two)? == ["a=later"] && results(child, one)? == ["a=inner"]
+}
+
+priv fn failed(k: blood_checkpoint.Key, parent: blood_checkpoint.Revision) -> Vec<str> needs { blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
+    let out = ["${f.task}=${f.count} ${f.reason ?? "-"}" for f in blood_checkpoint.TaskJournal.failures(k, parent)?]
+    out.sort()
+    out
+}
+
+/// Needs a clock that moves when it sleeps.
+pub fn check_failures() needs { blood_checkpoint.TaskJournal, std.sys.Clock, std.test.Asserts } fails { blood_checkpoint.Error, std.Malformed } {
+    let one = blood_checkpoint.Revision { number: 1 }
+    let two = blood_checkpoint.Revision { number: 2 }
+    let child = blood_checkpoint.Key { thread: "t", scope: ["child"] }
+    assert failed(key("t"), one)?.len() == 0
+    let start = std.sys.Clock.wall().ns
+    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    blood_checkpoint.TaskJournal.note_failure(key("t"), one, "a", "try 1", .Some("no net"))?
+    let first = blood_checkpoint.TaskJournal.failures(key("t"), one)?[0].at_ns
+    assert first > start && first <= std.sys.Clock.wall().ns
+    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    // The same try counts once and keeps its time and reason.
+    blood_checkpoint.TaskJournal.note_failure(key("t"), one, "a", "try 1", .None)?
+    assert failed(key("t"), one)? == ["a=1 no net"] && blood_checkpoint.TaskJournal.failures(key("t"), one)?[0].at_ns == first
+    blood_checkpoint.TaskJournal.note_failure(key("t"), one, "a", "try 2", .None)?
+    assert failed(key("t"), one)? == ["a=2 -"] && blood_checkpoint.TaskJournal.failures(key("t"), one)?[0].at_ns > first
+    blood_checkpoint.TaskJournal.note_failure(key("t"), one, "a", "try 2", .Some("late reason"))?
+    blood_checkpoint.TaskJournal.note_failure(key("t"), one, "b", "try 1", .Some(""))?
+    blood_checkpoint.TaskJournal.note_failure(child, one, "a", "try 1", .Some("inner"))?
+    assert failed(key("t"), one)? == ["a=2 late reason", "b=1 "] && failed(child, one)? == ["a=1 inner"]
+    // Results and failures do not mix.
+    assert results(key("t"), one)?.len() == 0 && recorded(key("t"), one, "a", "done") is .None
+    assert results(key("t"), one)? == ["a=done"] && failed(key("t"), one)? == ["a=2 late reason", "b=1 "]
+    // A failure at a newer parent drops the older failures, but no results.
+    blood_checkpoint.TaskJournal.note_failure(key("t"), two, "c", "try 3", .None)?
+    assert failed(key("t"), one)?.len() == 0 && failed(key("t"), two)? == ["c=1 -"] && results(key("t"), one)? == ["a=done"]
+    blood_checkpoint.TaskJournal.forget(key("t"), two)?
+    assert failed(key("t"), two)? == ["c=1 -"]
+    blood_checkpoint.TaskJournal.forget(key("t"), blood_checkpoint.Revision { number: 3 })?
+    assert failed(key("t"), two)?.len() == 0 && failed(child, one)? == ["a=1 inner"]
+}
+
+/// For journals with concurrent writers.
+pub fn check_journal_race() needs { blood_checkpoint.TaskJournal, std.tasks.Tasks, std.test.Asserts } fails { blood_checkpoint.Error } {
+    let writers: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8]
+    for round in 1..=5 {
+        let parent = blood_checkpoint.Revision { number: round }
+        let answers = std.tasks.par_map(writers, { i => try blood_checkpoint.TaskJournal.record(key("race"), parent, "a", payload("$i")) })
+        let saved = blood_checkpoint.TaskJournal.completed(key("race"), parent)?
+        assert saved.len() == 1
+        for a in answers { assert a == Result.Ok(saved[0].payload.clone()) }
+    }
+    let parent = blood_checkpoint.Revision { number: 9 }
+    let _ = std.tasks.par_map(writers, { i => try blood_checkpoint.TaskJournal.note_failure(key("race"), parent, "a", "try $i", .None) })
+    assert failed(key("race"), parent)? == ["a=8 -"]
+}
+
+/// For savers with `Retention.All`.
+pub fn check_history() needs { blood_checkpoint.Checkpointer, blood_checkpoint.History, std.test.Asserts } fails { blood_checkpoint.Error, std.Malformed } {
+    let k = key("history")
+    assert blood_checkpoint.History.list(k, .None, 10)?.len() == 0 && blood_checkpoint.History.read(k, blood_checkpoint.Revision { number: 1 })? is .None
+    let made = Vec<blood_checkpoint.Revision>.new()
+    let times = Vec<i64>.new()
+    let head = blood_checkpoint.Head.Missing
+    for i in 0..5 {
+        let revision = blood_checkpoint.Checkpointer.commit(k, head, "w$i", payload("$i"))?
+        times.push(saved_at(k)?)
+        assert blood_checkpoint.Checkpointer.commit(k, head, "w$i", payload("$i"))? == revision
+        made.push(revision)
+        head = .At(revision)
+    }
+    let other = blood_checkpoint.Checkpointer.commit(key("history-2"), .Missing, "w0", payload("other"))?
+    assert blood_checkpoint.History.list(k, .None, 10)? == [made[4], made[3], made[2], made[1], made[0]]
+    assert blood_checkpoint.History.list(key("history-2"), .None, 10)? == [other]
+    assert blood_checkpoint.History.list(k, .None, 2)? == [made[4], made[3]] && blood_checkpoint.History.list(k, .None, 0)?.len() == 0
+    assert blood_checkpoint.History.list(k, .Some(made[3]), 2)? == [made[2], made[1]]
+    assert blood_checkpoint.History.list(k, .Some(made[1]), 2)? == [made[0]] && blood_checkpoint.History.list(k, .Some(made[0]), 2)?.len() == 0
+    for i in 0..5 {
+        let .Some(r) = blood_checkpoint.History.read(k, made[i])? else { fail blood_checkpoint.Error.Unavailable }
+        let parent = if i == 0 { blood_checkpoint.Head.Missing } else { blood_checkpoint.Head.At(made[i - 1]) }
+        assert r.payload == payload("$i") && r.revision == made[i] && r.parent == parent && r.write_id == "w$i" && r.saved_at.ns == times[i]
+    }
+    // An old revision is never writable again.
+    assert refused(commit(k, .At(made[2]), "late", "x"), .Conflict)
+    blood_checkpoint.History.prune(k, made[2])?
+    blood_checkpoint.History.prune(k, made[2])?
+    assert blood_checkpoint.History.list(k, .None, 10)? == [made[4], made[3], made[2]]
+    assert blood_checkpoint.History.read(k, made[1])? is .None && blood_checkpoint.History.list(k, .Some(made[1]), 10)?.len() == 0
+    assert blood_checkpoint.History.list(k, .Some(blood_checkpoint.Revision { number: made[4].number + 1 }), 1)? == [made[4]]
+    blood_checkpoint.History.prune(k, blood_checkpoint.Revision { number: made[4].number + 100 })?
+    assert blood_checkpoint.History.list(k, .None, 10)? == [made[4]] && stored(k)? == Option.Some("4")
+    let last = blood_checkpoint.Checkpointer.commit(k, .At(made[4]), "w5", payload("5"))?
+    blood_checkpoint.Checkpointer.remove(k, last)?
+    assert blood_checkpoint.History.list(k, .None, 10)?.len() == 0 && blood_checkpoint.History.read(k, last)? is .None && blood_checkpoint.History.read(k, made[4])? is .None
+    let fresh = blood_checkpoint.Checkpointer.commit(k, .Missing, "n0", payload("new"))?
+    assert blood_checkpoint.History.list(k, .None, 10)? == [fresh] && blood_checkpoint.History.read(k, last)? is .None && blood_checkpoint.History.read(k, made[4])? is .None
+    assert blood_checkpoint.History.list(key("history-2"), .None, 10)? == [other]
+}
+
+pub fn check_delete_thread() needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, std.test.Asserts } fails { blood_checkpoint.Error, std.Malformed } {
+    let child = blood_checkpoint.Key { thread: "gone", scope: ["work/0@1", "piece"] }
+    let seen = Vec<blood_checkpoint.Revision>.new()
+    for k in [key("gone"), child.clone(), key("stays")] {
+        let revision = blood_checkpoint.Checkpointer.commit(k, .Missing, "w1", payload("one"))?
+        seen.push(revision)
+        assert recorded(k, revision, "a", "result") is .None
+        blood_checkpoint.TaskJournal.note_failure(k, revision, "b", "try 1", .None)?
+    }
+    blood_checkpoint.delete_thread("gone")?
+    blood_checkpoint.delete_thread("gone")?
+    assert stored(key("gone"))? is .None && stored(child)? is .None && blood_checkpoint.Checkpointer.keys("gone")?.len() == 0
+    assert results(key("gone"), seen[0])?.len() == 0 && results(child, seen[1])?.len() == 0
+    assert failed(key("gone"), seen[0])?.len() == 0 && failed(child, seen[1])?.len() == 0 && failed(key("stays"), seen[2])? == ["b=1 -"]
+    assert stored(key("stays"))? == Option.Some("one") && results(key("stays"), seen[2])? == ["a=result"]
+}

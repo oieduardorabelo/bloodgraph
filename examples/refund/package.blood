@@ -6,8 +6,8 @@ Package {
     caps: [.Clock, .Env, .Fs, .Random, .Stdio]
     deps: [
         Dep { name: "blood_graph", caps: [] }
-        Dep { name: "blood_checkpoint", caps: [] }
+        Dep { name: "blood_checkpoint", caps: [.Clock] }
         Dep { name: "blood_checkpoint.sqlite", caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "blood_runner", caps: [] }
+        Dep { name: "blood_runner", caps: [.Clock] }
     ]
 }
