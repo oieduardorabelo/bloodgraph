@@ -53,6 +53,7 @@ priv enum Slot<U> { Waiting, Out, Back(Work<U>) }
 /// Use one process per run. Two processes cannot both save a join, but both run its tasks.
 pub struct Batch<T, U> {
     priv id: str,
+    priv source: Source,
     priv step: u64,
     priv tickets: Vec<Ticket<T>>,
     priv slots: Vec<Slot<U>>,
@@ -69,7 +70,7 @@ pub fn Workflow.open<T: std.Clone, S, U: std.Json>(w: Workflow<T>, r: Run<S>) ->
         b.slots[i] = .Back(.Finished(w.codec.decode<Vec<blood_graph.Write<U>>>(saved.payload)?))
     }
     for i in 0..b.tickets.len() {
-        if b.slots[i] is .Back(_) { Observer.emit(.Recovered { node: b.tickets[i].task.clone(), step: b.step }) }
+        if b.slots[i] is .Back(_) { Observer.emit(b.source, .Recovered { node: b.tickets[i].task.clone(), step: b.step }) }
     }
     b
 }
@@ -84,7 +85,7 @@ priv fn new_batch<T: std.Clone, S, U>(w: Workflow<T>, r: Run<S>) -> Batch<T, U> 
     if r.pending.is_some() { fail Error.Unsettled }
     let ready = r.confirmed.cursor.ready()?
     let .Tasks(nodes) = ready else { fail Error.NotParallel }
-    let b = Batch<T, U> { id: step_id(r), step: r.confirmed.progress.position.outcomes.len(), tickets: [], slots: [] }
+    let b = Batch<T, U> { id: step_id(r), source: source_of(r), step: r.confirmed.progress.position.outcomes.len(), tickets: [], slots: [] }
     for i in 0..nodes.len() {
         b.tickets.push(new_ticket<T, S>(w, r, nodes[i], i)?)
         b.slots.push(.Waiting)
@@ -101,7 +102,7 @@ pub fn Batch.next<T: std.Clone, U>(mut b: Batch<T, U>, active: u64) -> Vec<Ticke
     for i in 0..b.tickets.len() {
         if tickets.len() == active { break }
         if !(b.slots[i] is .Waiting) { continue }
-        Observer.emit(.Started { node: b.tickets[i].task.clone(), step: b.step })
+        Observer.emit(b.source, .Started { node: b.tickets[i].task.clone(), step: b.step })
         b.slots[i] = .Out
         tickets.push(b.tickets[i].clone())
     }
@@ -152,7 +153,7 @@ pub fn Batch.settle<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U
         match move result {
             .Ok(done) => {
                 let Done { result, unsaved, .. } = move done
-                if unsaved is .Some(error) { Observer.emit(.SaveFailed { step: b.step, error }) }
+                if unsaved is .Some(error) { Observer.emit(b.source, .SaveFailed { step: b.step, error }) }
                 b.slots[taken[place]] = .Back(result)
                 place += 1
             }
@@ -163,11 +164,11 @@ pub fn Batch.settle<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U
         let node = b.tickets[i].task.clone()
         if b.slots[i] is .Out {
             b.slots[i] = .Waiting
-            Observer.emit(.Failed { node, step: b.step })
+            Observer.emit(b.source, .Failed { node, step: b.step })
         } else if taken.contains(i) {
             match b.slots[i] {
-                .Back(.Finished(_)) => Observer.emit(.Returned { node, step: b.step }),
-                .Back(.Paused(pauses)) => { for p in pauses { Observer.emit(.Paused { pause: p.name.clone() }) } }
+                .Back(.Finished(_)) => Observer.emit(b.source, .Returned { node, step: b.step }),
+                .Back(.Paused(pauses)) => { for p in pauses { Observer.emit(b.source, .Paused { pause: p.name.clone() }) } }
                 _ => (),
             }
         }
@@ -191,11 +192,11 @@ pub fn Workflow.join<T, S: std.Clone, U: std.Clone>(w: Workflow<T>, mut r: Run<S
         blood_graph.check_writes(w.fields, writes)?
     } catch {
         e => {
-            Observer.emit(.Blocked { step: b.step, kind: e.kind })
+            Observer.emit(b.source, .Blocked { step: b.step, kind: e.kind })
             fail e
         }
     }
     for write in writes { next.progress.state = apply(next.progress.state, write) }
     r.pending = .Some(next)
-    Observer.emit(.Joined { step: b.step, tasks: b.tickets.len() })
+    Observer.emit(b.source, .Joined { step: b.step, tasks: b.tickets.len() })
 }

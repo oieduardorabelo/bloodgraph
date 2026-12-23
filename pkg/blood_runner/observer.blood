@@ -29,11 +29,16 @@ pub enum Event {
     Finished,
 }
 
+/// The run that an event belongs to. A child graph has its own key: the key of its parent plus two parts of scope.
+/// `Ephemeral` holds the ID from `start_ephemeral`.
+@derive(Eq)
+pub enum Source { Durable(blood_checkpoint.Key), Ephemeral(str) }
+
 /// Best effort. An observer cannot fail a run. Put a required audit trail in the saved state.
 pub shareable service Observer {
-    fn emit(event: Event);
+    fn emit(source: Source, event: Event);
 }
 
 pub layer Observer.Silent: Observer {
-    fn emit(event: Event) {}
+    fn emit(source: Source, event: Event) {}
 }

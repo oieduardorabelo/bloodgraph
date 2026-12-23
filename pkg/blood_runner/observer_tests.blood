@@ -2,17 +2,28 @@ namespace blood_runner
 
 priv service Log {
     fn events() -> Vec<Event>;
+    /// Of each event, in the same order.
+    fn sources() -> Vec<Source>;
 }
 
-priv layer Recording: Observer, Log {
-    let log: std.sync.Shared<std.sync.Mutex<Vec<Event>>> = std.sync.Shared.new_mutex<Vec<Event>>([])
+priv struct Seen { events: Vec<Event> = [], sources: Vec<Source> = [] }
 
-    fn emit(event: Event) {
-        std.sync.Shared.with_mutex<Vec<Event>, ()>(log, |mut l: Vec<Event>| -> () { l.push(event.clone()) })
+priv layer Recording: Observer, Log {
+    let log: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex<Seen>(Seen {})
+
+    fn emit(source: Source, event: Event) {
+        std.sync.Shared.with_mutex<Seen, ()>(log, |mut l: Seen| -> () {
+            l.events.push(event.clone())
+            l.sources.push(source.clone())
+        })
     }
 
     fn events() -> Vec<Event> {
-        std.sync.Shared.with_mutex<Vec<Event>, Vec<Event>>(log, |mut l: Vec<Event>| -> Vec<Event> { l.clone() })
+        std.sync.Shared.with_mutex<Seen, Vec<Event>>(log, |mut l: Seen| -> Vec<Event> { l.events.clone() })
+    }
+
+    fn sources() -> Vec<Source> {
+        std.sync.Shared.with_mutex<Seen, Vec<Source>>(log, |mut l: Seen| -> Vec<Source> { l.sources.clone() })
     }
 }
 
@@ -153,5 +164,45 @@ test "a stale writer and a used up step limit end the trace with their reason" {
         }
         let events = Log.events()
         assert exhausted && calls == 1 && events[events.len() - 1] == Event.Blocked { step: 1, kind: .Exhausted }
+    }
+}
+
+test "events name their run, also for a child graph and its parent" {
+    let w = trip(20)?
+    let desk = booking()?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory } {
+        let r = w.start(thread("trip"), "a", Trip { stops: ["Rome"] })
+        let parent = Source.Durable(thread("trip"))
+        provide { Recording } {
+            let _ = drive_trip(w, mut r)?
+            let sources = Log.sources()
+            assert sources.len() == 4
+            for s in sources { assert s == parent }
+        }
+        provide { Recording } {
+            let b = w.open<Leg, Trip, str>(r)?
+            let t = b.next(1)?[0].clone()
+            let done = book_or_wait(w, desk, t, r.state(), office("", false), [])?
+            let results: Vec<Result<Done<str>, Trouble>> = [.Ok(done)]
+            assert b.settle(move results)?.len() == 0
+            let below = blood_checkpoint.Checkpointer.keys("trip")?
+            let child = Option<Source>.None
+            for key in below { if key.scope.len() == 2 { child = .Some(.Durable(key.clone())) } }
+            let (events, sources) = (Log.events(), Log.sources())
+            // The parent starts the task and later reports the question of its child. All between is the child.
+            assert events.len() == 10 && events[0] == Event.Started { node: "book/0", step: 1 }
+            assert events[8] == Event.Paused { pause: "confirm" } && events[9] == events[8]
+            assert sources[0] == parent && sources[9] == parent
+            for i in 1..9u64 { assert Option.Some(sources[i].clone()) == child }
+        }
+    }
+    let e = counter(8)?
+    provide { Recording } {
+        for id in ["one", "two"] {
+            let r = e.start_ephemeral(id, Counter { target: 0 })
+            let _ = e.run_ephemeral<Count, Counter, std.tasks.NoError>(mut r) { t, s => count(t.tag, s) }?
+        }
+        let sources = Log.sources()
+        assert sources[0] == Source.Ephemeral("one") && sources[sources.len() - 1] == Source.Ephemeral("two")
     }
 }

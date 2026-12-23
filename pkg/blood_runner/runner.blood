@@ -172,11 +172,18 @@ priv fn expect_workflow<T, S>(w: Workflow<T>, r: Run<S>) fails { blood_graph.Err
     if !w.graph.graph().accepts(last, w.limit) { fail blood_graph.Error { kind: .Incompatible, reason: "Another graph or step limit" } }
 }
 
+priv fn source_of<S>(r: Run<S>) -> Source {
+    match r.mode {
+        .Durable { key, .. } => .Durable(key.clone()),
+        .Ephemeral => .Ephemeral(r.id.clone()),
+    }
+}
+
 priv fn Run.publish<S: std.Clone>(mut r: Run<S>, place: Place<S>) needs { Observer } {
     r.confirmed = place.clone()
     r.moves += 1
     r.pending = .None
-    Observer.emit(.Committed { step: place.progress.position.outcomes.len() })
+    Observer.emit(source_of(r), .Committed { step: place.progress.position.outcomes.len() })
 }
 
 priv enum Stepped<S> { Advance(Place<S>), Wait(Vec<Pause>), Stop }
@@ -185,8 +192,8 @@ priv fn Workflow.decide<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, r: Run<S>
     let ticket = new_ticket<T, S>(w, r, node, 0)?
     let step = r.confirmed.progress.position.outcomes.len()
     let id = ticket.key.clone()
-    Observer.emit(.Started { node: node.name(), step })
-    errdefer Observer.emit(.Failed { node: node.name(), step })
+    Observer.emit(source_of(r), .Started { node: node.name(), step })
+    errdefer Observer.emit(source_of(r), .Failed { node: node.name(), step })
     let next = r.confirmed.clone()
     let (state, reply) = handle(ticket, r.confirmed.progress.state)?
     next.progress.state = state
@@ -199,24 +206,24 @@ priv fn Workflow.decide<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, r: Run<S>
         }
         .Stop => return .Stop,
     }
-    Observer.emit(.Proposed { node: node.name(), step, reply })
+    Observer.emit(source_of(r), .Proposed { node: node.name(), step, reply })
     .Advance(next)
 }
 
 priv fn Workflow.step<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut r: Run<S>, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E) -> Option<Status> needs { Observer } fails { blood_graph.Error, Error, E } {
     if r.confirmed.progress.pause is .Some(pause) {
-        Observer.emit(.Paused { pause: pause.name.clone() })
+        Observer.emit(source_of(r), .Paused { pause: pause.name.clone() })
         return .Some(.Paused(pause.clone()))
     }
     let ready = try { r.confirmed.cursor.ready()? } catch {
         e => {
-            Observer.emit(.Blocked { step: r.confirmed.progress.position.outcomes.len(), kind: e.kind })
+            Observer.emit(source_of(r), .Blocked { step: r.confirmed.progress.position.outcomes.len(), kind: e.kind })
             fail e
         }
     }
     match ready {
         .End => {
-            Observer.emit(.Finished)
+            Observer.emit(source_of(r), .Finished)
             .Some(.Finished)
         }
         .Tasks(_) => .Some(.Tasks),
@@ -227,11 +234,11 @@ priv fn Workflow.step<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut r: Run<
                     .None
                 }
                 .Wait(pauses) => {
-                    for p in pauses { Observer.emit(.Paused { pause: p.name.clone() }) }
+                    for p in pauses { Observer.emit(source_of(r), .Paused { pause: p.name.clone() }) }
                     .Some(.Waiting(pauses.clone()))
                 }
                 .Stop => {
-                    Observer.emit(.Stopped { node: node.name(), step: r.confirmed.progress.position.outcomes.len() })
+                    Observer.emit(source_of(r), .Stopped { node: node.name(), step: r.confirmed.progress.position.outcomes.len() })
                     .Some(.Stopped)
                 }
             }
@@ -256,7 +263,7 @@ priv fn Run.save<S: std.Json + std.Clone>(mut r: Run<S>, codec: blood_checkpoint
     let .Some(next) = r.pending.clone() else { return }
     let revision = try { blood_checkpoint.Checkpointer.commit(key, head, "${r.id}/$writes", codec.encode(next.progress)?)? } catch {
         e => {
-            Observer.emit(.SaveFailed { step: next.progress.position.outcomes.len(), error: e })
+            Observer.emit(source_of(r), .SaveFailed { step: next.progress.position.outcomes.len(), error: e })
             fail e
         }
     }

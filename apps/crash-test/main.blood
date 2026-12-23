@@ -67,7 +67,7 @@ priv fn effect(folder: str, key: str) needs { std.sys.Fs } fails { std.sys.IoErr
 
 /// Losing a race is normal here. Any other failed save is a fault, also when the run could go on.
 priv layer Watch(folder: str): blood_runner.Observer needs { std.sys.Fs, std.sys.Stdio } {
-    fn emit(event: blood_runner.Event) {
+    fn emit(source: blood_runner.Source, event: blood_runner.Event) {
         if event is .SaveFailed { error, .. } && error != .Conflict {
             append("$folder/faults", "a save failed") catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot write the fault log") }
         }
