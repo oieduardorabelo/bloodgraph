@@ -91,6 +91,7 @@ December 2026.
 - [x] `crash_sweep`: kills your own run before and after every save, in a normal test
 - [x] Kill test and racing processes on a real program with questions, child graphs and failures, simulated power loss, random workflows against a model
 - [ ] **S** CI on GitHub, also on Linux. Today all checks run on one Mac.
+- [ ] **S** Move to Blood 0.0.20, and try [bandage](https://github.com/anveld-dev/bandage) in `make lint`: package boundaries and dead code
 - [x] One real agent on BloodGraph, in its own repository
 
 ## Order
