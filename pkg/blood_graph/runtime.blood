@@ -154,6 +154,16 @@ pub fn Compiled.start(c: Compiled, limit: u64) -> Cursor {
     Cursor { current, remaining: limit }
 }
 
+/// Begins at `entry` and not at `START`. Tasks of a fan-out cannot be an entry, because only their step can join them.
+pub fn Compiled.start_at(c: Compiled, entry: str, limit: u64) -> Cursor fails { Error } {
+    if entry == START { return c.start(limit) }
+    let id = c.node_id(entry)?
+    for f in c.graph.fans {
+        if contains(f.tasks, entry) { fail Error { kind: .Parallel, reason: "$entry is a parallel task" } }
+    }
+    Cursor { current: .Node(id), remaining: limit }
+}
+
 /// Fails with `Exhausted` when the steps left cannot pay for everything that is ready.
 pub fn Cursor.ready(s: Cursor) -> Ready fails { Error } {
     let cost: u64 = match s.current {

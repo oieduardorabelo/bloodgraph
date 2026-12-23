@@ -90,7 +90,7 @@ test "a renamed display title still restores and links" {
     let app = approval("Review")?
     let _ = app.record(mut saved, app.start(8), .Plain)?
     let linked = approval("Human check")?.link(complete())?
-    let cursor = linked.graph().restore(saved, 8)?
+    let cursor = linked.graph().restore(saved)?
     let .Some(id) = cursor.next()? else { fail Error { reason: "Expected a live node" } }
     assert linked.handler(id)? == Task.Review
 }

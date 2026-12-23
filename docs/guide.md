@@ -126,12 +126,17 @@ a worker. Then run the parent again with a handler that answers the child. For a
   failed task from a running one, because errors are not saved. A result from `ticket.done` is not saved either, so that
   task stays `Open`.
 - **New turn:** `again` starts a finished run over with new input and the full step limit. It keeps the state.
-- **New version:** `migrate` converts a run that another version saved. An unfinished parallel step and open
+- **New version:** a run continues in a changed graph when the change is not on its way so far. [design.md](design.md#saved-route)
+  has the table. When the meaning of old nodes changes, raise a version in the codec `Identity`.
+- **Migrate:** `migrate` converts a run that another version saved. `w.progress` takes the route in the new graph, or only the node
+  where the run goes on. An unfinished parallel step and open
   children start again under new keys, so let children finish first.
 - **History:** with `Retention.All`, `History.list` names old revisions, `recall` looks at one and `prune` drops them.
 - **Fork:** `fork` starts a new run from an old revision. Its keys are new, so later effects happen again.
   `progress.origin` names the run and revision it came from. An open question keeps its text,
   so do not change what it asks about in `update`. Fork before the question instead.
+- **Start at a node:** `start_at` begins a new run at a node, to skip steps or to test a part of a graph. With the state from
+  `recall` you can go on from an old save at another node.
 - **Go back to a step:** walk over `History.list`, `recall` each revision, stop where `next` is your node, and `fork` there.
   See `before_node` in [history_tests.blood](../pkg/blood_runner/history_tests.blood). The snapshot also has the state and the
   save time. `recall` fails on a revision that an older workflow version saved.

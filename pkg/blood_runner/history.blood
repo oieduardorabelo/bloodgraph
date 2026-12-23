@@ -25,5 +25,5 @@ pub fn Workflow.fork<T, S: std.Json + std.Clone>(w: Workflow<T>, from: Origin, k
     let cursor = check_progress(w, next, consistent)?
     let first = Place { progress: next, cursor }
     let mode = Mode.Durable { key: key.clone(), writes: 0, head: .Missing }
-    Run { id: id.clone(), identity: w.codec.identity.clone(), mode, confirmed: first.clone(), pending: .Some(first) }
+    new_run(w, id, mode, first)
 }

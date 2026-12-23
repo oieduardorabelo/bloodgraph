@@ -1,6 +1,6 @@
 # Proposal: the core step
 
-Step 1 is built, the rest is not. This covers the core items of the [roadmap](roadmap.md). When it is done, the rules move to [design.md](design.md) and
+Steps 1 and 2 are built, the rest is not. This covers the core items of the [roadmap](roadmap.md). When it is done, the rules move to [design.md](design.md) and
 this file goes away.
 
 ## The rule behind all of it
@@ -31,8 +31,8 @@ w.reply<Step, Purchase, Approval>(question, Approval { by: "Ada", yes: true })?
 
 ## 2. A saved route that survives a changed graph
 
-Today a save holds the whole graph, and any change makes it `Incompatible`. New: it holds the names of the nodes it went through and
-the place where it stands. `resume` replays the route on the new graph and compares each place.
+Today a save holds the whole graph, and any change makes it `Incompatible`. New: it holds a hash of the nodes it went through and
+of the place where it stands. `resume` replays the route on the new graph and compares each place.
 
 | Change | Result |
 |---|---|
@@ -42,7 +42,7 @@ the place where it stands. `resume` replays the route on the new graph and compa
 | Any graph change, but the run is finished | Accepted, because a new turn starts a new route |
 | Another step limit | The turn keeps its old limit. The next turn gets the new one. |
 
-- Saves get smaller, because the graph is not in them.
+- Saves get smaller, because the graph is not in them. The way is one hash and does not grow.
 - A new meaning of the same graph stays your decision: raise a version in `Identity`.
 
 ## 3. Start at a node

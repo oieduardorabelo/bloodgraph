@@ -140,28 +140,24 @@ test "a graph can start with a fan-out" {
     assert names(c.start(3))? == ["a", "b"] && moved(c, c.start(1), .Joined(2)) == Option.Some(Error.Kind.Exhausted)
     let p = c.position(3)
     let joined = c.record(mut p, c.start(3), .Joined(2))?
-    assert names(joined)? == ["merge"] && names(c.restore(p, 3)?)? == ["merge"]
+    assert names(joined)? == ["merge"] && names(c.restore(p)?)? == ["merge"]
     assert mermaid(c).contains("n0 --> n1") && mermaid(c).contains("n0 --> n2")
 }
 
-test "a saved join restores and format 1 stays for graphs without a fan-out" {
+test "a saved join restores, and another task order does not fit" {
     let c = survey(all()).compile()?
     let p = c.position(5)
-    assert p.format == 2
     let fan = c.record(mut p, c.start(5), .Plain)?
     let _ = c.record(mut p, fan, .Joined(3))?
     let saved = std.json.decode<Position>(std.json.encode(p))?
-    assert names(c.restore(saved, 5)?)? == ["merge"]
+    assert names(c.restore(saved)?)? == ["merge"]
     // Another task order can change the merged state.
     let reordered = survey(["south", "north", "west"]).compile()?
     let refused = try {
-        let _ = reordered.restore(saved, 5)?
+        let _ = reordered.restore(saved)?
         false
     } catch { Error { kind, .. } => kind == .Incompatible }
     assert refused
-    let plain = StateGraph {}
-    plain.add_edge(START, END)
-    assert plain.compile()?.position(1).format == 1
 }
 
 test "both diagrams draw every edge of a fan-out" {
@@ -231,10 +227,10 @@ test "a saved worker count restores and cannot grow" {
     let p = c.position(4)
     let _ = c.record(mut p, c.start(4), .Spawn { branch: "go", count: 3 })?
     let saved = std.json.decode<Position>(std.json.encode(p))?
-    assert names(c.restore(saved, 4)?)?.len() == 3
+    assert names(c.restore(saved)?)?.len() == 3
     saved.outcomes[0] = .Spawn { branch: "go", count: 4 }
     let grown = try {
-        let _ = c.restore(saved, 4)?
+        let _ = c.restore(saved)?
         false
     } catch { Error { kind, .. } => kind == .Exhausted }
     assert grown

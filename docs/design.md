@@ -27,10 +27,18 @@ For less saving, put cheap pure work in one handler, or run a small graph with `
 
 ## Saved route
 
-A save holds every outcome of the current turn. `resume` replays them once, without handlers, which proves that the route is legal for
-this graph. After that the run keeps its place in memory and each step only moves it. Each save still contains the whole route,
+A save holds every outcome of the current turn, and a hash of all places on the way. `resume` replays the outcomes once, without
+handlers, and compares the hash. This proves that the route is legal in this graph and goes through the same nodes. After that the run keeps its place in memory and each step only moves it. Each save still contains the whole route,
 so saves of a very long run grow. A new turn starts with an empty route.
 
+| Change of the graph | A saved run |
+|---|---|
+| A node or edge that the run did not reach | Continues |
+| An edge, name or task order on the way, or the tasks where it stands now | `Incompatible`, use `migrate` |
+| Any change, when the turn is finished | Continues, because a new turn starts a new route |
+| Another step limit | The turn keeps the old one, the next turn gets the new one |
+
+- `start_at` saves the entry node, so a run never claims steps that it skipped.
 - Node IDs and branch labels are part of a save. Titles are not.
 - A changed handler is not visible in a save. Raise a version in the codec `Identity` when old runs must not continue.
 

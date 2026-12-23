@@ -52,7 +52,7 @@ priv fn create(app: blood_graph.Linked<Task>, id: str) -> Run needs { Checkpoint
 priv fn verdict(count: u64) -> str { if count < 2 { "again" } else { "done" } }
 
 priv fn advance(app: blood_graph.Linked<Task>, id: str, s: Counter, mut calls: u64) -> Option<Candidate> fails { blood_graph.Error } {
-    let .Some(node) = app.graph().restore(s.position, LIMIT)?.next()? else { return .None }
+    let .Some(node) = app.graph().restore(s.position)?.next()? else { return .None }
     let state = s.clone()
     calls += 1
     let outcome: blood_graph.Outcome = match app.handler(node)? {
@@ -62,7 +62,7 @@ priv fn advance(app: blood_graph.Linked<Task>, id: str, s: Counter, mut calls: u
         }
         .Check => .Branch(verdict(state.count)),
     }
-    let at = app.graph().restore(state.position, LIMIT)?
+    let at = app.graph().restore(state.position)?
     let _ = app.graph().record(mut state.position, at, outcome)?
     let write_id = "$id/${state.position.outcomes.len()}"
     .Some(Candidate { state, write_id })
@@ -75,8 +75,8 @@ priv fn save(mut run: Run, c: Candidate) needs { Checkpointer } fails { Error } 
 }
 
 priv fn validate(app: blood_graph.Linked<Task>, s: Counter) fails { Error } {
-    let _ = app.graph().restore(s.position, LIMIT) catch {
-        blood_graph.Error { kind, .. } => fail if kind == .Incompatible { Error.Incompatible } else { Error.Corrupt }
+    let _ = app.graph().restore(s.position) catch {
+        blood_graph.Error { .. } => fail Error.Incompatible
     }
     let count: u64 = 0
     for outcome in s.position.outcomes {
@@ -128,7 +128,7 @@ test "a run saved in memory resumes after every step" {
             run = reload(app, "resume-$calls")?
         }
         assert run.saved.count == 2 && calls == 4
-        assert app.graph().restore(run.saved.position, LIMIT)?.remaining() == LIMIT - 4
+        assert app.graph().restore(run.saved.position)?.remaining() == LIMIT - 4
     }
 }
 
@@ -154,7 +154,7 @@ test "a failed save publishes nothing and keeps the last checkpoint" {
         assert run.saved.count == 0 && run.head == created
         let resumed = reload(app, "b")?
         assert resumed.saved.count == 0 && resumed.head == created
-        assert app.graph().restore(resumed.saved.position, LIMIT)?.remaining() == LIMIT
+        assert app.graph().restore(resumed.saved.position)?.remaining() == LIMIT
         save(mut run, c)?
         assert run.saved.count == 1 && calls == 1
     }
@@ -214,15 +214,11 @@ test "resume refuses state that does not fit its route" {
 
         let wrong_route = good.state.clone()
         wrong_route.position.outcomes.push(blood_graph.Outcome.Branch("sideways"))
-        assert resume_error(app, codec().encode(wrong_route)?)? == Option.Some(Error.Corrupt)
-
-        let more_budget = good.state.clone()
-        more_budget.position.limit = LIMIT + 1
-        assert resume_error(app, codec().encode(more_budget)?)? == Option.Some(Error.Incompatible)
+        assert resume_error(app, codec().encode(wrong_route)?)? == Option.Some(Error.Incompatible)
 
         // "done" at count 1 is a legal route, but the policy never takes it.
         let early_exit = good.state.clone()
-        early_exit.position.outcomes.push(blood_graph.Outcome.Branch("done"))
+        let _ = app.graph().record(mut early_exit.position, app.graph().restore(early_exit.position)?, .Branch("done"))?
         assert resume_error(app, codec().encode(early_exit)?)? == Option.Some(Error.Corrupt)
     }
 }

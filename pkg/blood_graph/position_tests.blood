@@ -13,57 +13,54 @@ priv fn repeating(reverse: bool) -> Compiled fails { Error } {
 test "restore a saved loop across equivalent graph builds" {
     let g = repeating(false)?
     let p = g.position(2)
-    p.outcomes.push(Outcome.Branch("again"))
+    let at = g.record(mut p, g.start(2), .Branch("again"))?
     let saved = std.json.decode<Position>(std.json.encode(p))?
     let rebuilt = repeating(true)?
-    let cursor = rebuilt.restore(saved, 2)?
+    let cursor = rebuilt.restore(saved)?
     assert cursor.remaining() == 1
     assert cursor.next()? == Option.Some(rebuilt.node_id("task")?)
-    p.outcomes.push(Outcome.Branch("done"))
-    let end = rebuilt.restore(p, 2)?
+    let _ = g.record(mut p, at, .Branch("done"))?
+    let end = rebuilt.restore(p)?
     assert end.remaining() == 0
     assert end.next()? is .None
 }
 
-priv fn refused(app: Compiled, p: Position, limit: u64) -> Option<Error.Kind> {
-    let _ = app.restore(p, limit) catch { Error { kind, .. } => return .Some(kind) }
+priv fn refused(app: Compiled, p: Position) -> Option<Error.Kind> {
+    let _ = app.restore(p) catch { Error { kind, .. } => return .Some(kind) }
     .None
 }
 
-test "reject changed topology, budget, format and impossible history" {
+test "reject another route and impossible history" {
     let app = repeating(false)?
     let saved = app.position(2)
-    assert refused(app, saved, 3) == Option.Some(Error.Kind.Incompatible)
     let other = StateGraph {}
     other.add_edge(START, END)
-    assert refused(other.compile()?, saved, 2) == Option.Some(Error.Kind.Incompatible)
-    saved.format = 99
-    assert refused(app, saved, 2) == Option.Some(Error.Kind.Incompatible)
-    saved.format = 1
+    assert refused(other.compile()?, saved) == Option.Some(Error.Kind.Incompatible)
     saved.outcomes.push(Outcome.Plain)
-    assert refused(app, saved, 2) == Option.Some(Error.Kind.UnknownOutcome)
+    assert refused(app, saved) == Option.Some(Error.Kind.UnknownOutcome)
     saved.outcomes.clear()
     saved.outcomes.push(Outcome.Branch("done"))
     saved.outcomes.push(Outcome.Branch("again"))
-    assert refused(app, saved, 2) == Option.Some(Error.Kind.Finished)
+    assert refused(app, saved) == Option.Some(Error.Kind.Finished)
 }
 
 test "saving and restoring cannot replenish an exhausted loop" (seed: u64) {
     let limit = seed % 16 + 1
     let app = repeating(false)?
     let p = app.position(limit)
+    let at = app.start(limit)
     for i in 0..limit {
-        assert app.restore(p, limit)?.remaining() == limit - i
-        p.outcomes.push(Outcome.Branch("again"))
+        assert app.restore(p)?.remaining() == limit - i
+        at = app.record(mut p, at, .Branch("again"))?
     }
-    let resumed = app.restore(p, limit)?
+    let resumed = app.restore(p)?
     let exhausted = try {
         let _ = resumed.next()?
         false
     } catch { Error { kind, .. } => kind == .Exhausted }
     assert exhausted
     p.outcomes.push(Outcome.Branch("done"))
-    assert refused(app, p, limit) == Option.Some(Error.Kind.Incompatible)
+    assert refused(app, p) == Option.Some(Error.Kind.Exhausted)
 }
 
 test "the cursor of each record equals a full replay" (seed: u64) {
@@ -82,7 +79,7 @@ test "the cursor of each record equals a full replay" (seed: u64) {
     let at = app.start(limit)
     let dice = seed
     while true {
-        let replayed = app.restore(p, limit)?
+        let replayed = app.restore(p)?
         assert at.current == replayed.current && at.remaining == replayed.remaining
         let ready = at.ready() catch { Error { .. } => return }
         dice = std.hash.mix64(dice)
@@ -113,4 +110,87 @@ test "the cursor of each record equals a full replay" (seed: u64) {
             }
         }
     }
+}
+
+/// a -> b (on or back) -> c -> END, and what a new version can change.
+priv fn version(c: str, extra: bool, back: str) -> Compiled fails { Error } {
+    let g = StateGraph {}
+    g.add_node("a", "A", [])
+    g.add_node("b", "B", ["on", "back"])
+    g.add_node(c, "C", [])
+    g.add_edge(START, "a")
+    g.add_edge("a", "b")
+    g.branch("b", "back", back)
+    if extra {
+        g.add_node("x", "X", [])
+        g.branch("b", "on", "x")
+        g.add_edge("x", c)
+    } else { g.branch("b", "on", c) }
+    g.add_edge(c, END)
+    g.compile()?
+}
+
+test "a changed graph fits until the route meets the change" {
+    let old = version("c", false, "a")?
+    let changes = [version("c", true, "a")?, version("d", false, "a")?, version("c", false, "b")?]
+    let p = old.position(9)
+    let at = old.start(9)
+    // Which of the changes fit after each step.
+    let steps: Vec<(Outcome, Vec<bool>)> = [
+        (.Plain, [true, true, true]),
+        (.Branch("back"), [true, true, false]),
+        (.Plain, [true, true, false]),
+        (.Branch("on"), [false, false, false]),
+        // The end needs no graph.
+        (.Plain, [true, true, true]),
+    ]
+    for (outcome, fits) in steps {
+        at = old.record(mut p, at, outcome)?
+        for i in 0..changes.len() { assert refused(changes[i], p) is .None == fits[i] }
+        assert old.restore(p)?.moves == p.outcomes.len()
+    }
+    assert changes[0].restore(p)?.ready()? == Ready.End
+}
+
+test "the tasks where a run stands must stay, and what comes after can change" {
+    let old = survey(all())
+    let c = old.compile()?
+    let p = c.position(9)
+    let _ = c.record(mut p, c.start(9), .Plain)?
+    assert refused(survey(["north", "west", "south"]).compile()?, p) == Option.Some(Error.Kind.Incompatible)
+    let longer = StateGraph {}
+    longer.add_node("plan", "Plan", [])
+    for t in all() { longer.add_node(t, t, []) }
+    for t in ["check", "merge"] { longer.add_node(t, t, []) }
+    longer.add_edge(START, "plan")
+    longer.fan_out(.Fixed, "plan", "", all(), "check")
+    longer.add_edge("check", "merge")
+    longer.add_edge("merge", END)
+    assert names(longer.compile()?.restore(p)?)? == all()
+}
+
+test "a route can begin at a node, and never at a parallel task" {
+    let c = survey(all()).compile()?
+    let p = c.position_at("merge", 1)?
+    assert names(c.restore(p)?)? == ["merge"] && p.entry == "merge"
+    let end = c.record(mut p, c.start_at("merge", 1)?, .Plain)?
+    assert end.ready()? == Ready.End && p.ended
+    p.entry = START.clone()
+    p.ended = false
+    // The same outcomes from START lead somewhere else.
+    assert refused(c, p) == Option.Some(Error.Kind.Incompatible)
+    let kinds = Vec<Error.Kind>.new()
+    for name in ["north", "nowhere", END] {
+        let started = try c.start_at(name, 9)
+        if started is .Err(e) { kinds.push(e.kind) }
+    }
+    assert kinds == [Error.Kind.Parallel, Error.Kind.UnknownNode, Error.Kind.UnknownNode]
+    let same = c.retrace("merge", [.Plain], 1)?
+    assert same.path == end_path(c)? && same.ended
+}
+
+priv fn end_path(c: Compiled) -> str fails { Error } {
+    let p = c.position_at("merge", 1)?
+    let _ = c.record(mut p, c.start_at("merge", 1)?, .Plain)?
+    p.path
 }

@@ -332,9 +332,8 @@ priv fn opens_as_corrupt(w: Workflow<Step>, p: Progress<Payment>) -> bool needs 
 test "resume refuses a send without approval and a pause that cannot run" {
     provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory } {
         let w = payment()?
-        let p = Progress { state: Payment { payee: "Ada", ready: true, decision: .Approved }, position: w.graph.graph().position(3), pause: Option<Pause>.None, origin: Option<Origin>.None }
-        p.position.outcomes.push(blood_graph.Outcome.Plain)
-        p.position.outcomes.push(blood_graph.Outcome.Branch("approved"))
+        let route: Vec<blood_graph.Outcome> = [.Plain, .Branch("approved")]
+        let .Some(p) = w.progress(Payment { payee: "Ada", ready: true, decision: .Approved }, blood_graph.START, route, .None) else { fail Error.Missing }
         assert !opens_as_corrupt(w, p)?
         for decision in [Decision.Waiting, Decision.Denied] {
             let forged = p.clone()
@@ -342,13 +341,13 @@ test "resume refuses a send without approval and a pause that cannot run" {
             assert opens_as_corrupt(w, forged)?
         }
         let ended = p.clone()
-        ended.position.outcomes.push(blood_graph.Outcome.Plain)
+        ended.position = w.graph.graph().retrace(blood_graph.START, [.Plain, .Branch("approved"), .Plain], 3)?
         ended.pause = .Some(Pause { name: "approve-payment", id: "x" })
         assert opens_as_corrupt(w, ended)?
         let short = payment()?
         short.limit = 2
         let exhausted = p.clone()
-        exhausted.position.limit = 2
+        exhausted.position = short.graph.graph().retrace(blood_graph.START, route, 2)?
         exhausted.pause = .Some(Pause { name: "approve-payment", id: "x" })
         assert opens_as_corrupt(short, exhausted)?
     }

@@ -122,12 +122,13 @@ priv fn draw() -> Vec<Seg> needs { Dice } {
     out
 }
 
-priv fn soak_flow(plan: Vec<Seg>) -> blood_runner.Workflow<Spot> fails { blood_graph.Error } {
+/// `wide` is a second version. It has a branch that no step takes, so every run fits both.
+priv fn soak_flow(plan: Vec<Seg>, wide: bool) -> blood_runner.Workflow<Spot> fails { blood_graph.Error } {
     let g = blood_graph.StateGraph {}
     let tags = Vec<blood_graph.Handler<Spot>>.new()
     for i in 0..plan.len() {
         let name = "s$i"
-        g.add_node(name, name, if plan[i] is .Loop { .. } { ["again", "on"] } else { [] })
+        g.add_node(name, name, if plan[i] is .Loop { .. } { if wide { ["never", "again", "on"] } else { ["again", "on"] } } else { [] })
         tags.push(blood_graph.Handler { node: name.clone(), tag: Spot { seg: i, role: .Main } })
         if plan[i] is .Fixed(_) || plan[i] is .Spawned { .. } {
             g.add_node("s${i}j", "Join", [])
@@ -146,6 +147,7 @@ priv fn soak_flow(plan: Vec<Seg>) -> blood_runner.Workflow<Spot> fails { blood_g
             .Loop { back, .. } => {
                 g.branch("s$i", "again", "s$back")
                 g.branch("s$i", "on", next)
+                if wide { g.branch("s$i", "never", blood_graph.END) }
             }
             .Fixed(n) => {
                 g.fan_out(.Fixed, "s$i", "", ["s${i}t$k" for k in 0..n], "s${i}j")
@@ -389,29 +391,30 @@ priv fn advance(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runne
 }
 
 priv fn live(plan: Vec<Seg>, risk: u64) -> Tale needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { blood_graph.Error, Boom } {
-    let w = soak_flow(plan)?
+    let versions = [soak_flow(plan, false)?, soak_flow(plan, true)?]
     let kid = kid_flow()?
-    let runs = Vec<blood_runner.Run<Tale>>.new()
+    let runs = Vec<(u64, blood_runner.Run<Tale>)>.new()
     let answers = Vec<blood_runner.Pause>.new()
     let opened: u64 = 0
     for _ in 0..20000 {
         opened += 1
         if runs.len() < 2 {
-            let fresh: Option<blood_runner.Run<Tale>> = try enter_tale(w, plan, "p$opened")
-            if fresh is .Some(r) { runs.push(r.clone()) }
+            let version = Dice.below(2)
+            let fresh: Option<blood_runner.Run<Tale>> = try enter_tale(versions[version], plan, "p$opened")
+            if fresh is .Some(r) { runs.push((version, r.clone())) }
             continue
         }
         let i = Dice.below(2)
-        let r = runs[i].clone()
-        let result: Option<bool> = try advance(w, plan, kid, "soak", .Racing, mut r, mut answers, risk)
+        let (version, r) = runs[i].clone()
+        let result: Option<bool> = try advance(versions[version], plan, kid, "soak", .Racing, mut r, mut answers, risk)
         match result {
             .Some(end) => {
                 if end { return r.state().to_owned() }
-                runs[i] = r
+                runs[i] = (version, r)
             }
             .None => {
-                runs[i] = r
-                if chance(50) { let _: Option<blood_runner.Run<Tale>> = try runs.swap_remove(i) }
+                runs[i] = (version, r)
+                if chance(50) { let _: Option<(u64, blood_runner.Run<Tale>)> = try runs.swap_remove(i) }
             }
         }
     }
@@ -489,7 +492,7 @@ priv fn whole_life(plan: Vec<Seg>, risk: u64) -> Life needs { blood_checkpoint.C
         let history = blood_checkpoint.History.list(soak_key("soak"), .None, 100000)?
         assert !World.mixed()
         let work = World.done()
-        let w = soak_flow(plan)?
+        let w = soak_flow(plan, Dice.below(2) == 0)?
         let from = blood_runner.Origin { key: soak_key("soak"), revision: history[Dice.below(history.len())] }
         let f = w.fork<Spot, Tale>(from, soak_key("fork"), "f", { mut _ => () }, { p => sound(p) })?
         let kid = kid_flow()?

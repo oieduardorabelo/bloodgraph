@@ -30,9 +30,8 @@ December 2026.
 - [x] Find the runs that wait for a person, and their questions
 - [x] Delete child runs of finished steps
 - [x] A new turn on a finished thread
-- [x] `migrate` for a run of another version
+- [x] A run continues when the graph changes ahead of it, and `migrate` for all other changes
 - [ ] **M** Save why a task or run failed. Today a failed task looks like one that still runs.
-- [ ] **M** Accept a changed graph without `migrate` when the saved route is still legal, for example after adding a node
 - [ ] **L** A saver for several machines: Postgres first, then Redis. MongoDB when somebody needs it.
 
 ## Failures
@@ -59,7 +58,7 @@ December 2026.
 - [x] History, look at an old state, fork from it with a changed state
 - [x] A fork remembers where it came from
 - [x] Find the save before a node *(recipe)*
-- [ ] **M** Start a run at a chosen node, to skip steps or to test a part of a graph
+- [x] Start a run at a chosen node, to skip steps or to test a part of a graph
 - [ ] **L** Go back inside a child graph and continue its parent from there
 
 ## Child graphs
@@ -110,8 +109,8 @@ Only [examples/agent](../examples/agent/) exists, with a fake model.
 
 ## Order
 
-1. **Core:** saved errors, a child that remembers, start at a node, longer and mixed
-   parallel branches, compatible graph changes. Several of these change the save format, so design them together.
+1. **Core:** saved errors, a child that remembers, longer and mixed parallel
+   branches.
 2. **Node policies and tracing:** retry, timeouts, recovery, the OpenTelemetry layer.
 3. **`Store` and `Cache`**, with memory and SQLite.
 4. **Agents:** messages, one model provider, tools, the agent loop. Then the real app.

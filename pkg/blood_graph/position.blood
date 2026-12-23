@@ -1,52 +1,97 @@
 namespace blood_graph
 
-/// Routing history only. The caller stores its own state.
+/// Routing history only. The caller stores its own state. Build it with `position`, `record` or `retrace`.
 @derive(std.Json)
 pub struct Position {
-    pub format: u64,
-    pub topology: Vec<str>,
+    /// The first node, or `START`.
+    pub entry: str,
+    /// Of this route. Another limit in a new version counts from the next route on.
     pub limit: u64,
     pub outcomes: Vec<Outcome>,
+    /// A hash of every place on the route, from the entry to where it stands.
+    pub path: str,
+    pub ended: bool,
 }
 
-priv fn topology(c: Compiled) -> Vec<str> {
+/// Two graphs with the same nodes, routes and task order have the same text.
+pub fn Compiled.fingerprint(c: Compiled) -> str {
     let rows = Vec<str>.new()
     for edge in c.graph.edges {
         let row: Vec<str> = [edge.source.clone(), edge.outcome.clone(), edge.target.clone()]
         rows.push(std.json.encode(row))
     }
-    // Task order decides the order of updates, so it is part of the topology.
     for f in c.graph.fans {
         let row: Vec<str> = [if f.kind == .Fixed { "fan" } else { "each" }, f.source.clone(), f.outcome.clone(), f.join.clone()]
+        // Task order decides the order of updates.
         for task in f.tasks { row.push(task.clone()) }
         rows.push(std.json.encode(row))
     }
     rows.sort()
-    rows
+    digest(rows)
 }
 
-/// Format 1 holds single nodes. Format 2 can also hold joined tasks.
-priv fn format(c: Compiled) -> u64 { if c.graph.fans.len() == 0 { 1 } else { 2 } }
+priv fn digest(parts: Vec<str>) -> str { std.text.to_hex(std.hash.blake3(std.bytes.of_str(std.json.encode(parts))).to_vec()) }
 
-pub fn Compiled.position(c: Compiled, limit: u64) -> Position {
-    Position { format: format(c), topology: topology(c), limit, outcomes: [] }
+/// The path after one more place. Workers of one spawned step share a name, and the outcome before has their count.
+priv fn extend(path: str, place: Ready) -> str {
+    let parts: Vec<str> = [path.clone()]
+    match place {
+        .End => parts.push("end"),
+        .Node(id) => {
+            parts.push("node")
+            parts.push(id.name.clone())
+        }
+        .Tasks(tasks) => {
+            parts.push("tasks")
+            for t in tasks { if parts[parts.len() - 1] != t.name || parts.len() == 2 { parts.push(t.name.clone()) } }
+        }
+    }
+    digest(parts)
+}
+
+pub fn Compiled.position(c: Compiled, limit: u64) -> Position { first_position(c.start(limit), START) }
+
+/// Like `position`, for a route that begins at `entry`.
+pub fn Compiled.position_at(c: Compiled, entry: str, limit: u64) -> Position fails { Error } { first_position(c.start_at(entry, limit)?, entry) }
+
+priv fn first_position(at: Cursor, entry: str) -> Position {
+    Position { entry: entry.clone(), limit: at.remaining, outcomes: [], path: extend("", at.current), ended: at.current == .End }
 }
 
 pub fn Cursor.remaining(s: Cursor) -> u64 { s.remaining }
 
-/// The same graph and limit. It does not check the outcomes.
-pub fn Compiled.accepts(c: Compiled, saved: Position, limit: u64) -> bool {
-    saved.format == format(c) && saved.limit == limit && saved.outcomes.len() <= limit && saved.topology == topology(c)
+/// The position of a route that did not run here, for example of a converted run.
+pub fn Compiled.retrace(c: Compiled, entry: str, outcomes: [Outcome], limit: u64) -> Position fails { Error } {
+    let p = c.position_at(entry, limit)?
+    let at = c.start_at(entry, limit)?
+    for outcome in outcomes { at = c.record(mut p, at, outcome)? }
+    p
 }
 
-/// Replays the whole route, but no handler. Pass the original limit, so a saved run cannot gain steps.
-pub fn Compiled.restore(c: Compiled, saved: Position, limit: u64) -> Cursor fails { Error } {
-    if !c.accepts(saved, limit) { fail Error { kind: .Incompatible, reason: "Incompatible graph position" } }
-    let cursor = c.start(limit)
-    for outcome in saved.outcomes {
-        cursor = c.transition(cursor, outcome)?
+/// Replays the whole route, but no handler. The graph can differ from the one that saved it, as long as this route
+/// goes through the same places. A route that ended needs no graph any more, so it always fits.
+pub fn Compiled.restore(c: Compiled, saved: Position) -> Cursor fails { Error } {
+    let known = try c.replay(saved)
+    match known {
+        .Ok(cursor) => cursor.clone(),
+        .Err(e) => {
+            if !saved.ended { fail e }
+            Cursor { current: .End, remaining: 0, moves: saved.outcomes.len() }
+        }
     }
-    cursor
+}
+
+priv fn Compiled.replay(c: Compiled, saved: Position) -> Cursor fails { Error } {
+    let at = c.start_at(saved.entry, saved.limit)?
+    let path = extend("", at.current)
+    for outcome in saved.outcomes {
+        at = c.transition(at, outcome)?
+        path = extend(path, at.current)
+    }
+    if path != saved.path || (at.current == .End) != saved.ended {
+        fail Error { kind: .Incompatible, reason: "The graph changed where this route already went" }
+    }
+    at
 }
 
 /// `at` must be the cursor of `p`, from `start`, `restore` or the last `record`. Nothing is replayed, only an older or
@@ -55,5 +100,7 @@ pub fn Compiled.record(c: Compiled, mut p: Position, at: Cursor, outcome: Outcom
     if at.moves != p.outcomes.len() { fail Error { kind: .Incompatible, reason: "The cursor is not at the end of this route" } }
     let next = c.transition(at, outcome)?
     p.outcomes.push(outcome.clone())
+    p.path = extend(p.path, next.current)
+    p.ended = next.current == .End
     next
 }

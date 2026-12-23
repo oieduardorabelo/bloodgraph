@@ -62,6 +62,8 @@ priv struct Place<S> {
 pub struct Run<S> {
     priv id: str,
     priv identity: blood_checkpoint.Identity,
+    /// The graph and step limit of the workflow that made it.
+    priv shape: str,
     priv moves: u64 = 0,
     priv mode: Mode,
     priv confirmed: Place<S>,
@@ -75,19 +77,26 @@ pub fn Run.state<S>(r: Run<S>) -> view S { r.confirmed.progress.state }
 pub fn Run.pause<S>(r: Run<S>) -> Option<Pause> { r.confirmed.progress.pause.clone() }
 
 priv fn Workflow.create<T, S: std.Clone>(w: Workflow<T>, id: str, mode: Mode, state: S) -> Run<S> {
-    let first = w.first_place(state)
-    Run { id: id.clone(), identity: w.codec.identity.clone(), mode: mode.clone(), confirmed: first.clone(), pending: .Some(first) }
+    new_run(w, id, mode, w.first_place(state))
 }
+
+/// A run whose first place is not saved yet.
+priv fn new_run<T, S: std.Clone>(w: Workflow<T>, id: str, mode: Mode, first: Place<S>) -> Run<S> {
+    Run { id: id.clone(), identity: w.codec.identity.clone(), shape: shape_of(w), mode: mode.clone(), confirmed: first.clone(), pending: .Some(first.clone()) }
+}
+
+priv fn shape_of<T>(w: Workflow<T>) -> str { "${w.graph.graph().fingerprint()}/${w.limit}" }
 
 priv fn Workflow.first_place<T, S: std.Clone>(w: Workflow<T>, state: S) -> Place<S> {
-    Place { progress: w.progress(state, [], .None), cursor: w.graph.graph().start(w.limit) }
+    let graph = w.graph.graph()
+    Place { progress: Progress { state: state.clone(), position: graph.position(w.limit), pause: .None, origin: .None }, cursor: graph.start(w.limit) }
 }
 
-/// Progress of a run that took this route, for `migrate`.
-pub fn Workflow.progress<T, S: std.Clone>(w: Workflow<T>, state: S, outcomes: Vec<blood_graph.Outcome>, pause: Option<Pause>) -> Progress<S> {
-    let position = w.graph.graph().position(w.limit)
-    position.outcomes = outcomes.clone()
-    Progress { state: state.clone(), position, pause: pause.clone(), origin: .None }
+/// Progress of a run that took this route from `entry`, for `migrate`. With no outcomes it stands at `entry`, which is
+/// `blood_graph.START` or a node. `.None` when the graph has no such route.
+pub fn Workflow.progress<T, S: std.Clone>(w: Workflow<T>, state: S, entry: str, outcomes: Vec<blood_graph.Outcome>, pause: Option<Pause>) -> Option<Progress<S>> {
+    let position = w.graph.graph().retrace(entry, outcomes, w.limit) catch { blood_graph.Error { .. } => return .None }
+    .Some(Progress { state: state.clone(), position, pause: pause.clone(), origin: .None })
 }
 
 /// `id` must be unique per invocation. Write IDs and batches start with it.
@@ -95,17 +104,27 @@ pub fn Workflow.start<T, S: std.Clone>(w: Workflow<T>, key: blood_checkpoint.Key
     w.create(id, .Durable { key: key.clone(), writes: 0, head: .Missing }, state)
 }
 
+/// Start a new run at a node, to skip steps or to try a part of a graph. The save keeps the entry, so it never claims
+/// that earlier steps ran. The next turn begins at START again.
+pub fn Workflow.start_at<T, S: std.Clone>(w: Workflow<T>, key: blood_checkpoint.Key, id: str, state: S, node: str) -> Run<S> fails { blood_graph.Error } {
+    let graph = w.graph.graph()
+    let position = graph.position_at(node, w.limit)?
+    let first = Place { progress: Progress { state: state.clone(), position, pause: .None, origin: .None }, cursor: graph.start_at(node, w.limit)? }
+    new_run(w, id, .Durable { key: key.clone(), writes: 0, head: .Missing }, first)
+}
+
 /// `id` must be unique in this process.
 pub fn Workflow.start_ephemeral<T, S: std.Clone>(w: Workflow<T>, id: str, state: S) -> Run<S> {
     w.create(id, .Ephemeral, state)
 }
 
-/// Runs no handler. `consistent` checks the state against its route.
+/// Runs no handler. A changed graph is fine when the route of this turn still goes through the same nodes, or when the
+/// turn is finished. Otherwise it fails with `Incompatible`, see `migrate`. The turn keeps its step limit. `consistent` checks the state against its route.
 pub fn Workflow.resume<T, S: std.Json + std.Clone>(w: Workflow<T>, key: blood_checkpoint.Key, id: str, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
     let (saved, head) = load<S>(w.codec, key)?
     let cursor = check_progress(w, saved, consistent)?
     let mode = Mode.Durable { key: key.clone(), writes: 0, head }
-    Run { id: id.clone(), identity: w.codec.identity.clone(), mode, confirmed: Place { progress: saved, cursor }, pending: .None }
+    Run { id: id.clone(), identity: w.codec.identity.clone(), shape: shape_of(w), mode, confirmed: Place { progress: saved, cursor }, pending: .None }
 }
 
 /// Continue a run that another version saved. Try `resume` first and migrate on `Incompatible`.
@@ -123,7 +142,7 @@ pub fn Workflow.migrate<T, O: std.Json, S: std.Json + std.Clone>(w: Workflow<T>,
     let cursor = check_progress(w, next, consistent)?
     let first = Place { progress: next, cursor }
     let mode = Mode.Durable { key: key.clone(), writes: 0, head }
-    Run { id: id.clone(), identity: w.codec.identity.clone(), mode, confirmed: first.clone(), pending: .Some(first) }
+    new_run(w, id, mode, first)
 }
 
 priv fn load<S: std.Json>(codec: blood_checkpoint.Codec, key: blood_checkpoint.Key) -> (Progress<S>, blood_checkpoint.Head) needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
@@ -133,9 +152,8 @@ priv fn load<S: std.Json>(codec: blood_checkpoint.Codec, key: blood_checkpoint.K
 
 /// Returns where the route ends.
 priv fn check_progress<T, S>(w: Workflow<T>, saved: Progress<S>, consistent: |Progress<S>| -> bool from {}) -> blood_graph.Cursor fails { blood_checkpoint.Error } {
-    let cursor = w.graph.graph().restore(saved.position, w.limit) catch {
-        blood_graph.Error { kind, .. } => fail if kind == .Incompatible { blood_checkpoint.Error.Incompatible } else { blood_checkpoint.Error.Corrupt }
-    }
+    // A route that is not legal here comes from another graph.
+    let cursor = w.graph.graph().restore(saved.position) catch { blood_graph.Error { .. } => fail blood_checkpoint.Error.Incompatible }
     // Only a node that could still run can have opened a pause.
     let live = try { cursor.next()? is .Some(_) } catch { blood_graph.Error { .. } => false }
     if (saved.pause.is_some() && !live) || !consistent(saved) { fail blood_checkpoint.Error.Corrupt }
@@ -168,8 +186,7 @@ pub fn Run.answer<S: std.Clone>(mut r: Run<S>, pause: Pause, update: |mut S| -> 
 
 priv fn expect_workflow<T, S>(w: Workflow<T>, r: Run<S>) fails { blood_graph.Error, Error } {
     if r.identity != w.codec.identity { fail Error.WrongWorkflow }
-    let last = if r.pending is .Some(next) { next.progress.position.clone() } else { r.confirmed.progress.position.clone() }
-    if !w.graph.graph().accepts(last, w.limit) { fail blood_graph.Error { kind: .Incompatible, reason: "Another graph or step limit" } }
+    if r.shape != shape_of(w) { fail blood_graph.Error { kind: .Incompatible, reason: "Another graph or step limit" } }
 }
 
 priv fn source_of<S>(r: Run<S>) -> Source {

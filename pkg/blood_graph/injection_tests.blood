@@ -39,7 +39,7 @@ priv struct Counter {
 
 priv fn increment(app: Compiled, mut state: Counter) needs { Saver } fails { Error, Unavailable } {
     let candidate = state.clone()
-    let at = app.restore(candidate.position, 2)?
+    let at = app.restore(candidate.position)?
     let _ = app.record(mut candidate.position, at, .Plain)?
     candidate.count += 1
     Saver.commit(std.json.encode(candidate))?
@@ -63,15 +63,15 @@ test "swapping the saver preserves the graph and a failed save publishes nothing
     }
     assert failed
     assert s.count == 0
-    assert app.restore(s.position, 2)?.remaining() == 2
+    assert app.restore(s.position)?.remaining() == 2
     provide { Memory } {
         increment(app, mut s)?
         let recovered = std.json.decode<Counter>(Receipt.read())?
         assert recovered.count == 1
-        assert app.restore(recovered.position, 2)?.next()? == Option.Some(app.node_id("two")?)
+        assert app.restore(recovered.position)?.next()? == Option.Some(app.node_id("two")?)
         increment(app, mut recovered)?
         let done = std.json.decode<Counter>(Receipt.read())?
         assert done.count == 2
-        assert app.restore(done.position, 2)?.next()? is .None
+        assert app.restore(done.position)?.next()? is .None
     }
 }

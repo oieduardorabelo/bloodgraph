@@ -99,7 +99,7 @@ priv fn count_v2(t: Count, s: Tally) -> (Tally, Reply) {
 priv fn moved(w: Workflow<Count>, id: str, consistent: bool, outcomes: Vec<blood_graph.Outcome>) -> Run<Tally> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
     w.migrate<Count, Counter, Tally>(thread("old"), id, codec("counter"), { old =>
         if old.position.outcomes.len() == 0 { return .None }
-        .Some(w.progress(Tally { value: old.state.value, target: old.state.target, note: "moved" }, outcomes, .None))
+        w.progress(Tally { value: old.state.value, target: old.state.target, note: "moved" }, blood_graph.START, outcomes, .None)
     }) { _ => consistent }?
 }
 
@@ -135,7 +135,7 @@ test "a saved run moves to a new graph and state without running a handler" {
             _ => ?
         }
         assert incompatible
-        assert move_error(w, true, [.Plain])? == Option.Some(blood_checkpoint.Error.Corrupt)
+        assert move_error(w, true, [.Plain])? == Option.Some(blood_checkpoint.Error.Incompatible)
         let route: Vec<blood_graph.Outcome> = [.Branch("again"), .Plain]
         assert move_error(w, false, route)? == Option.Some(blood_checkpoint.Error.Corrupt)
         let next = moved(w, "c", true, route)?
