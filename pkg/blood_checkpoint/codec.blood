@@ -43,3 +43,12 @@ pub fn Codec.decode<S: std.Json>(c: Codec, p: Payload) -> S fails { Error } {
 priv fn identity(bytes: [u8]) -> Identity fails { std.json.Bad } {
     std.json.Cursor.new(bytes).field("identity")?.decode<Identity>()?
 }
+
+/// One field of a saved struct, from any workflow. For tools that look at a run without its state type.
+pub fn Payload.field<F: std.Json>(p: Payload, name: str) -> F fails { Error } {
+    if p.format != FORMAT { fail Error.Incompatible }
+    try {
+        let _ = identity(p.bytes)?
+        std.json.Cursor.new(p.bytes).field("state")?.field(name)?.decode<F>()?
+    } catch { std.json.Bad { .. } => fail Error.Corrupt }
+}

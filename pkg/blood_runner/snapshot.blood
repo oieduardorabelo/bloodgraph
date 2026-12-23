@@ -2,7 +2,9 @@ namespace blood_runner
 
 /// What a saved run does next.
 /// - `Node`: this node starts next. Also when it waits for a child graph, because a waiting parent saves nothing.
-/// - `Tasks`: a parallel step, one node name per task. Some tasks can already have a saved result.
+/// - `Tasks`: a parallel step, one node name per task.
+///
+/// For `Node` and `Tasks`, `Snapshot.tasks` tells what is saved and who waits.
 /// - `Exhausted`: not finished and no steps left.
 @derive(Eq)
 pub enum Next { Finished, Paused(Pause), Node(str), Tasks(Vec<str>), Exhausted }

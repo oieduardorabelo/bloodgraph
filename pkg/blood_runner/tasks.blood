@@ -1,0 +1,90 @@
+namespace blood_runner
+
+/// - `Open`: no saved result. It runs now, it failed, its result was not saved, or nobody started it.
+/// - `Saved`: its result waits for the join. `Workflow.open` still checks its content.
+/// - `Waiting`: it has no saved result, and child graphs below it ask.
+@derive(Eq)
+pub enum TaskState { Open, Saved, Waiting(Vec<Question>) }
+
+/// `key` is the run of the child graph. It can be a child of a child.
+@derive(Eq)
+pub struct Question {
+    pub key: blood_checkpoint.Key,
+    pub pause: Pause,
+}
+
+/// `name` is the same text as `Ticket.task`.
+@derive(Eq)
+pub struct Task {
+    pub name: str,
+    pub state: TaskState,
+}
+
+/// The tasks of the step that `at` shows, in declared order. A single node is one task. Empty when nothing can run.
+/// `at` comes from `look` with the same key. It fails with `Conflict` when the run moved on, so look again. Children that run meanwhile can already be further.
+pub fn Snapshot.tasks<S>(at: Snapshot<S>, key: blood_checkpoint.Key) -> Vec<Task> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
+    let nodes: Vec<str> = match at.next {
+        .Node(name) => [name.clone()],
+        .Tasks(names) => names.clone(),
+        .Finished | .Paused(_) | .Exhausted => [],
+    }
+    let names = [task_name(nodes[i], i) for i in 0..nodes.len()]
+    // Only parallel tasks use saved results. A single node always runs again.
+    let done = if at.next is .Tasks(_) { saved_tasks(key, at.revision)? } else { [] }
+    for task in done { if !names.contains(task) { fail blood_checkpoint.Error.Corrupt } }
+    let below = blood_checkpoint.Checkpointer.keys(key.thread)?
+    let tasks = Vec<Task>.new()
+    for name in names {
+        let state = if done.contains(name) { TaskState.Saved } else {
+            let asked = questions(below, key, at.revision, name)?
+            if asked.len() > 0 { TaskState.Waiting(asked) } else { TaskState.Open }
+        }
+        tasks.push(Task { name: name.clone(), state })
+    }
+    // The reads above are separate. When the run moved on, they do not belong to `at`.
+    let head = blood_checkpoint.Checkpointer.latest(key)?
+    if !(head is .Some(r) && r.revision == at.revision) { fail blood_checkpoint.Error.Conflict }
+    tasks
+}
+
+priv fn saved_tasks(key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Vec<str> needs { blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
+    [r.task.clone() for r in blood_checkpoint.TaskJournal.completed(key, revision)?]
+}
+
+/// Open pauses of the children that this task entered. A child without a pause can wait for its own children.
+priv fn questions(keys: Vec<blood_checkpoint.Key>, parent: blood_checkpoint.Key, revision: blood_checkpoint.Revision, task: str) -> Vec<Question> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
+    let found = Vec<Question>.new()
+    let path = parent.scope.clone()
+    path.push(visit_path(task, revision))
+    for key in keys {
+        if key.scope.len() != path.len() + 1 || !starts_with(key.scope, path) { continue }
+        let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { continue }
+        if record.payload.field<Option<Pause>>("pause")? is .Some(pause) {
+            found.push(Question { key: key.clone(), pause: pause.clone() })
+            continue
+        }
+        let done = saved_tasks(key, record.revision)?
+        for deeper in tasks_below(keys, key, record.revision) {
+            if done.contains(deeper) { continue }
+            for q in questions(keys, key, record.revision, deeper)? { found.push(q.clone()) }
+        }
+    }
+    found
+}
+
+/// Tasks of `key` at this revision that entered a child.
+priv fn tasks_below(keys: Vec<blood_checkpoint.Key>, key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Vec<str> {
+    let tasks = Vec<str>.new()
+    for k in keys {
+        if k.scope.len() != key.scope.len() + 2 || !starts_with(k.scope, key.scope) { continue }
+        let task = std.text.strip_suffix(k.scope[key.scope.len()], visit_path("", revision)) catch { NotFound => continue }
+        if !tasks.contains(task) { tasks.push(task) }
+    }
+    tasks
+}
+
+priv fn starts_with(scope: Vec<str>, path: Vec<str>) -> bool {
+    if scope.len() < path.len() { return false }
+    for i in 0..path.len() { if scope[i] != path[i] { return false } }
+    true
+}

@@ -44,10 +44,14 @@ priv fn new_ticket<T: std.Clone, S>(w: Workflow<T>, r: Run<S>, id: blood_graph.N
         .Some(p) => { p.push_to(mut parts) }
         .None => { parts.push(step_id(r)) }
     }
-    let task = "${id.name()}/$index"
+    let task = task_name(id.name(), index)
     parts.push(task.clone())
     Ticket { tag: w.graph.tag(id)?, node: id.name(), index, task, key: std.json.encode(parts), step: step_id(r), parent }
 }
+
+priv fn task_name(node: str, index: u64) -> str { "$node/$index" }
+
+priv fn visit_path(task: str, revision: blood_checkpoint.Revision) -> str { "$task@${revision.number}" }
 
 /// Start or continue a child graph of this execution. It has its own state, steps and saves. A finished
 /// child runs nothing. `name` separates several children. When the child pauses, reply with
@@ -56,7 +60,7 @@ pub fn Workflow.enter<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t: Tick
     let .Some(p) = t.parent.clone() else { fail Error.WrongMode }
     let key = p.key
     // The revision keeps two visits of the same node apart.
-    key.scope.push("${t.task}@${p.revision.number}")
+    key.scope.push(visit_path(t.task, p.revision))
     key.scope.push(name.clone())
     // Encoded, so different names cannot give the same ID.
     let parts: Vec<str> = [t.step.clone(), t.task.clone(), name.clone()]

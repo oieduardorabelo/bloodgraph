@@ -72,3 +72,16 @@ test "the byte limit is exact on write and on read" {
     } catch { e => e == Error.PayloadTooLarge }
     assert refused
 }
+
+test "a field of a saved struct is readable without its type or identity" {
+    let saved = notes().encode(Titled { title: "a", text: "b" })?
+    assert saved.field<str>("text")? == "b"
+    let foreign = Payload { format: "other.v1", bytes: saved.bytes.clone() }
+    let cut = Payload { format: FORMAT.clone(), bytes: saved.bytes.slice(0, saved.bytes.len() / 2) }
+    let nameless = Payload { format: FORMAT.clone(), bytes: std.bytes.of_str("{\"state\":{\"text\":\"b\"}}") }
+    let cases = [(nameless, "text", Error.Corrupt), (foreign, "text", Error.Incompatible), (cut, "text", Error.Corrupt), (saved, "missing", Error.Corrupt)]
+    for (payload, name, expected) in cases {
+        let read: Result<str, Error> = try payload.field<str>(name)
+        assert read is .Err(e) && e == expected
+    }
+}

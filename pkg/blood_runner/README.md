@@ -12,6 +12,7 @@ Runs the handlers of a [`blood_graph`](../blood_graph/) and saves every step wit
 | Child graph | `Workflow.enter`. When it asks, reply `.Wait(pauses)` or return `Ticket.wait`. |
 | Next turn of a finished run | `Workflow.again` |
 | See where a run is, without running it | `Workflow.look` |
+| See which tasks are saved and which wait for an answer | `Snapshot.tasks` |
 | Old states and forks | `Workflow.recall`, `Workflow.fork` |
 | Move a run to a new version | `Workflow.migrate` |
 | No saves | `Workflow.start_ephemeral`, `Workflow.run_ephemeral` |

@@ -55,6 +55,9 @@ workers or visits never meet.
 A parent that waits for a child saves nothing. A new parent revision would give the child a new key, and the parent could not
 find it again.
 
+`Snapshot.tasks` finds children by these keys. The state type of a child is unknown there, so it reads only the open pause of
+its save.
+
 ## Tests
 
 | Command | What it checks |
