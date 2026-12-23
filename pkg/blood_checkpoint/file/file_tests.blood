@@ -137,9 +137,9 @@ test "a copied task file cannot stand for another task or parent" {
         let two = blood_checkpoint.Revision { number: 2 }
         let _ = blood_checkpoint.TaskJournal.record(key("t"), one, "a", text("x"))?
         let dir = folder("/saves", key("t"))
-        let bytes = std.sys.Fs.read("$dir/${task_file(1, "a")}")?
+        let bytes = std.sys.Fs.read("$dir/${work_file(TASK, 1, "a")}")?
         for (parent, task) in [(two, "a"), (one, "b")] {
-            std.sys.Fs.write("$dir/${task_file(parent.number, task)}", bytes)?
+            std.sys.Fs.write("$dir/${work_file(TASK, parent.number, task)}", bytes)?
             let read = try {
                 let _ = blood_checkpoint.TaskJournal.completed(key("t"), parent)?
                 false
@@ -150,6 +150,21 @@ test "a copied task file cannot stand for another task or parent" {
             } catch { e => e == blood_checkpoint.Error.Corrupt }
             assert read && recorded
         }
+    }
+}
+
+test "the file saver counts failures, and a copied note is refused" {
+    provide { std.sys.Clock.Test, std.sys.MemFs, Open("/saves", .{}) } {
+        blood_checkpoint.check_failures()?
+        let one = blood_checkpoint.Revision { number: 1 }
+        blood_checkpoint.TaskJournal.note_failure(key("n"), one, "a", "try 1", .None)?
+        let dir = folder("/saves", key("n"))
+        std.sys.Fs.write("$dir/${work_file(FAIL, 1, "b")}", std.sys.Fs.read("$dir/${work_file(FAIL, 1, "a")}")?)?
+        let read = try {
+            let _ = blood_checkpoint.TaskJournal.failures(key("n"), one)?
+            false
+        } catch { e => e == blood_checkpoint.Error.Corrupt }
+        assert read && blood_checkpoint.TaskJournal.completed(key("n"), one)?.len() == 0
     }
 }
 

@@ -20,7 +20,7 @@ priv fn clerk() -> Workflow<Clerk> fails { blood_graph.Error } {
 }
 
 /// Tells the child `word` and returns all that it heard so far.
-priv fn tell(child: Workflow<Clerk>, t: Ticket<Solo>, word: str, asks: bool, answer: bool, mut effects: Vec<str>) -> Result<Vec<str>, Pause> needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+priv fn tell(child: Workflow<Clerk>, t: Ticket<Solo>, word: str, asks: bool, answer: bool, mut effects: Vec<str>) -> Result<Vec<str>, Pause> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
     let r = child.enter_again<Solo, Clerk, Notes>(t, "clerk", Notes { asks }, { mut n =>
         n.heard.push(word.clone())
         n.open = asks
@@ -36,7 +36,7 @@ priv fn tell(child: Workflow<Clerk>, t: Ticket<Solo>, word: str, asks: bool, ans
 }
 
 /// One turn of the parent: it tells the number of its turn.
-priv fn drive_teller(w: Workflow<Solo>, child: Workflow<Clerk>, mut r: Run<Trip>, asks: bool, answer: bool, mut effects: Vec<str>) -> Status needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error, Stop } {
+priv fn drive_teller(w: Workflow<Solo>, child: Workflow<Clerk>, mut r: Run<Trip>, asks: bool, answer: bool, mut effects: Vec<str>) -> Status needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error, Stop } {
     w.run<Solo, Trip, Stop>(mut r) { t, s =>
         let heard = tell(child, t, "turn ${s.rounds}", asks, answer, mut effects) catch {
             blood_checkpoint.Error.Unavailable | blood_checkpoint.Error.CommitUnknown => fail Stop.Save,
@@ -132,7 +132,7 @@ test "late processes, open turns and shared children are refused" {
     }
 }
 
-priv fn drive_error(w: Workflow<Solo>, child: Workflow<Clerk>, mut r: Run<Trip>) -> Option<Stop> needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+priv fn drive_error(w: Workflow<Solo>, child: Workflow<Clerk>, mut r: Run<Trip>) -> Option<Stop> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
     let effects = Vec<str>.new()
     try {
         let _ = drive_teller(w, child, mut r, false, false, mut effects)?

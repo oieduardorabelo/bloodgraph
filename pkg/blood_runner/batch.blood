@@ -104,6 +104,7 @@ pub fn Batch.next<T: std.Clone, U>(mut b: Batch<T, U>, active: u64) -> Vec<Ticke
         if !(b.slots[i] is .Waiting) { continue }
         Observer.emit(b.source, .Started { node: b.tickets[i].task.clone(), step: b.step })
         b.slots[i] = .Out
+        b.tickets[i].attempt = new_attempt(b.id)
         tickets.push(b.tickets[i].clone())
     }
     tickets
@@ -135,9 +136,22 @@ priv fn Batch.owner<T, U>(b: Batch<T, U>, task: str, batch: str, taken: Vec<u64>
     .None
 }
 
-/// Keeps finished results and returns every error, in the order of `results`. Tasks without a result can run again.
-/// A set with a wrong result is refused as a whole.
-pub fn Batch.settle<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U>, E>>) -> Vec<E> needs { Observer } fails { Error } {
+/// Keeps finished results and returns every error, in the order of `results`. Tasks without a result can run again, and
+/// `Snapshot.tasks` shows them as `Failed`. A set with a wrong result is refused as a whole.
+pub fn Batch.settle<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U>, E>>) -> Vec<E> needs { blood_checkpoint.TaskJournal, Observer } fails { Error } {
+    if b.source is .Ephemeral(_) { fail Error.WrongMode }
+    let out = [i for i in 0..b.slots.len() if b.slots[i] is .Out]
+    let failures = take_results<T, U, E>(mut b, move results)?
+    for i in out { if b.slots[i] is .Waiting { note_try(b.tickets[i], .None) } }
+    failures
+}
+
+pub fn Batch.settle_ephemeral<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U>, E>>) -> Vec<E> needs { Observer } fails { Error } {
+    if b.source is .Durable(_) { fail Error.WrongMode }
+    take_results<T, U, E>(mut b, move results)?
+}
+
+priv fn take_results<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U>, E>>) -> Vec<E> needs { Observer } fails { Error } {
     if results.len() > b.out() { fail Error.WrongBatch }
     let taken = Vec<u64>.new()
     for result in results {

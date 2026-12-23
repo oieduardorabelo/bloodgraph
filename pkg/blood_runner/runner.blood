@@ -218,12 +218,15 @@ priv fn Run.publish<S: std.Clone>(mut r: Run<S>, place: Place<S>) needs { Observ
 
 priv enum Stepped<S> { Advance(Place<S>), Wait(Vec<Pause>), Stop }
 
-priv fn Workflow.decide<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, r: Run<S>, node: blood_graph.NodeId, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E) -> Stepped<S> needs { Observer } fails { blood_graph.Error, Error, E } {
+priv fn Workflow.decide<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, r: Run<S>, node: blood_graph.NodeId, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E, failed: |Ticket<T>| -> () from {}) -> Stepped<S> needs { Observer } fails { blood_graph.Error, Error, E } {
     let ticket = new_ticket<T, S>(w, r, node, 0)?
     let step = r.confirmed.progress.position.outcomes.len()
     let id = ticket.key.clone()
     Observer.emit(source_of(r), .Started { node: node.name(), step })
-    errdefer Observer.emit(source_of(r), .Failed { node: node.name(), step })
+    errdefer {
+        Observer.emit(source_of(r), .Failed { node: node.name(), step })
+        failed(ticket)
+    }
     let next = r.confirmed.clone()
     let (state, reply) = handle(ticket, r.confirmed.progress.state)?
     next.progress.state = state
@@ -240,7 +243,7 @@ priv fn Workflow.decide<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, r: Run<S>
     .Advance(next)
 }
 
-priv fn Workflow.step<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut r: Run<S>, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E) -> Option<Status> needs { Observer } fails { blood_graph.Error, Error, E } {
+priv fn Workflow.step<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut r: Run<S>, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E, failed: |Ticket<T>| -> () from {}) -> Option<Status> needs { Observer } fails { blood_graph.Error, Error, E } {
     if r.confirmed.progress.pause is .Some(pause) {
         Observer.emit(source_of(r), .Paused { pause: pause.name.clone() })
         return .Some(.Paused(pause.clone()))
@@ -258,7 +261,7 @@ priv fn Workflow.step<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut r: Run<
         }
         .Tasks(_) => .Some(.Tasks),
         .Node(node) => {
-            match Workflow.decide<T, S, E>(w, r, node, handle)? {
+            match Workflow.decide<T, S, E>(w, r, node, handle, failed)? {
                 .Advance(next) => {
                     r.pending = .Some(next.clone())
                     .None
@@ -279,11 +282,11 @@ priv fn Workflow.step<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut r: Run<
 /// Continue until END, a pause, a fan-out or a stop, and save every step before the next handler. After a failed save call it
 /// again: it repeats the save, not the handler. If the process died between an effect and its save, the
 /// handler runs again with the same `Ticket.key`.
-pub fn Workflow.run<T: std.Clone, S: std.Json + std.Clone, E>(w: Workflow<T>, mut r: Run<S>, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E) -> Status needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error, E } {
+pub fn Workflow.run<T: std.Clone, S: std.Json + std.Clone, E>(w: Workflow<T>, mut r: Run<S>, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E) -> Status needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error, E } {
     expect_workflow<T, S>(w, r)?
     while true {
         r.save(w.codec)?
-        if Workflow.step<T, S, E>(w, mut r, handle)? is .Some(status) { return status.clone() }
+        if Workflow.step<T, S, E>(w, mut r, handle, { t => note_try(t, .None) })? is .Some(status) { return status.clone() }
     }
     .Finished
 }
@@ -306,7 +309,7 @@ pub fn Workflow.run_ephemeral<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut
     if r.mode is .Durable { .. } { fail Error.WrongMode }
     while true {
         if r.pending.clone() is .Some(next) { r.publish(next) }
-        if Workflow.step<T, S, E>(w, mut r, handle)? is .Some(status) { return status.clone() }
+        if Workflow.step<T, S, E>(w, mut r, handle, { _ => () })? is .Some(status) { return status.clone() }
     }
     .Finished
 }

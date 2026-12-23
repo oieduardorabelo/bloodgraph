@@ -196,6 +196,45 @@ pub fn check_journal() needs { TaskJournal, std.test.Asserts } fails { Error, st
     assert results(key("t"), two)? == ["a=later"] && results(child, one)? == ["a=inner"]
 }
 
+priv fn failed(k: Key, parent: Revision) -> Vec<str> needs { TaskJournal } fails { Error } {
+    let out = ["${f.task}=${f.count} ${f.reason ?? "-"}" for f in TaskJournal.failures(k, parent)?]
+    out.sort()
+    out
+}
+
+/// Needs a clock that moves when it sleeps.
+pub fn check_failures() needs { TaskJournal, std.sys.Clock, std.test.Asserts } fails { Error, std.Malformed } {
+    let one = Revision { number: 1 }
+    let two = Revision { number: 2 }
+    let child = Key { thread: "t", scope: ["child"] }
+    assert failed(key("t"), one)?.len() == 0
+    let start = std.sys.Clock.wall().ns
+    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    TaskJournal.note_failure(key("t"), one, "a", "try 1", .Some("no net"))?
+    let first = TaskJournal.failures(key("t"), one)?[0].at_ns
+    assert first > start && first <= std.sys.Clock.wall().ns
+    std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    // The same try counts once and keeps its time and reason.
+    TaskJournal.note_failure(key("t"), one, "a", "try 1", .None)?
+    assert failed(key("t"), one)? == ["a=1 no net"] && TaskJournal.failures(key("t"), one)?[0].at_ns == first
+    TaskJournal.note_failure(key("t"), one, "a", "try 2", .None)?
+    assert failed(key("t"), one)? == ["a=2 -"] && TaskJournal.failures(key("t"), one)?[0].at_ns > first
+    TaskJournal.note_failure(key("t"), one, "a", "try 2", .Some("late reason"))?
+    TaskJournal.note_failure(key("t"), one, "b", "try 1", .Some(""))?
+    TaskJournal.note_failure(child, one, "a", "try 1", .Some("inner"))?
+    assert failed(key("t"), one)? == ["a=2 late reason", "b=1 "] && failed(child, one)? == ["a=1 inner"]
+    // Results and failures do not mix.
+    assert results(key("t"), one)?.len() == 0 && recorded(key("t"), one, "a", "done") is .None
+    assert results(key("t"), one)? == ["a=done"] && failed(key("t"), one)? == ["a=2 late reason", "b=1 "]
+    // A failure at a newer parent drops the older failures, but no results.
+    TaskJournal.note_failure(key("t"), two, "c", "try 3", .None)?
+    assert failed(key("t"), one)?.len() == 0 && failed(key("t"), two)? == ["c=1 -"] && results(key("t"), one)? == ["a=done"]
+    TaskJournal.forget(key("t"), two)?
+    assert failed(key("t"), two)? == ["c=1 -"]
+    TaskJournal.forget(key("t"), Revision { number: 3 })?
+    assert failed(key("t"), two)?.len() == 0 && failed(child, one)? == ["a=1 inner"]
+}
+
 /// For journals with concurrent writers.
 pub fn check_journal_race() needs { TaskJournal, std.tasks.Tasks, std.test.Asserts } fails { Error } {
     let writers: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8]
@@ -206,6 +245,9 @@ pub fn check_journal_race() needs { TaskJournal, std.tasks.Tasks, std.test.Asser
         assert saved.len() == 1
         for a in answers { assert a == Result.Ok(saved[0].payload.clone()) }
     }
+    let parent = Revision { number: 9 }
+    let _ = std.tasks.par_map(writers, { i => try TaskJournal.note_failure(key("race"), parent, "a", "try $i", .None) })
+    assert failed(key("race"), parent)? == ["a=8 -"]
 }
 
 /// For savers with `Retention.All`.
@@ -257,10 +299,12 @@ pub fn check_delete_thread() needs { Checkpointer, TaskJournal, std.test.Asserts
         let revision = Checkpointer.commit(k, .Missing, "w1", payload("one"))?
         seen.push(revision)
         assert recorded(k, revision, "a", "result") is .None
+        TaskJournal.note_failure(k, revision, "b", "try 1", .None)?
     }
     delete_thread("gone")?
     delete_thread("gone")?
     assert stored(key("gone"))? is .None && stored(child)? is .None && Checkpointer.keys("gone")?.len() == 0
     assert results(key("gone"), seen[0])?.len() == 0 && results(child, seen[1])?.len() == 0
+    assert failed(key("gone"), seen[0])?.len() == 0 && failed(child, seen[1])?.len() == 0 && failed(key("stays"), seen[2])? == ["b=1 -"]
     assert stored(key("stays"))? == Option.Some("one") && results(key("stays"), seen[2])? == ["a=result"]
 }

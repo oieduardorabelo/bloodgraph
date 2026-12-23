@@ -22,7 +22,7 @@ priv fn noting(limit: u64) -> Workflow<Noted> fails { blood_graph.Error } {
 }
 
 /// Collects the steps left of each node.
-priv fn drive_noting(w: Workflow<Noted>, mut r: Run<Counter>, mut left: Vec<u64>) -> Status needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+priv fn drive_noting(w: Workflow<Noted>, mut r: Run<Counter>, mut left: Vec<u64>) -> Status needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
     w.run<Noted, Counter, std.tasks.NoError>(mut r) { t, s =>
         left.push(t.steps_left)
         match t.tag {
@@ -34,7 +34,7 @@ priv fn drive_noting(w: Workflow<Noted>, mut r: Run<Counter>, mut left: Vec<u64>
 }
 
 /// Runs `steps` nodes of the old version.
-priv fn begin(w: Workflow<Count>, steps: u64) -> Run<Counter> needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+priv fn begin(w: Workflow<Count>, steps: u64) -> Run<Counter> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
     let r = w.start(thread("t"), "old", Counter { target: 2 })
     let done: u64 = 0
     let _ = w.run<Count, Counter, std.tasks.NoError>(mut r) { t, s =>
@@ -49,7 +49,7 @@ test "a run goes on in a new version of its graph, with the step limit of its tu
     let old = counter(5)?
     let next = noting(3)?
     for steps in 0..=3u64 {
-        provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
             let stale = begin(old, steps)?
             let r = next.resume<Noted, Counter>(thread("t"), "new") { _ => true }?
             let left = Vec<u64>.new()
@@ -92,7 +92,7 @@ priv fn fits(w: Workflow<Count>) -> bool needs { blood_checkpoint.Checkpointer }
 test "a change on the way is refused, but a finished run can start a new turn" {
     let old = counter(8)?
     let next = turned()?
-    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let _ = begin(old, 0)?
         assert !fits(next)?
         let r = old.resume<Count, Counter>(thread("t"), "a") { _ => true }?
@@ -110,7 +110,7 @@ test "a change on the way is refused, but a finished run can start a new turn" {
 test "a run can start at a node, and the next turn starts at START" {
     let w = payment()?
     let sends: u64 = 0
-    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start_at(thread("pay"), "a", Payment { payee: "Ada", decision: .Approved }, "send")?
         let offline = try {
             let _ = drive_payment(w, mut r, false, mut sends)?
@@ -138,7 +138,7 @@ test "a run can start at a node, and the next turn starts at START" {
 test "a migrated run can stand at a node without a made up route" {
     let old = counter(8)?
     let w = tally()?
-    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let _ = begin(old, 1)?
         let next = w.migrate<Count, Counter, Tally>(thread("t"), "m", codec("counter"), { p =>
             w.progress(Tally { value: p.state.value, target: p.state.target, note: "" }, "add", [], .None)

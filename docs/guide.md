@@ -98,6 +98,8 @@ w.join(mut run, batch) { s, write => Job { words: s.words + write.value, ..s.clo
 
 - `settle` keeps the good results and returns all errors of the workers. A failed task can run again. A result that `record`
   could not save still counts here, and the observer gets `SaveFailed`.
+- Give a failed task a reason with `ticket.explain("hotel is full")` before it fails. See [Long-lived runs](#long-lived-runs).
+- An ephemeral batch uses `settle_ephemeral`.
 - `next(4)` hands out at most four tasks at a time.
 - A worker ends with `w.record(ticket, writes)`, which saves its result. `ticket.done(writes)` does not save it.
 - `join` applies the writes in task order. Two writes to one field need the rule `.Reduced`.
@@ -125,10 +127,12 @@ a worker. Then run the parent again with a handler that answers the child. For a
   It reads every head, so use it for a list or a cleanup, not in each step. One damaged head fails the whole list.
 - **Look:** `look` returns the state, the save time and what comes next: a pause, a node, tasks, the end, or no steps left.
   It runs nothing. `refund list` and `refund clean` use both.
-- **See why a step does not move:** `snapshot.tasks(key)` lists the tasks of the step. Each one is `Open`, `Saved`, or
-  `Waiting` with the questions of its child graphs. A child that runs meanwhile can already be further. It cannot tell a
-  failed task from a running one, because errors are not saved. A result from `ticket.done` is not saved either, so that
-  task stays `Open`.
+- **See why a step does not move:** `snapshot.tasks(key)` lists the tasks of the step. Each one is `Open`, `Saved`,
+  `Waiting` with the questions of its child graphs, or `Failed` with count, time and reason of its last failed try. A child that
+  runs meanwhile can already be further. A result from `ticket.done` is not saved, so that task stays `Open`.
+- **Failures:** the runner counts failed tries by itself. The reason is only there when you call `ticket.explain(text)`, because
+  an error text can hold private data. `Failed` is about the last try, and the next one can already run. A killed process leaves
+  no failure, so do not use the count as your retry limit.
 - **New turn:** `again` starts a finished run over with new input and the full step limit. It keeps the state.
 - **New version:** a run continues in a changed graph when the change is not on its way so far. [design.md](design.md#saved-route)
   has the table. When the meaning of old nodes changes, raise a version in the codec `Identity`.

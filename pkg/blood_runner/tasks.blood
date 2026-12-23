@@ -1,10 +1,12 @@
 namespace blood_runner
 
-/// - `Open`: no saved result. It runs now, it failed, its result was not saved, or nobody started it.
+/// - `Open`: no saved result. It runs now, its result was not saved, or nobody started it.
 /// - `Saved`: its result waits for the join. `Workflow.open` still checks its content.
 /// - `Waiting`: it has no saved result, and child graphs below it ask.
+/// - `Failed`: its last try failed. The next one can already run. `reason` comes from `Ticket.explain`. A killed
+///   process leaves no failure, and two processes on one run can count one too often.
 @derive(Eq)
-pub enum TaskState { Open, Saved, Waiting(Vec<Question>) }
+pub enum TaskState { Open, Saved, Waiting(Vec<Question>), Failed { count: u64, at: std.time.Timestamp, reason: Option<str> } }
 
 /// `key` is the run of the child graph. It can be a child of a child.
 @derive(Eq)
@@ -32,12 +34,13 @@ pub fn Snapshot.tasks<S>(at: Snapshot<S>, key: blood_checkpoint.Key) -> Vec<Task
     // Only parallel tasks use saved results. A single node always runs again.
     let done = if at.next is .Tasks(_) { saved_tasks(key, at.revision)? } else { [] }
     for task in done { if !names.contains(task) { fail blood_checkpoint.Error.Corrupt } }
+    let failures = if names.len() > 0 { blood_checkpoint.TaskJournal.failures(key, at.revision)? } else { [] }
     let below = blood_checkpoint.Checkpointer.keys(key.thread)?
     let tasks = Vec<Task>.new()
     for name in names {
         let state = if done.contains(name) { TaskState.Saved } else {
             let asked = questions(below, key, at.revision, name)?
-            if asked.len() > 0 { TaskState.Waiting(asked) } else { TaskState.Open }
+            if asked.len() > 0 { TaskState.Waiting(asked) } else { failure_state(failures, name) }
         }
         tasks.push(Task { name: name.clone(), state })
     }
@@ -45,6 +48,13 @@ pub fn Snapshot.tasks<S>(at: Snapshot<S>, key: blood_checkpoint.Key) -> Vec<Task
     let head = blood_checkpoint.Checkpointer.latest(key)?
     if !(head is .Some(r) && r.revision == at.revision) { fail blood_checkpoint.Error.Conflict }
     tasks
+}
+
+priv fn failure_state(failures: Vec<blood_checkpoint.Failure>, task: str) -> TaskState {
+    for f in failures {
+        if f.task == task { return .Failed { count: f.count, at: std.time.Timestamp { ns: f.at_ns }, reason: f.reason.clone() } }
+    }
+    .Open
 }
 
 priv fn saved_tasks(key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Vec<str> needs { blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {

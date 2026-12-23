@@ -21,6 +21,7 @@ test "the SQLite saver follows the journal contract" {
         defer std.r#test.TempDir.close_quiet(move tmp)
         provide { Open(tmp.join("saves/runs.db")?, .{}) } {
             blood_checkpoint.check_journal()?
+            blood_checkpoint.check_failures()?
         }
     }
 }

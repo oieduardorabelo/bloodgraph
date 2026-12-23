@@ -66,7 +66,7 @@ priv fn handle(t: blood_runner.Ticket<Step>, s: Chat) -> (Chat, blood_runner.Rep
 /// Short enough to type. An answer must name the question it is for, or a late one could approve the next mail.
 priv fn question_of(p: blood_runner.Pause) -> str { std.text.to_hex(std.hash.blake3(std.bytes.of_str(p.id)).to_vec().slice(0, 4)) }
 
-priv fn chat(command: Command, id: str, invocation: str) needs { blood_checkpoint.Checkpointer, blood_runner.Observer, Model, Mail, Screen } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Trouble } {
+priv fn chat(command: Command, id: str, invocation: str) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, Model, Mail, Screen } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Trouble } {
     let w = workflow()?
     let key = blood_checkpoint.Key { thread: id.clone() }
     let run = match command {

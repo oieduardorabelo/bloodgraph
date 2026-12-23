@@ -5,9 +5,10 @@ namespace blood_checkpoint.file
 //   head                  the latest record, or a tombstone with the last revision
 //   rev-<number>          an older record, copied here before the head replaces it
 //   task-<parent>-<hash>  one saved task result
+//   fail-<parent>-<hash>  the last failed try of a task
 // A file is one JSON line and then the payload bytes.
 
-priv const FORMAT: str = "blood_checkpoint.file.v2"
+priv const FORMAT: str = "blood_checkpoint.file.v3"
 priv const HEADER_BYTES: u64 = 65536
 
 @derive(Eq, std.Json)
@@ -15,7 +16,7 @@ priv struct Header {
     file: str,
     thread: str,
     scope: Vec<str>,
-    /// The highest revision ever issued for a head, or the parent revision of a task.
+    /// The highest revision ever issued for a head, or the parent revision of a task result or failure.
     revision: u64,
     entry: Entry,
     format: str = "",
@@ -28,6 +29,7 @@ priv enum Entry {
     Removed,
     Head { write_id: str, parent: Option<u64>, saved_ns: i64 },
     Task(str),
+    Failure(str),
 }
 
 priv struct Stored {
@@ -83,7 +85,7 @@ pub layer Open(root: str, options: blood_checkpoint.Options): blood_checkpoint.C
         // A key that was never used has no folder.
         if names.len() == 0 { return out }
         for name in names {
-            if task_parent(name) != Option.Some(parent.number) { continue }
+            if parent_in(name, TASK) != Option.Some(parent.number) { continue }
             // Another process may have joined and cleaned up.
             let .Some(result) = read_task(dir, name, key, parent, options.max_bytes)? else { continue }
             out.push(result)
@@ -101,10 +103,32 @@ pub layer Open(root: str, options: blood_checkpoint.Options): blood_checkpoint.C
         }
     }
 
+    fn note_failure(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision, task: str, attempt: str, reason: Option<str>) fails { blood_checkpoint.Error } {
+        let dir = prepare(root, key)?
+        std.sys.Fs.with_lock("$dir/lock", .Exclusive) { => note_in(dir, options.max_bytes, key, parent, task, attempt, reason)? } catch {
+            std.sys.IoError { .. } => fail blood_checkpoint.Error.Unavailable,
+            _ => ?
+        }
+    }
+
+    fn failures(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision) -> Vec<blood_checkpoint.Failure> fails { blood_checkpoint.Error } {
+        let dir = folder(root, key)
+        let out = Vec<blood_checkpoint.Failure>.new()
+        let names = names_in(dir)?
+        if names.len() == 0 { return out }
+        for name in names {
+            if parent_in(name, FAIL) != Option.Some(parent.number) { continue }
+            let .Some(failure) = read_failure(dir, name, key, parent, options.max_bytes)? else { continue }
+            out.push(failure)
+        }
+        flush(dir)?
+        out
+    }
+
     fn forget(key: blood_checkpoint.Key, before: blood_checkpoint.Revision) fails { blood_checkpoint.Error } {
         let dir = folder(root, key)
         let old = Vec<str>.new()
-        for name in tasks_in(dir)? { if task_parent(name) is .Some(parent) && parent < before.number { old.push(name.clone()) } }
+        for prefix in [TASK, FAIL] { for name in older_in(dir, prefix, before)? { old.push(name.clone()) } }
         if old.len() == 0 { return }
         // The join must be on disk before its results go away.
         flush(dir)?
@@ -199,11 +223,11 @@ priv fn read(path: str, key: blood_checkpoint.Key, max_bytes: u64) -> Option<Sto
     .Some(expect_key(s, key)?)
 }
 
-/// Without a head there are no older records and no task results. If there are, the head was lost, and a new one
+/// Without a head there are no older records, task results and failures. If there are, the head was lost, and a new one
 /// would repeat old revisions.
 priv fn read_any_head(dir: str, max_bytes: u64) -> Option<Stored> needs { std.sys.Fs } fails { blood_checkpoint.Error } {
     if read_any("$dir/head", max_bytes)? is .Some(s) { return .Some(s) }
-    if archived(dir, std.u64.MAX)?.len() + tasks_in(dir)?.len() == 0 { return .None }
+    if archived(dir, std.u64.MAX)?.len() + work_in(dir)?.len() == 0 { return .None }
     // Another process may have saved between the two reads.
     let .Some(s) = read_any("$dir/head", max_bytes)? else { fail blood_checkpoint.Error.Corrupt }
     .Some(s)
@@ -273,7 +297,7 @@ priv fn record_of(s: Stored) -> Option<blood_checkpoint.Record> fails { blood_ch
             revision: blood_checkpoint.Revision { number: s.header.revision }, parent: head_of(parent), write_id: write_id.clone(),
             saved_at: std.time.Timestamp { ns: saved_ns }, payload: payload_of(s),
         }),
-        .Task(_) => fail blood_checkpoint.Error.Corrupt,
+        .Task(_) | .Failure(_) => fail blood_checkpoint.Error.Corrupt,
     }
 }
 
@@ -378,12 +402,15 @@ priv fn prune_in(dir: str, max_bytes: u64, key: blood_checkpoint.Key, before: bl
     }
 }
 
-priv fn task_file(parent: u64, task: str) -> str { "task-$parent-${digest(std.bytes.of_str(task))}" }
+priv const TASK: str = "task"
+priv const FAIL: str = "fail"
+
+priv fn work_file(prefix: str, parent: u64, task: str) -> str { "$prefix-$parent-${digest(std.bytes.of_str(task))}" }
 
 /// `.None` for other files, such as staged writes.
-priv fn task_parent(name: str) -> Option<u64> {
+priv fn parent_in(name: str, prefix: str) -> Option<u64> {
     let parts = name.split("-")
-    if parts.len() != 3 || parts[0] != "task" || parts[2].len() != 64 { return .None }
+    if parts.len() != 3 || parts[0] != prefix || parts[2].len() != 64 { return .None }
     let parent = std.text.parse_u64(parts[1]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
     .Some(parent)
 }
@@ -396,24 +423,49 @@ priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { blood_checkp
     [e.name.clone() for e in entries]
 }
 
-priv fn tasks_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { blood_checkpoint.Error } {
-    [name.clone() for name in names_in(dir)? if task_parent(name).is_some()]
+priv fn work_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { blood_checkpoint.Error } {
+    [name.clone() for name in names_in(dir)? if parent_in(name, TASK).is_some() || parent_in(name, FAIL).is_some()]
+}
+
+priv fn older_in(dir: str, prefix: str, before: blood_checkpoint.Revision) -> Vec<str> needs { std.sys.Fs } fails { blood_checkpoint.Error } {
+    [name.clone() for name in names_in(dir)? if (parent_in(name, prefix) ?? std.u64.MAX) < before.number]
 }
 
 /// The content must fit the name, so a copied file cannot stand for another task.
 priv fn read_task(dir: str, name: str, key: blood_checkpoint.Key, parent: blood_checkpoint.Revision, max_bytes: u64) -> Option<blood_checkpoint.TaskResult> needs { std.sys.Fs } fails { blood_checkpoint.Error } {
     let .Some(s) = read("$dir/$name", key, max_bytes)? else { return .None }
     let .Task(task) = s.header.entry else { fail blood_checkpoint.Error.Corrupt }
-    if s.header.revision != parent.number || name != task_file(parent.number, task) { fail blood_checkpoint.Error.Corrupt }
+    if s.header.revision != parent.number || name != work_file(TASK, parent.number, task) { fail blood_checkpoint.Error.Corrupt }
     .Some(blood_checkpoint.TaskResult { task: task.clone(), payload: payload_of(s) })
 }
 
 priv fn record_in(dir: str, max_bytes: u64, key: blood_checkpoint.Key, parent: blood_checkpoint.Revision, task: str, payload: blood_checkpoint.Payload) -> blood_checkpoint.Payload needs { std.sys.Fs } fails { blood_checkpoint.Error } {
-    let name = task_file(parent.number, task)
+    let name = work_file(TASK, parent.number, task)
     if read_task(dir, name, key, parent, max_bytes)? is .Some(first) {
         flush(dir)?
         return first.payload.clone()
     }
     write("$dir/$name", key, parent.number, .Task(task.clone()), payload)?
     payload.clone()
+}
+
+priv fn read_failure(dir: str, name: str, key: blood_checkpoint.Key, parent: blood_checkpoint.Revision, max_bytes: u64) -> Option<blood_checkpoint.Failure> needs { std.sys.Fs } fails { blood_checkpoint.Error } {
+    let .Some(s) = read("$dir/$name", key, max_bytes)? else { return .None }
+    let .Failure(task) = s.header.entry else { fail blood_checkpoint.Error.Corrupt }
+    if s.header.revision != parent.number || name != work_file(FAIL, parent.number, task) { fail blood_checkpoint.Error.Corrupt }
+    .Some(blood_checkpoint.failure_of(payload_of(s), task)?)
+}
+
+priv fn note_in(dir: str, max_bytes: u64, key: blood_checkpoint.Key, parent: blood_checkpoint.Revision, task: str, attempt: str, reason: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { blood_checkpoint.Error } {
+    let name = work_file(FAIL, parent.number, task)
+    let last = read_failure(dir, name, key, parent, max_bytes)?
+    let .Some(failure) = blood_checkpoint.next_failure(last, task, attempt, reason, std.sys.Clock.wall()) else {
+        flush(dir)?
+        return
+    }
+    let payload = failure.to_payload()
+    if payload.bytes.len() > max_bytes { fail blood_checkpoint.Error.PayloadTooLarge }
+    write("$dir/$name", key, parent.number, .Failure(task.clone()), payload)?
+    let old = older_in(dir, FAIL, parent)?
+    if old.len() > 0 { delete_files(dir, old)? }
 }

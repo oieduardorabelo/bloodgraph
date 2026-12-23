@@ -65,7 +65,7 @@ test "a saved result of an unknown task is refused" {
 }
 
 /// `outer` waits for `middle`, which waits for the desk.
-priv fn relay(middle: Workflow<Solo>, desk: Workflow<Desk>, t: Ticket<Solo>, s: Trip, o: Office) -> (Trip, Reply) needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+priv fn relay(middle: Workflow<Solo>, desk: Workflow<Desk>, t: Ticket<Solo>, s: Trip, o: Office) -> (Trip, Reply) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
     let r = middle.enter<Solo, Solo, Trip>(t, "middle", Trip { stops: [] }) { _ => true }?
     match drive_solo(middle, desk, mut r, o, .None)? {
         .Waiting(pauses) => (s.clone(), .Wait(pauses.clone())),

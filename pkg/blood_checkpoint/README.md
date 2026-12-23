@@ -5,7 +5,7 @@ The contract between a workflow and its saver. `caps: []`.
 | Service | Holds |
 |---|---|
 | `Checkpointer` | The latest state per key, its save time, and the list of threads |
-| `TaskJournal` | Results of parallel tasks that wait for their join |
+| `TaskJournal` | Results of parallel tasks that wait for their join, and failed tries |
 | `History` | Old revisions, with `Retention.All` |
 
 - Layers for tests: `Checkpointer.Memory`, `History.Memory`, `TaskJournal.Memory`, and `Disabled` and `Faulty` layers.

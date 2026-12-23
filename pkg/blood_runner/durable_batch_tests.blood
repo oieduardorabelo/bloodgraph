@@ -308,7 +308,7 @@ priv fn both(limit: u64) -> Workflow<Look> fails { blood_graph.Error } {
 }
 
 /// Also checks the steps that each ticket has left.
-priv fn drive_both(w: Workflow<Look>, mut r: Run<Counter>) -> Status needs { blood_checkpoint.Checkpointer, Observer, std.test.Asserts } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+priv fn drive_both(w: Workflow<Look>, mut r: Run<Counter>) -> Status needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer, std.test.Asserts } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
     w.run<Look, Counter, std.tasks.NoError>(mut r) { t, s =>
         assert t.steps_left == w.limit - 3
         (s, .Next(.Plain))

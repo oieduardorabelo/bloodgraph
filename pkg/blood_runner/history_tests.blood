@@ -2,7 +2,7 @@ namespace blood_runner
 
 test "a fork continues from an old revision and leaves its source alone" {
     let w = counter(20)?
-    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let calls: u64 = 0
         let r = w.start(thread("source"), "a", Counter { target: 3 })
         assert drive(w, mut r, mut calls)? == Status.Finished
@@ -34,7 +34,7 @@ test "a fork continues from an old revision and leaves its source alone" {
 test "an answer fits the fork or its source, never both" {
     let w = payment()?
     let sends: u64 = 0
-    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         paused(w, mut sends)?
         let r = open_payment(w, "b")?
         let head = blood_checkpoint.History.list(thread("pay"), .None, 1)?[0]
@@ -56,7 +56,7 @@ test "an answer fits the fork or its source, never both" {
 
 test "a missing or inconsistent revision is refused" {
     let w = counter(8)?
-    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let calls: u64 = 0
         let r = w.start(thread("t"), "a", Counter { target: 1 })
         let _ = drive(w, mut r, mut calls)?
@@ -124,7 +124,7 @@ priv fn before_node(w: Workflow<Count>, key: blood_checkpoint.Key, node: str, pa
 
 test "recipe: find the save before a node, look at it and run again from there" {
     let w = counter(20)?
-    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let calls: u64 = 0
         let r = w.start(thread("source"), "a", Counter { target: 3 })
         assert drive(w, mut r, mut calls)? == Status.Finished
@@ -145,7 +145,7 @@ test "recipe: find the save before a node, look at it and run again from there" 
 test "a fork from the newest save before a question can already hold the answer" {
     let w = payment()?
     let sends: u64 = 0
-    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         paused(w, mut sends)?
         let r = open_payment(w, "b")?
         assert refusal(mut r, waiting(r)?) is .None && drive_payment(w, mut r, true, mut sends)? == Status.Finished

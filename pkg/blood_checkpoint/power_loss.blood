@@ -1,7 +1,7 @@
 namespace blood_checkpoint
 
 @derive(Eq)
-priv enum Step { Commit(str), Record(str), Forget(u64), Prune(u64), Remove(u64) }
+priv enum Step { Commit(str), Record(str), Fail(str), Forget(u64), Prune(u64), Remove(u64) }
 
 /// `head` is 0 when nothing is saved.
 @derive(Eq)
@@ -10,6 +10,7 @@ priv struct State {
     text: str = "",
     history: Vec<u64> = [],
     tasks: Vec<str> = [],
+    failures: Vec<str> = [],
 }
 
 @derive(Copy, Eq)
@@ -22,6 +23,7 @@ priv fn steps_of(script: PowerScript, retention: Retention) -> Vec<(Step, State)
             (.Commit("one"), State { head: 1, text: "one", history: [1] }),
             (.Record("a"), State { head: 1, text: "one", history: [1], tasks: ["a=a"] }),
             (.Record("b"), State { head: 1, text: "one", history: [1], tasks: ["a=a", "b=b"] }),
+            (.Fail("c"), State { head: 1, text: "one", history: [1], tasks: ["a=a", "b=b"], failures: ["c=1 -"] }),
             (.Commit("two"), State { head: 2, text: "two", history: [2, 1] }),
             (.Forget(2), State { head: 2, text: "two", history: [2, 1] }),
         ],
@@ -30,6 +32,7 @@ priv fn steps_of(script: PowerScript, retention: Retention) -> Vec<(Step, State)
             (.Commit("two"), State { head: 2, text: "two", history: [2, 1] }),
             (.Prune(2), State { head: 2, text: "two", history: [2] }),
             (.Record("a"), State { head: 2, text: "two", history: [2], tasks: ["a=a"] }),
+            (.Fail("b"), State { head: 2, text: "two", history: [2], tasks: ["a=a"], failures: ["b=1 -"] }),
             (.Remove(2), State {}),
             (.Commit("three"), State { head: 3, text: "three", history: [3] }),
         ],
@@ -64,8 +67,10 @@ priv fn history_of(retention: Retention) -> Vec<u64> needs { History } fails { E
 }
 
 /// Results for the parent `head`. After `Remove` those of revision 2 must be gone.
+priv fn step_of(head: u64) -> Revision { Revision { number: if head == 0 { 2 } else { head } } }
+
 priv fn tasks_of(head: u64) -> Vec<str> needs { TaskJournal } fails { Error } {
-    results(key("power"), Revision { number: if head == 0 { 2 } else { head } }) catch { std.Malformed { .. } => fail Error.Corrupt, _ => ? }
+    results(key("power"), step_of(head)) catch { std.Malformed { .. } => fail Error.Corrupt, _ => ? }
 }
 
 priv fn head_of() -> (u64, str) needs { Checkpointer } fails { Error } {
@@ -76,13 +81,13 @@ priv fn head_of() -> (u64, str) needs { Checkpointer } fails { Error } {
 
 priv fn observe(retention: Retention) -> State needs { Checkpointer, TaskJournal, History } fails { Error } {
     let (head, text) = head_of()?
-    State { head, text, history: history_of(retention)?, tasks: tasks_of(head)? }
+    State { head, text, history: history_of(retention)?, tasks: tasks_of(head)?, failures: failed(key("power"), step_of(head))? }
 }
 
 @derive(Copy)
-priv enum Look { Latest, Keys, Threads, Tasks, List, ReadNew, ReadOld }
+priv enum Look { Latest, Keys, Threads, Tasks, Failures, List, ReadNew, ReadOld }
 
-priv const LOOKS: Vec<Look> = [.Latest, .Keys, .Threads, .Tasks, .List, .ReadNew, .ReadOld]
+priv const LOOKS: Vec<Look> = [.Latest, .Keys, .Threads, .Tasks, .Failures, .List, .ReadNew, .ReadOld]
 
 /// One kind of read alone, because the flush of one read would hide a missing flush in another.
 priv fn look(at: Look, retention: Retention, head: u64) -> str needs { Checkpointer, TaskJournal, History } fails { Error } {
@@ -94,6 +99,7 @@ priv fn look(at: Look, retention: Retention, head: u64) -> str needs { Checkpoin
         .Keys => "${Checkpointer.keys("power")?.len()}",
         .Threads => std.json.encode(thread_times()?),
         .Tasks => std.json.encode(tasks_of(head)?),
+        .Failures => std.json.encode(failed(key("power"), step_of(head))?),
         .List => if retention == .All { "${History.list(key("power"), .None, 10)?.len()}" } else { "" },
         .ReadNew => if retention == .All { "${readable(head + 1)?}" } else { "" },
         // The one that `Prune` drops.
@@ -107,6 +113,7 @@ priv fn perform(step: Step, before: State) needs { Checkpointer, TaskJournal, Hi
     match step {
         .Commit(text) => { let _ = Checkpointer.commit(k, if before.head == 0 { Head.Missing } else { Head.At(head) }, text, payload(text))? }
         .Record(task) => { let _ = TaskJournal.record(k, head, task, payload(task))? }
+        .Fail(task) => TaskJournal.note_failure(k, head, task, "try 1", .None)?,
         .Forget(number) => TaskJournal.forget(k, Revision { number })?,
         .Prune(number) => History.prune(k, Revision { number })?,
         .Remove(number) => Checkpointer.remove(k, Revision { number })?,
@@ -126,6 +133,7 @@ priv fn confirmed(steps: Vec<(Step, State)>) -> u64 needs { Checkpointer, TaskJo
 priv fn half_removed(seen: State, old: State) -> bool {
     for r in seen.history { if !old.history.contains(r) { return false } }
     for t in seen.tasks { if !old.tasks.contains(t) { return false } }
+    for f in seen.failures { if !old.failures.contains(f) { return false } }
     seen.head == old.head && seen.text == old.text && (old.history.len() == 0 || seen.history.contains(old.head))
 }
 

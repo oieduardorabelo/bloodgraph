@@ -101,6 +101,15 @@ priv layer Storm(percent: u64): blood_checkpoint.Checkpointer, blood_checkpoint.
         if chance(percent) { fail blood_checkpoint.Error.CommitUnknown }
         stands
     }
+    fn note_failure(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision, task: str, attempt: str, reason: Option<str>) fails { blood_checkpoint.Error } {
+        if chance(percent) { fail blood_checkpoint.Error.Unavailable }
+        blood_checkpoint.TaskJournal.note_failure(key, parent, task, attempt, reason)?
+        if chance(percent) { fail blood_checkpoint.Error.CommitUnknown }
+    }
+    fn failures(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision) -> Vec<blood_checkpoint.Failure> fails { blood_checkpoint.Error } {
+        if chance(percent) { fail blood_checkpoint.Error.Unavailable }
+        blood_checkpoint.TaskJournal.failures(key, parent)?
+    }
     fn forget(key: blood_checkpoint.Key, before: blood_checkpoint.Revision) fails { blood_checkpoint.Error } {
         if chance(percent) { fail blood_checkpoint.Error.Unavailable }
         blood_checkpoint.TaskJournal.forget(key, before)?
@@ -188,7 +197,7 @@ priv fn work_on(key: str, what: str, risk: u64) needs { World, Dice } fails { Bo
 /// Some children keep their value from visit to visit.
 priv fn remembers(spot: Spot) -> bool { spot.role == .Main && spot.seg % 2 == 1 }
 
-priv fn raise_kid(kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Spot>, asks: bool, what: str, answers: Vec<blood_runner.Pause>, risk: u64) -> KidEnd needs { blood_checkpoint.Checkpointer, blood_runner.Observer, World, Dice } fails { Boom } {
+priv fn raise_kid(kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Spot>, asks: bool, what: str, answers: Vec<blood_runner.Pause>, risk: u64) -> KidEnd needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { Boom } {
     try {
         let r = if remembers(t.tag) {
             kid.enter_again<Spot, KidPart, KidTale>(t, "m${t.tag.seg}", KidTale { asks }, { mut k =>
@@ -241,7 +250,7 @@ priv fn answer_data(w: blood_runner.Workflow<Spot>, name: str) needs { blood_che
     }
 }
 
-priv fn act(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Spot>, s: Tale, answers: Vec<blood_runner.Pause>, risk: u64) -> (Tale, blood_runner.Reply) needs { blood_checkpoint.Checkpointer, blood_runner.Observer, World, Dice } fails { Boom } {
+priv fn act(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Spot>, s: Tale, answers: Vec<blood_runner.Pause>, risk: u64) -> (Tale, blood_runner.Reply) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { Boom } {
     let i = t.tag.seg
     let next = s.clone()
     let what = "${t.node} ${mark(s, i)}"
@@ -335,7 +344,7 @@ priv fn check_view(w: blood_runner.Workflow<Spot>, name: str, asked: Vec<blood_r
         let open = false
         for t in tasks {
             match t.state {
-                .Open => { open = true }
+                .Open | .Failed { .. } => { open = true }
                 .Saved => (),
                 .Waiting(list) => { for q in list { seen.push(q.pause.clone()) } }
             }

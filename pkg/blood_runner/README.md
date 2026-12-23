@@ -13,10 +13,11 @@ Runs the handlers of a [`blood_graph`](../blood_graph/) and saves every step wit
 | Child graph that remembers earlier visits | `Workflow.enter_again` |
 | Next turn of a finished run | `Workflow.again` |
 | See where a run is, without running it | `Workflow.look` |
-| See which tasks are saved and which wait for an answer | `Snapshot.tasks` |
+| See which tasks are saved and which wait or failed | `Snapshot.tasks` |
+| Say why a task fails | `Ticket.explain` |
 | Old states and forks | `Workflow.recall`, `Workflow.fork` |
 | Move a run to a new version | `Workflow.migrate` |
-| No saves | `Workflow.start_ephemeral`, `Workflow.run_ephemeral` |
+| No saves | `Workflow.start_ephemeral`, `Workflow.run_ephemeral`, `Batch.settle_ephemeral` |
 | Watch steps | a layer for `Observer`, or `Observer.Silent` |
 
 After a crash between an effect and its save, a handler runs again with the same `Ticket.key`. Send this key to external

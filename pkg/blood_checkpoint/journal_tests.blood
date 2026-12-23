@@ -1,8 +1,9 @@
 namespace blood_checkpoint
 
 test "the memory journal follows the journal contract" {
-    provide { TaskJournal.Memory } { check_journal()? }
-    provide { std.tasks.PoolTasks, TaskJournal.Memory } { check_journal_race()? }
+    provide { std.sys.Clock.Fixed, TaskJournal.Memory } { check_journal()? }
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, TaskJournal.Memory } { check_journal_race()? }
+    provide { std.sys.Clock.Test, TaskJournal.Memory } { check_failures()? }
 }
 
 test "a disabled journal rejects every operation" {
@@ -17,17 +18,25 @@ test "a disabled journal rejects every operation" {
             TaskJournal.forget(key("t"), parent)?
             false
         } catch { e => e == Error.Disabled }
-        assert read && forgot
+        let noted = try {
+            TaskJournal.note_failure(key("t"), parent, "a", "try 1", .None)?
+            false
+        } catch { e => e == Error.Disabled }
+        let listed = try {
+            let _ = TaskJournal.failures(key("t"), parent)?
+            false
+        } catch { e => e == Error.Disabled }
+        assert read && forgot && noted && listed
     }
 }
 
 test "a journal fault happens before or after the write" {
     let parent = Revision { number: 1 }
-    provide { TaskJournal.Memory, TaskJournal.Faulty(.BeforeCommit, 1) } {
+    provide { std.sys.Clock.Fixed, TaskJournal.Memory, TaskJournal.Faulty(.BeforeCommit, 1) } {
         assert recorded(key("t"), parent, "a", "x") == Option.Some(Error.Unavailable)
         assert results(key("t"), parent)?.len() == 0 && recorded(key("t"), parent, "a", "x") is .None
     }
-    provide { TaskJournal.Memory, TaskJournal.Faulty(.LostAcknowledgement, 1) } {
+    provide { std.sys.Clock.Fixed, TaskJournal.Memory, TaskJournal.Faulty(.LostAcknowledgement, 1) } {
         assert recorded(key("t"), parent, "a", "x") == Option.Some(Error.CommitUnknown)
         assert results(key("t"), parent)? == ["a=x"] && recorded(key("t"), parent, "a", "x") is .None
     }

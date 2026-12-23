@@ -5,13 +5,55 @@ pub struct TaskResult {
     pub payload: Payload,
 }
 
-/// Results of parallel tasks that wait for their join. `parent` is the revision they all started from.
+/// The last failed try of a task. `count` is how many tries failed. It can be too low when a process was killed, and too
+/// high when two processes work on one run.
+@derive(Eq, std.Json)
+pub struct Failure {
+    pub task: str,
+    pub count: u64,
+    pub at_ns: i64,
+    pub reason: Option<str>,
+    /// Names the try, so a repeat does not count twice.
+    pub attempt: str,
+}
+
+/// For savers: what to store when this try failed. `.None` when `last` already says it.
+pub fn next_failure(last: Option<Failure>, task: str, attempt: str, reason: Option<str>, at: std.time.Timestamp) -> Option<Failure> {
+    let count: u64 = 1
+    if last is .Some(f) {
+        if f.attempt == attempt {
+            if reason is .None || reason == f.reason { return .None }
+            return .Some(Failure { reason: reason.clone(), ..f.clone() })
+        }
+        count = f.count + 1
+    }
+    .Some(Failure { task: task.clone(), count, at_ns: at.ns, reason: reason.clone(), attempt: attempt.clone() })
+}
+
+priv const FAILURE: str = "blood_checkpoint.failure.v1"
+
+/// For savers: the bytes of a failure.
+pub fn Failure.to_payload(f: Failure) -> Payload { Payload { format: FAILURE.clone(), bytes: std.bytes.of_str(std.json.encode(f)) } }
+
+/// For savers. `task` is the name under which it was stored.
+pub fn failure_of(payload: Payload, task: str) -> Failure fails { Error } {
+    if payload.format != FAILURE { fail Error.Incompatible }
+    let f = std.json.decode_bytes<Failure>(payload.bytes) catch { std.json.Bad { .. } => fail Error.Corrupt }
+    if f.task != task { fail Error.Corrupt }
+    f
+}
+
+/// Results of parallel tasks that wait for their join, and failed tries. `parent` is the revision they all started from.
 pub shareable service TaskJournal {
     /// In no fixed order.
     fn completed(key: Key, parent: Revision) -> Vec<TaskResult> fails { Error };
     /// The first result of a task wins. Returns the one that stands.
     fn record(key: Key, parent: Revision, task: str, payload: Payload) -> Payload fails { Error };
-    /// Drop the results of parents older than this one. Repeat it after a failure. A power loss can bring them back,
+    /// Count a failed try once per `attempt`. A repeat can only add a reason. Drops the failures of older parents.
+    fn note_failure(key: Key, parent: Revision, task: str, attempt: str, reason: Option<str>) fails { Error };
+    /// One per task that failed, in no fixed order. A task with a result can still have one.
+    fn failures(key: Key, parent: Revision) -> Vec<Failure> fails { Error };
+    /// Drop the results and failures of parents older than this one. Repeat it after a failure. A power loss can bring them back,
     /// which is harmless: a key never returns to an older parent.
     fn forget(key: Key, before: Revision) fails { Error };
 }
@@ -19,6 +61,8 @@ pub shareable service TaskJournal {
 pub layer TaskJournal.Disabled: TaskJournal {
     fn completed(key: Key, parent: Revision) -> Vec<TaskResult> fails { Error } { fail Error.Disabled }
     fn record(key: Key, parent: Revision, task: str, payload: Payload) -> Payload fails { Error } { fail Error.Disabled }
+    fn note_failure(key: Key, parent: Revision, task: str, attempt: str, reason: Option<str>) fails { Error } { fail Error.Disabled }
+    fn failures(key: Key, parent: Revision) -> Vec<Failure> fails { Error } { fail Error.Disabled }
     fn forget(key: Key, before: Revision) fails { Error } { fail Error.Disabled }
 }
 
@@ -28,9 +72,16 @@ priv struct Entry {
     result: TaskResult,
 }
 
+priv struct Noted {
+    key: Key,
+    parent: Revision,
+    failure: Failure,
+}
+
 /// Lives as long as its `provide` block. Safe to share between tasks.
-pub layer TaskJournal.Memory: TaskJournal {
+pub layer TaskJournal.Memory: TaskJournal needs { std.sys.Clock } {
     let entries: std.sync.Shared<std.sync.Mutex<Vec<Entry>>> = std.sync.Shared.new_mutex<Vec<Entry>>([])
+    let noted: std.sync.Shared<std.sync.Mutex<Vec<Noted>>> = std.sync.Shared.new_mutex<Vec<Noted>>([])
 
     fn completed(key: Key, parent: Revision) -> Vec<TaskResult> fails { Error } {
         std.sync.Shared.with_mutex(entries, |mut all: Vec<Entry>| -> Vec<TaskResult> {
@@ -44,7 +95,19 @@ pub layer TaskJournal.Memory: TaskJournal {
         std.sync.Shared.with_mutex(entries) { mut all => record_in(mut all, key, parent, task, payload) }
     }
 
+    fn note_failure(key: Key, parent: Revision, task: str, attempt: str, reason: Option<str>) fails { Error } {
+        let now = std.sys.Clock.wall()
+        std.sync.Shared.with_mutex(noted) { mut all => note_in(mut all, key, parent, task, attempt, reason, now) }
+    }
+
+    fn failures(key: Key, parent: Revision) -> Vec<Failure> fails { Error } {
+        std.sync.Shared.with_mutex(noted, |mut all: Vec<Noted>| -> Vec<Failure> {
+            [n.failure.clone() for n in all if n.key == key && n.parent == parent]
+        })
+    }
+
     fn forget(key: Key, before: Revision) fails { Error } {
+        std.sync.Shared.with_mutex(noted) { mut all => drop_noted(mut all, key, before) }
         std.sync.Shared.with_mutex(entries, |mut all: Vec<Entry>| -> () {
             let kept = Vec<Entry>.new()
             for e in all { if e.key != key || e.parent.number >= before.number { kept.push(e.clone()) } }
@@ -59,6 +122,22 @@ priv fn record_in(mut all: Vec<Entry>, key: Key, parent: Revision, task: str, pa
     }
     all.push(Entry { key: key.clone(), parent, result: TaskResult { task: task.clone(), payload: payload.clone() } })
     payload.clone()
+}
+
+priv fn drop_noted(mut all: Vec<Noted>, key: Key, before: Revision) {
+    all = [n.clone() for n in all if n.key != key || n.parent.number >= before.number]
+}
+
+priv fn note_in(mut all: Vec<Noted>, key: Key, parent: Revision, task: str, attempt: str, reason: Option<str>, now: std.time.Timestamp) {
+    drop_noted(mut all, key, parent)
+    let last = Option<Failure>.None
+    let others = Vec<Noted>.new()
+    for n in all {
+        if n.key == key && n.parent == parent && n.failure.task == task { last = .Some(n.failure.clone()) } else { others.push(n.clone()) }
+    }
+    let .Some(failure) = next_failure(last, task, attempt, reason, now) else { return }
+    others.push(Noted { key: key.clone(), parent, failure })
+    all = others
 }
 
 /// Record number `at`, counted from 1, hits the fault once.
@@ -82,5 +161,7 @@ pub layer TaskJournal.Faulty(fault: Fault, at: u64): TaskJournal needs { TaskJou
         }
     }
 
+    fn note_failure(key: Key, parent: Revision, task: str, attempt: str, reason: Option<str>) fails { Error } { TaskJournal.note_failure(key, parent, task, attempt, reason)? }
+    fn failures(key: Key, parent: Revision) -> Vec<Failure> fails { Error } { TaskJournal.failures(key, parent)? }
     fn forget(key: Key, before: Revision) fails { Error } { TaskJournal.forget(key, before)? }
 }

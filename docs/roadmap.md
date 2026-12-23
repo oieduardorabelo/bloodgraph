@@ -31,7 +31,7 @@ December 2026.
 - [x] Delete child runs of finished steps
 - [x] A new turn on a finished thread
 - [x] A run continues when the graph changes ahead of it, and `migrate` for all other changes
-- [ ] **M** Save why a task or run failed. Today a failed task looks like one that still runs.
+- [x] Failed tries of a task: count, time, and a reason when the app gives one
 - [ ] **L** A saver for several machines: Postgres first, then Redis. MongoDB when somebody needs it.
 
 ## Failures
@@ -109,7 +109,7 @@ Only [examples/agent](../examples/agent/) exists, with a fake model.
 
 ## Order
 
-1. **Core:** saved errors, longer and mixed parallel branches.
+1. **Core:** longer and mixed parallel branches.
 2. **Node policies and tracing:** retry, timeouts, recovery, the OpenTelemetry layer.
 3. **`Store` and `Cache`**, with memory and SQLite.
 4. **Agents:** messages, one model provider, tools, the agent loop. Then the real app.

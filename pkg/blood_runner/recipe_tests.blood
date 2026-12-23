@@ -120,7 +120,7 @@ test "attempts are counted over restarts, so a step that kills the process ends"
         ([.Crash, .Crash, .Crash], 4, Order { attempts: 3, reason: "gave up", refunded: true }),
     ]
     for (plan, processes, expected) in cases {
-        provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, Tries.Memory, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, Tries.Memory, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
             let keys = Vec<str>.new()
             let refunds = Vec<str>.new()
             let started: u64 = 0
@@ -219,7 +219,7 @@ test "a worker that gives up is a result, so the others count and the join decid
 }
 
 /// A signal handler can set the flag from another thread.
-priv fn drive_until(w: Workflow<Count>, mut r: Run<Counter>, stop: std.sync.Atomic<bool>, mut calls: u64) -> Status needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+priv fn drive_until(w: Workflow<Count>, mut r: Run<Counter>, stop: std.sync.Atomic<bool>, mut calls: u64) -> Status needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
     w.run<Count, Counter, std.tasks.NoError>(mut r) { t, s =>
         if stop.load(.Acquire) { return (Counter { value: 99, ..s }, .Stop) }
         calls += 1
@@ -230,7 +230,7 @@ priv fn drive_until(w: Workflow<Count>, mut r: Run<Counter>, stop: std.sync.Atom
 
 test "a graceful stop finishes the current step and another process continues" {
     let w = counter(8)?
-    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Recording } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Recording } {
         let stop = std.sync.Atomic.new(false)
         let calls: u64 = 0
         let r = w.start(thread("t"), "a", Counter { target: 2 })
@@ -289,7 +289,7 @@ priv fn author() -> Workflow<Author> fails { blood_graph.Error } {
 }
 
 /// Stops after `words` words, like a lost connection. Fail then, and never return half a text.
-priv fn dictate(w: Workflow<Author>, mut r: Run<Draft>, words: u64) -> bool needs { blood_checkpoint.Checkpointer, Observer, Preview } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+priv fn dictate(w: Workflow<Author>, mut r: Run<Draft>, words: u64) -> bool needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer, Preview } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
     try {
         let _ = w.run<Author, Draft, Cut>(mut r) { t, _ =>
             let attempt = Preview.begin()
@@ -330,7 +330,7 @@ priv fn screen(chunks: Vec<Chunk>, key: str) -> (str, bool) {
 }
 
 /// The first process stops after two words and the second one finishes.
-priv fn stream(channel: std.sync.Channel<Chunk>) -> str needs { blood_checkpoint.Checkpointer, Observer, std.test.Asserts } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+priv fn stream(channel: std.sync.Channel<Chunk>) -> str needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer, std.test.Asserts } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
     let w = author()?
     let first = channel.sink()
     defer std.sync.Sink.release(move first)
@@ -348,7 +348,7 @@ priv fn stream(channel: std.sync.Channel<Chunk>) -> str needs { blood_checkpoint
 }
 
 test "streamed text is a preview, and a new attempt replaces the old one" {
-    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let channel = std.sync.Channel.new<Chunk>(16)
         let saved = stream(channel) ?? "failed"
         let chunks = std.sync.Channel.into_vec(move channel)
@@ -361,7 +361,7 @@ test "streamed text is a preview, and a new attempt replaces the old one" {
 }
 
 test "a full screen loses chunks and does not change the run" {
-    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let channel = std.sync.Channel.new<Chunk>(1)
         let saved = stream(channel) ?? "failed"
         let chunks = std.sync.Channel.into_vec(move channel)
@@ -389,7 +389,7 @@ priv fn newest(w: Workflow<Count>, key: blood_checkpoint.Key, ticks: std.sync.Ch
 test "a screen follows the saved state, and a slow one still gets the last" {
     let w = counter(20)?
     for slow in [false, true] {
-        provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory } {
+        provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory } {
             let ticks = std.sync.Channel.new<()>(1)
             defer std.sync.Channel.release(move ticks)
             let sink = ticks.sink()
@@ -435,7 +435,7 @@ priv layer Combined(sink: std.sync.Sink<Feed>): Observer, Preview {
 
 test "recipe: one stream with events and text, and the state after each save" {
     let w = author()?
-    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory } {
         let channel = std.sync.Channel.new<Feed>(32)
         let sink = channel.sink()
         defer std.sync.Sink.release(move sink)

@@ -8,7 +8,7 @@ priv fn seen(w: Workflow<Step>) -> (Next, blood_checkpoint.Revision) needs { blo
 test "look names the pause, the next node and the end, and changes nothing" {
     let w = payment()?
     let sends: u64 = 0
-    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         paused(w, mut sends)?
         let r = open_payment(w, "b")?
         let (next, revision) = seen(w)?
@@ -29,7 +29,7 @@ test "look names the pause, the next node and the end, and changes nothing" {
 
 test "look names all tasks of a parallel step" {
     let w = survey(5, .Single)?
-    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start(thread("s"), "a", Survey {})
         assert saved(w, mut r)? == Status.Tasks
         assert w.look<Region, Survey>(thread("s")) { _ => true }?.next == Next.Tasks(["north", "south", "west"])
@@ -38,7 +38,7 @@ test "look names all tasks of a parallel step" {
 
 test "look tells a run without steps from a finished one" {
     let w = counter(3)?
-    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let calls: u64 = 0
         let r = w.start(thread("t"), "a", Counter { target: 9 })
         let stopped: Option<Status> = try drive(w, mut r, mut calls)
@@ -61,7 +61,7 @@ priv fn look_fails(w: Workflow<Count>, consistent: bool, expected: blood_checkpo
 
 test "look refuses a missing, foreign or inconsistent run" {
     let w = counter(8)?
-    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let missing = try {
             let _ = w.look<Count, Counter>(thread("t")) { _ => true }?
             false

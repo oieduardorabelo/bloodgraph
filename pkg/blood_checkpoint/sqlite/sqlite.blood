@@ -1,12 +1,13 @@
 namespace blood_checkpoint.sqlite
 
-/// The letters `BG` and the version 3. A small number could belong to another program.
-priv const VERSION: i64 = 0x42470003
+/// The letters `BG` and the version 4. A small number could belong to another program.
+priv const VERSION: i64 = 0x42470004
 
 priv const TABLES: str = r#"
 CREATE TABLE records(thread TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL, parent INTEGER, write_id TEXT NOT NULL, saved_ns INTEGER NOT NULL, format TEXT NOT NULL, body BLOB NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope, revision));
 CREATE TABLE issued(thread TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL, state TEXT NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope));
 CREATE TABLE tasks(thread TEXT NOT NULL, scope TEXT NOT NULL, parent INTEGER NOT NULL, task TEXT NOT NULL, format TEXT NOT NULL, body BLOB NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope, parent, task));
+CREATE TABLE failures(thread TEXT NOT NULL, scope TEXT NOT NULL, parent INTEGER NOT NULL, task TEXT NOT NULL, format TEXT NOT NULL, body BLOB NOT NULL, sum TEXT NOT NULL, PRIMARY KEY(thread, scope, parent, task));
 "#
 
 @derive(Copy, Eq)
@@ -50,10 +51,18 @@ pub layer Open(path: str, options: blood_checkpoint.Options): blood_checkpoint.C
         change<blood_checkpoint.Payload>(path) { mut db => try record_in(mut db, options.max_bytes, key, parent, task, payload) }?
     }
 
+    fn note_failure(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision, task: str, attempt: str, reason: Option<str>) fails { blood_checkpoint.Error } {
+        change<()>(path) { mut db => try note_in(mut db, options.max_bytes, key, parent, task, attempt, reason) }?
+    }
+
+    fn failures(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision) -> Vec<blood_checkpoint.Failure> fails { blood_checkpoint.Error } {
+        settled<Vec<blood_checkpoint.Failure>>(path, []) { mut db => try failures_in(mut db, options.max_bytes, key, parent) }?
+    }
+
     fn forget(key: blood_checkpoint.Key, before: blood_checkpoint.Revision) fails { blood_checkpoint.Error } {
         // Most calls find nothing, so skip the write lock and the flush.
-        let old = inspect<bool>(path, false) { mut db => try has_tasks(mut db, key, before) }?
-        if old { change<()>(path) { mut db => try drop_tasks(mut db, key, before) }? }
+        let old = inspect<bool>(path, false) { mut db => try has_work(mut db, key, before) }?
+        if old { change<()>(path) { mut db => try drop_work(mut db, key, before) }? }
     }
 
     fn read(key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Option<blood_checkpoint.Record> fails { blood_checkpoint.Error } {
@@ -341,6 +350,7 @@ priv fn remove_in(mut db: bsqlite.Database, max_bytes: u64, key: blood_checkpoin
     issue(mut db, key, expected.number, REMOVED)?
     run(mut db, "DELETE FROM records WHERE thread = ? AND scope = ?", place(key))?
     run(mut db, "DELETE FROM tasks WHERE thread = ? AND scope = ?", place(key))?
+    run(mut db, "DELETE FROM failures WHERE thread = ? AND scope = ?", place(key))?
 }
 
 priv fn keys_in(mut db: bsqlite.Database, thread: str) -> Vec<blood_checkpoint.Key> needs { std.sys.Fs } fails { Trouble } {
@@ -380,12 +390,49 @@ priv fn completed_in(mut db: bsqlite.Database, max_bytes: u64, key: blood_checkp
     out
 }
 
-priv fn has_tasks(mut db: bsqlite.Database, key: blood_checkpoint.Key, before: blood_checkpoint.Revision) -> bool needs { std.sys.Fs } fails { Trouble } {
-    rows(mut db, "SELECT parent FROM tasks WHERE thread = ? AND scope = ? AND parent < ? LIMIT 1", at(key, before))?.len() > 0
+priv fn has_work(mut db: bsqlite.Database, key: blood_checkpoint.Key, before: blood_checkpoint.Revision) -> bool needs { std.sys.Fs } fails { Trouble } {
+    let params = at(key, before)
+    for p in at(key, before) { params.push(p.clone()) }
+    rows(mut db, "SELECT parent FROM tasks WHERE thread = ? AND scope = ? AND parent < ? UNION ALL SELECT parent FROM failures WHERE thread = ? AND scope = ? AND parent < ? LIMIT 1", params)?.len() > 0
 }
 
-priv fn drop_tasks(mut db: bsqlite.Database, key: blood_checkpoint.Key, before: blood_checkpoint.Revision) needs { std.sys.Fs } fails { Trouble } {
+priv fn drop_work(mut db: bsqlite.Database, key: blood_checkpoint.Key, before: blood_checkpoint.Revision) needs { std.sys.Fs } fails { Trouble } {
     run(mut db, "DELETE FROM tasks WHERE thread = ? AND scope = ? AND parent < ?", at(key, before))?
+    drop_failures(mut db, key, before)?
+}
+
+priv fn drop_failures(mut db: bsqlite.Database, key: blood_checkpoint.Key, before: blood_checkpoint.Revision) needs { std.sys.Fs } fails { Trouble } {
+    run(mut db, "DELETE FROM failures WHERE thread = ? AND scope = ? AND parent < ?", at(key, before))?
+}
+
+/// A task result has the same facts, so the name of the table is part of them.
+priv fn failure_facts(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision, task: str) -> Vec<str> {
+    let facts = task_facts(key, parent, task)
+    facts.push("failures")
+    facts
+}
+
+priv fn failures_in(mut db: bsqlite.Database, max_bytes: u64, key: blood_checkpoint.Key, parent: blood_checkpoint.Revision) -> Vec<blood_checkpoint.Failure> needs { std.sys.Fs } fails { Trouble } {
+    let out = Vec<blood_checkpoint.Failure>.new()
+    for row in rows(mut db, "SELECT task, format, body, sum FROM failures WHERE thread = ? AND scope = ? AND parent = ?", at(key, parent))? {
+        let task = text_at(row, 0)?
+        let payload = payload_at(row, 1, failure_facts(key, parent, task), max_bytes)?
+        out.push(blood_checkpoint.failure_of(payload, task) catch { e => fail Trouble.Failed(e) })
+    }
+    out
+}
+
+priv fn note_in(mut db: bsqlite.Database, max_bytes: u64, key: blood_checkpoint.Key, parent: blood_checkpoint.Revision, task: str, attempt: str, reason: Option<str>) needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let last = Option<blood_checkpoint.Failure>.None
+    for f in failures_in(mut db, max_bytes, key, parent)? { if f.task == task { last = .Some(f.clone()) } }
+    let .Some(failure) = blood_checkpoint.next_failure(last, task, attempt, reason, std.sys.Clock.wall()) else { return }
+    let payload = failure.to_payload()
+    if payload.bytes.len() > max_bytes { fail Trouble.Failed(.PayloadTooLarge) }
+    drop_failures(mut db, key, parent)?
+    let params = at(key, parent)
+    params.push(bsqlite.OwnedVal.text(task))
+    push_payload(mut params, failure_facts(key, parent, task), payload)
+    run(mut db, "INSERT OR REPLACE INTO failures(thread, scope, parent, task, format, body, sum) VALUES (?, ?, ?, ?, ?, ?, ?)", params)?
 }
 
 priv fn revision_of(mut db: bsqlite.Database, max_bytes: u64, key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Option<blood_checkpoint.Record> needs { std.sys.Fs } fails { Trouble } {

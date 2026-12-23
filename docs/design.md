@@ -56,6 +56,14 @@ commit, and the next `open` drops results of older revisions.
 | After `record`, before the join commit | A task with a saved result does not run. The other tasks run. After a failed save the task may run again: the observer hears of it. |
 | After the join commit | The run continues at the join node. |
 
+## Failed tries
+
+A failure cannot go into the save of the run, because a new revision would change `Ticket.key`. So the `TaskJournal` keeps one
+note per task: count, time, reason, and the ID of the try. A repeat for the same try does not count again.
+
+A note is best effort. When it cannot be saved, the app still gets the real error of the task. The first failure at a newer
+revision drops the older notes, and so do `open` and a delete. The runner never decides anything from a note.
+
 ## Child graphs
 
 The key of a child is the key of its parent plus node, index, parent revision and name. So equal names under other parents,
