@@ -12,6 +12,7 @@ How BloodGraph works and what it promises. To use it, start with the [guide](gui
 3. In a durable run each execution has one key, `Ticket.key`. It is the same after a restart, and no other execution has it.
 4. Two processes cannot both save the next step of a run. The second one gets `Conflict`.
 5. Damaged data, or data of another graph or version, is refused. It is never read as missing.
+   One case cannot be seen: when the folder of a run, or the only file in it, is gone, the file saver takes the run as new.
 
 An effect can still run twice: when the process dies after the effect and before the save. The service that gets the effect
 must use the key to ignore the repeat.
@@ -44,7 +45,7 @@ commit, and the next `open` drops results of older revisions.
 |---|---|
 | Before the effect | The task runs once. |
 | After the effect, before `record` | The task runs again with the same `Ticket.key`. The external service must use the key to ignore the repeat. |
-| After `record`, before the join commit | A task with a saved result does not run. The other tasks run. A failed save counts as not saved: the observer hears of it and `Done.unsaved` holds the error. |
+| After `record`, before the join commit | A task with a saved result does not run. The other tasks run. After a failed save the task may run again: the observer hears of it. |
 | After the join commit | The run continues at the join node. |
 
 ## Child graphs

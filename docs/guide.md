@@ -42,7 +42,9 @@ if run.pause() is .Some(pause) {
 }
 ```
 
-The paused node then runs again and sees the new state. Each pause has a new ID, so an old answer never fits a later question.
+The paused node then runs again and sees the new state. Each pause has a new ID. When one run can ask more than
+once, show `pause.id` with the question and get it back with the answer. An answer with only the name of the run could be late and
+approve the next question. [agent](../examples/agent/main.blood) does this.
 
 ## Work in parallel
 
@@ -79,18 +81,21 @@ A handler can run many times before its child is done, so do no other effects in
 
 ## Long-lived runs
 
-- **List:** `blood_checkpoint.Checkpointer.threads()` names every run with the time of its last save. It reads every head,
-  so use it for a list or a cleanup, not in each step. One damaged head fails the whole list.
+- **List:** `blood_checkpoint.Checkpointer.threads()` names every thread with the newest save time of it and its children.
+  It reads every head, so use it for a list or a cleanup, not in each step. One damaged head fails the whole list.
 - **Look:** `look` returns the state, the save time and what comes next: a pause, a node, tasks, the end, or no steps left.
   It runs nothing. `refund list` and `refund clean` use both.
-- **See why a step does not move:** `snapshot.tasks(key)` lists the tasks of the step. Each one is `Open`, `Saved`, or `Waiting`
-  with the questions of its child graphs. It cannot tell a failed task from a running one, because errors are not saved.
-  A result from `ticket.done` is not saved either, so that task stays `Open`.
+- **See why a step does not move:** `snapshot.tasks(key)` lists the tasks of the step. Each one is `Open`, `Saved`, or
+  `Waiting` with the questions of its child graphs. A child that runs meanwhile can already be further. It cannot tell a
+  failed task from a running one, because errors are not saved. A result from `ticket.done` is not saved either, so that
+  task stays `Open`.
 - **New turn:** `again` starts a finished run over with new input and the full step limit. It keeps the state.
-- **New version:** `migrate` converts a run that another version saved. An unfinished parallel step starts again under new keys.
+- **New version:** `migrate` converts a run that another version saved. An unfinished parallel step and open
+  children start again under new keys, so let children finish first.
 - **History:** with `Retention.All`, `History.list` names old revisions, `recall` looks at one and `prune` drops them.
 - **Fork:** `fork` starts a new run from an old revision. Its keys are new, so later effects happen again.
-  `progress.origin` names the run and revision it came from.
+  `progress.origin` names the run and revision it came from. An open question keeps its text,
+  so do not change what it asks about in `update`. Fork before the question instead.
 - **Go back to a step:** walk over `History.list`, `recall` each revision, stop where `next` is your node, and `fork` there.
   See `before_node` in [history_tests.blood](../pkg/blood_runner/history_tests.blood). The snapshot also has the state and the
   save time. `recall` fails on a revision that an older workflow version saved.
@@ -115,12 +120,14 @@ These are plain code in your app. [recipe_tests.blood](../pkg/blood_runner/recip
   key. Do not put the count into the state of the run: each save there makes a new key.
 - **Lost worker:** a failed task blocks the join. After the last retry, record the failure as its result. Then the join node
   sees it and chooses the route.
-- **Stop:** when the process must end, reply `.Stop` before any effect. `run` returns `Status.Stopped`, nothing is lost, and
-  another process continues. In a parallel step, let the started tasks finish and do not ask for more.
+- **Stop:** when the process must end, reply `.Stop` before any effect. `run` returns `Status.Stopped` and drops the state
+  of that reply. All earlier steps are saved, and another process continues. In a parallel step, let the started tasks
+  finish and do not ask for more.
 - **Hang:** a timeout inside the process cannot end code that never waits. Run the workflow in a child process with
   `std.sys.Command.timeout_ns`, and start it again while its saves still move. After some starts without a new save, give
   up. [watchdog.blood](../apps/crash-test/watchdog.blood) does this. The limit must be longer than a start plus your slowest
-  step. Only the child is killed, not the processes that it started.
+  step. For a parallel step with `ticket.done` count the whole step, because nothing is saved before the join. Only the
+  child is killed, not the processes that it started.
 
 ## Stream text to a screen
 
@@ -137,4 +144,5 @@ Blood's `http` package can read a model's reply piece by piece. Its README calls
 
 ## Watch a run
 
-Provide a layer for `Observer` to get an event for each step, or `Observer.Silent`. Events hold names but no state.
+Provide a layer for `Observer` to get an event for each step, or `Observer.Silent`. Events hold names but no state. The name
+of a pause is one of them, so keep secrets out of it.

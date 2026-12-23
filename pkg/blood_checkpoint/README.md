@@ -21,8 +21,9 @@ The contract between a workflow and its saver. `caps: []`.
 | Time per small step on one laptop | About 9 ms | About 6 ms |
 
 - Both work for many threads and processes on one machine, but not on network disks.
-- Both check a checksum on every read and refuse damaged data.
-- `Retention.Latest` keeps only the head. Switching to `Retention.All` later leaves gaps in the history.
+- Both check a checksum whenever they read a save and refuse damaged data.
+- `Retention.Latest` keeps no older saves. A switch from `Retention.All` leaves the old ones on disk, and what `.Latest`
+  replaced stays missing from the history.
 
 A new saver runs the `check_*` functions of [contract.blood](contract.blood) and, on a disk, of
 [power_loss.blood](power_loss.blood) from its own tests.
@@ -38,7 +39,7 @@ A new saver runs the `check_*` functions of [contract.blood](contract.blood) and
   versions and state. The app checks the state against the replayed route.
 - **Secrets.** Saves are not encrypted. Keep credentials out of the state.
 - **Delete.** Revision numbers never go back, so a late writer cannot fit a recreated key. `delete_thread` removes the
-  thread with child graphs, history and task results.
+  thread with child graphs, history and task results. Stop its workers first: a result saved after the delete stays on disk.
 
 ## Verification
 

@@ -75,9 +75,9 @@ $ refund start r2 90000
 waiting for manager
 $ refund approve r2
 pay 90000 cents, key ["r2","5","pay/0"]
-finished
+paid
 $ refund approve r2
-finished
+paid
 ```
 
 The second approval does not pay again. `refund list` shows the open refunds, what each one waits for and when it was saved.
