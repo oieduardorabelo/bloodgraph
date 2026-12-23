@@ -421,3 +421,44 @@ test "a screen follows the saved state, and a slow one still gets the last" {
         }
     }
 }
+
+/// Everything that a screen gets, in the order it happened.
+priv enum Feed { Step(Source, Event), Text(Chunk) }
+
+/// One channel for both services. `Started` comes before the text of each attempt, so the screen can drop the old text
+/// there. For the state it calls `look` after `Committed`.
+priv layer Combined(sink: std.sync.Sink<Feed>): Observer, Preview {
+    fn emit(source: Source, event: Event) { let _ = sink.try_send(.Step(source.clone(), event.clone())) }
+    fn begin() -> str { "" }
+    fn show(chunk: Chunk) { let _ = sink.try_send(.Text(chunk.clone())) }
+}
+
+test "recipe: one stream with events and text, and the state after each save" {
+    let w = author()?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory } {
+        let channel = std.sync.Channel.new<Feed>(32)
+        let sink = channel.sink()
+        defer std.sync.Sink.release(move sink)
+        let done = provide { Combined(sink) } {
+            let r = w.start(thread("t"), "a", Draft {})
+            // The first attempt breaks after one word.
+            let first = dictate(w, mut r, 1) ?? true
+            !first && (dictate(w, mut r, 9) ?? false)
+        }
+        let text = ""
+        let shown = Vec<str>.new()
+        assert done
+        for item in std.sync.Channel.into_vec(move channel) {
+            match item {
+                .Text(c) => { text = "$text${c.text}" }
+                .Step(source, event) => {
+                    assert source == Source.Durable(thread("t"))
+                    if event is .Started { .. } { text = "" }
+                    if event is .Committed { step } { shown.push("$step:$text") }
+                }
+            }
+        }
+        assert shown == ["0:", "1:save before continue"]
+        assert w.look<Author, Draft>(thread("t")) { _ => true }?.progress.state.text == text
+    }
+}

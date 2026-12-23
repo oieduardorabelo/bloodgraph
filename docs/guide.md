@@ -13,6 +13,8 @@ Every signature: `blood map --sig 'blood_runner.*'`.
 Node and branch names are text, because they are part of each save. Keep a name that you use twice in a constant. A wrong branch
 fails that step, and nothing of it is saved.
 
+`START` can lead to one node or to a `.Fixed` fan-out. To choose the way in, or to count workers, make the first node decide.
+
 The codec `Identity` holds the graph name and three versions. Raise one when old runs must not continue.
 
 ## Start and continue
@@ -30,7 +32,8 @@ let run = w.resume<Step, Job>(key, invocation) { _ => true } catch {
 - After an error from the saver, call `run` again.
 
 A handler gets a `Ticket` and the state. It returns the next state and a reply: `.Next(outcome)`, `.Pause(name)`,
-`.Wait(pauses)` or `.Stop`. Send `Ticket.key` with every external effect.
+`.Wait(pauses)` or `.Stop`. Send `Ticket.key` with every external effect. `Ticket.steps_left` tells a loop when to end by itself,
+before the limit stops the run.
 
 ## Wait for a person
 
@@ -45,6 +48,14 @@ if run.pause() is .Some(pause) {
 The paused node then runs again and sees the new state. Each pause has a new ID. When one run can ask more than
 once, show `pause.id` with the question and get it back with the answer. An answer with only the name of the run could be late and
 approve the next question. [agent](../examples/agent/main.blood) does this.
+
+- **Wrong answer:** the node looks at it and replies `.Pause` again, with a hint in the state. The new question has a new ID.
+- **Who waits:** `open_questions(key)` lists the open questions of a run and its children. It needs no workflow, so you can
+  call it for every thread in `Checkpointer.threads()`.
+- **Breakpoints:** a wrapper around your handler replies `.Stop` before or after the nodes you choose. Look at the state, then
+  run on.
+
+[question_recipe_tests.blood](../pkg/blood_runner/question_recipe_tests.blood) has the code for the first and the last.
 
 ## Work in parallel
 
@@ -76,8 +87,11 @@ Inside a handler or worker, `child.enter(ticket, name, state)` starts or continu
 state, limit and saves. When the child stops with `Paused(pause)`, reply `.Wait([pause])`, or return `ticket.wait([pause])` from
 a worker. Then run the parent again with a handler that answers the child. For a batch call `wake` first.
 
-A handler can run many times before its child is done, so do no other effects in it. See
-[child_tests.blood](../pkg/blood_runner/child_tests.blood).
+- A handler can run many times before its child is done, so do no other effects in it.
+- Give each child of one step its own name. A second `enter` with the same name returns the first child and ignores the new
+  state, because after a restart that is how the parent finds it.
+- To use a whole graph as one node, see `as_node` in [child_tests.blood](../pkg/blood_runner/child_tests.blood).
+- Children stay on disk when their step is over. `prune_children` deletes those. Stop all processes of the thread first.
 
 ## Long-lived runs
 
@@ -99,6 +113,10 @@ A handler can run many times before its child is done, so do no other effects in
 - **Go back to a step:** walk over `History.list`, `recall` each revision, stop where `next` is your node, and `fork` there.
   See `before_node` in [history_tests.blood](../pkg/blood_runner/history_tests.blood). The snapshot also has the state and the
   save time. `recall` fails on a revision that an older workflow version saved.
+- **Ask a question again:** fork where `next` is `Paused`, or from an older save. The newest save before the node can
+  already hold the answer. A fork from there does not ask, so an old approval would count for whatever you change in `update`.
+- **Long chats:** each save holds the whole state, and above `max_bytes` it fails with `PayloadTooLarge`. Let a node replace old
+  messages with a summary. See `chat` in [turn_tests.blood](../pkg/blood_runner/turn_tests.blood).
 - **Delete:** `blood_checkpoint.delete_thread` removes a run with its children, history and task results.
 
 To delete old runs, compare `saved_at` with your own limit, and check with `look` that the run is `Finished`. Make sure that
@@ -153,3 +171,6 @@ To show the state after each step, let the observer send a tick on `Committed`, 
 can skip steps, but the waiting tick brings it to the newest save. The screen must also call `look` once when it starts, because
 a crash can lose a tick, and repeat a `look` that failed. See `Follow` in
 [recipe_tests.blood](../pkg/blood_runner/recipe_tests.blood).
+
+For one stream with events and text in the right order, let one layer provide both services and send to one channel. See
+`Combined` there.

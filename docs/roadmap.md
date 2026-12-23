@@ -11,13 +11,12 @@ December 2026.
 ## Graph
 
 - [x] Nodes, edges, branches, loops, step limit
-- [x] Fixed fan-out to different nodes, and one worker per item with a count known only at run time
+- [x] Fixed fan-out to different nodes, also from `START`, and one worker per item with a count known only at run time
 - [x] Joins with a rule per field: one writer, or combine all
 - [x] State update and route in one reply
+- [x] A handler sees how many steps are left
 - [x] Checks before the run: missing routes, unreachable nodes, dead ends, missing handlers
 - [x] SVG and Mermaid diagrams
-- [ ] **S** Branch or fan out directly from `START`
-- [ ] **S** A handler can see how many steps are left, to end in a clean way before the limit
 - [ ] **M** Parallel branches with several steps and different lengths. Today each parallel task is one node, and longer work
   needs a child graph.
 - [ ] **M** Different kinds of workers in one fan-out, and fixed tasks together with counted ones
@@ -28,12 +27,12 @@ December 2026.
 - [x] Results of finished parallel tasks survive a crash
 - [x] List threads, look at a run, see its open tasks, delete a thread
 - [x] Savers for memory, files and SQLite on one contract
+- [x] Find the runs that wait for a person, and their questions
+- [x] Delete child runs of finished steps
 - [x] A new turn on a finished thread
 - [x] `migrate` for a run of another version
 - [ ] **M** Save why a task or run failed. Today a failed task looks like one that still runs.
 - [ ] **M** Accept a changed graph without `migrate` when the saved route is still legal, for example after adding a node
-- [ ] **S** Find threads by status, for example all that wait for a person
-- [ ] **S** Remove finished child runs without deleting the thread
 - [ ] **L** A saver for several machines: Postgres first, then Redis. MongoDB when somebody needs it.
 
 ## Failures
@@ -50,8 +49,8 @@ December 2026.
 - [x] Pause for days, answer from another process, each answer works once
 - [x] Change the state together with the answer
 - [x] Questions from child graphs reach the parent, also several at once
-- [ ] **S** Ask again after a wrong answer *(recipe)*
-- [ ] **S** Breakpoints: stop before or after a chosen node *(recipe)*
+- [x] Ask again after a wrong answer *(recipe)*
+- [x] Breakpoints: stop before or after a chosen node *(recipe)*
 - [ ] **M** A question with typed data, and a schema of the answer for a form. Today a question is only a name.
 - [ ] **M** A parallel worker can ask directly. Today it needs a child graph.
 
@@ -60,7 +59,6 @@ December 2026.
 - [x] History, look at an old state, fork from it with a changed state
 - [x] A fork remembers where it came from
 - [x] Find the save before a node *(recipe)*
-- [ ] **S** Guide: a fork from the newest save before a node can already hold the answer, so it does not ask again
 - [ ] **M** Start a run at a chosen node, to skip steps or to test a part of a graph
 - [ ] **L** Go back inside a child graph and continue its parent from there
 
@@ -70,8 +68,7 @@ December 2026.
 - [x] Two calls of one child stay apart by name
 - [x] The parent routes by the result of its child
 - [x] A child without saves, with `run_ephemeral`
-- [ ] **S** Guide: a second child with the same name in one step returns the first one and ignores the new input
-- [ ] **S** Use a graph directly as a node *(recipe)*
+- [x] Use a graph directly as a node *(recipe)*
 - [ ] **M** A child that remembers its earlier calls in the same thread
 
 ## Streaming and events
@@ -79,13 +76,13 @@ December 2026.
 - [x] An event for each step, with the run or child it belongs to
 - [x] Text and other data from inside a step *(recipe)*
 - [x] The state after each step *(recipe)*
-- [ ] **S** One stream with events, state and custom data together *(recipe)*
+- [x] One stream with events, state and custom data together *(recipe)*
 - [ ] **M** A ready-made OpenTelemetry layer for `Observer`
 
 ## Memory
 
 - [x] Short-term: the state of a thread stays over turns and restarts
-- [ ] **S** Summarize old messages, so that saves stay small *(recipe)*
+- [x] Summarize old messages, so that saves stay small *(recipe)*
 - [ ] **L** `Store`, for data shared by threads: get, put, delete, search by namespace, list namespaces, filter by value.
   Memory and SQLite first.
 - [ ] **L** Search by meaning in `Store`. Needs a model provider.
@@ -113,16 +110,15 @@ Only [examples/agent](../examples/agent/) exists, with a fake model.
 
 ## Order
 
-1. **Trust:** CI.
-2. **Small gaps:** all recipes, guide notes and other **S** items of the core.
-3. **Core:** saved errors, questions with data, questions from workers, a child that remembers, start at a node, longer and mixed
+1. **Core:** saved errors, questions with data, questions from workers, a child that remembers, start at a node, longer and mixed
    parallel branches, compatible graph changes. Several of these change the save format, so design them together.
-4. **Node policies and tracing:** retry, timeouts, recovery, the OpenTelemetry layer.
-5. **`Store` and `Cache`**, with memory and SQLite.
-6. **Agents:** messages, one model provider, tools, the agent loop. Then the real app.
-7. **More machines and search:** Postgres, Redis, search by meaning, time travel inside child graphs.
+2. **Node policies and tracing:** retry, timeouts, recovery, the OpenTelemetry layer.
+3. **`Store` and `Cache`**, with memory and SQLite.
+4. **Agents:** messages, one model provider, tools, the agent loop. Then the real app.
+5. **More machines and search:** Postgres, Redis, search by meaning, time travel inside child graphs.
+6. **CI.**
 
-Steps 6 and 7 can use Blood's `http`, `pg` and `redis` packages. Their TLS is unaudited and not for production yet.
+Steps 4 and 5 can use Blood's `http`, `pg` and `redis` packages. Their TLS is unaudited and not for production yet.
 
 ## Different on purpose
 
@@ -132,6 +128,7 @@ Steps 6 and 7 can use Blood's `http`, `pg` and `redis` packages. Their TLS is un
 | Edit or replay a live thread in place | `fork` into a new run. New keys keep old and new effects apart. |
 | Update without a pause ID | Every answer names its question, so a late one cannot approve the next. |
 | Jump to any node with `goto` | Routes are declared, so they are checked before the run. |
+| Conditional edge from `START` | The first node decides. Its choice is saved like any other step. |
 | Functional API and Pregel channels | One way to build a workflow: the graph. |
 | Runtime context and unsaved state | Blood services and layers. |
 | Input, output and private schemas | Each graph has one typed state. A child graph has its own. |

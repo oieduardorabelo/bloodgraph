@@ -1,0 +1,94 @@
+namespace blood_runner
+
+@derive(Copy, Eq) priv enum Form { Age }
+
+@derive(Eq, std.Json) priv struct Person { typed: str = "", hint: str = "", age: u64 = 0 }
+
+priv fn form() -> Workflow<Form> fails { blood_graph.Error } {
+    let g = blood_graph.StateGraph {}
+    g.add_node("age", "Ask for the age", [])
+    g.add_edge(blood_graph.START, "age")
+    g.add_edge("age", blood_graph.END)
+    Workflow { graph: g.compile()?.link<Form>([blood_graph.Handler { node: "age", tag: Form.Age }])?, codec: codec("form"), limit: 1 }
+}
+
+/// A pause saves the returned state, so the hint is there when somebody looks at the question.
+priv fn ask_age(s: Person) -> (Person, Reply) {
+    if s.typed == "" { return (s.clone(), .Pause("age")) }
+    let age = std.num.parse_u64(s.typed) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return (Person { hint: "${s.typed} is not a number" }, .Pause("age"))
+    }
+    (Person { age }, .Next(.Plain))
+}
+
+test "recipe: ask again after a wrong answer" {
+    let w = form()?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Person {})
+        let old = Vec<Pause>.new()
+        for (typed, hint) in [("ten", ""), ("-1", "ten is not a number"), ("42", "-1 is not a number")] {
+            let .Paused(pause) = w.run<Form, Person, std.tasks.NoError>(mut r) { _, s => ask_age(s) }? else { fail Error.NotPaused }
+            assert w.look<Form, Person>(thread("t")) { _ => true }?.progress.state.hint == hint
+            // Each question has its own ID, so a late answer to an earlier one is refused.
+            for p in old {
+                let refused = try {
+                    r.answer(p) { mut s => s.typed = "7" }?
+                    false
+                } catch {
+                    Error.WrongPause => true,
+                    _ => ?
+                }
+                assert refused
+            }
+            old.push(pause.clone())
+            r.answer(pause) { mut s => s.typed = typed.clone() }?
+        }
+        // Questions cost no steps: the limit is 1.
+        assert w.run<Form, Person, std.tasks.NoError>(mut r) { _, s => ask_age(s) }? == Status.Finished
+        assert r.state() == Person { age: 42 }
+    }
+}
+
+@derive(Eq) priv enum Break { Before(str), After(str) }
+
+/// Stops at the breakpoints. Call it again to go on. `passed` is the step where the last call stopped, and its key stays
+/// the same after a restart.
+priv fn debug(w: Workflow<Count>, mut r: Run<Counter>, at: Vec<Break>, mut passed: str) -> Status needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+    let last = ""
+    w.run<Count, Counter, std.tasks.NoError>(mut r) { t, s =>
+        let hit = at.contains(Break.Before(t.node.clone())) || at.contains(Break.After(last.clone()))
+        if hit && t.key != passed {
+            passed = t.key.clone()
+            return (s, .Stop)
+        }
+        last = t.node.clone()
+        count(t.tag, s)
+    }?
+}
+
+test "recipe: breakpoints before and after a node" {
+    let w = counter(8)?
+    let cases: Vec<(Vec<Break>, Vec<(str, u64)>)> = [
+        ([.Before("check")], [("check", 1), ("check", 2)]),
+        ([.After("add")], [("check", 1), ("check", 2)]),
+        ([.After("check")], [("add", 1)]),
+        ([.Before("add"), .After("add")], [("add", 0), ("check", 1), ("add", 1), ("check", 2)]),
+        ([], []),
+    ]
+    for (at, stops) in cases {
+        provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+            let passed = ""
+            let first = w.start(thread("t"), "a", Counter { target: 2 })
+            let status = debug(w, mut first, at, mut passed)?
+            for i in 0..stops.len() {
+                let (node, value) = stops[i].clone()
+                let now = w.look<Count, Counter>(thread("t")) { p => counted(p) }?
+                assert status == Status.Stopped && now.next == Next.Node(node) && now.progress.state.value == value
+                // Each part runs in a new process.
+                let r = w.resume<Count, Counter>(thread("t"), "p$i") { p => counted(p) }?
+                status = debug(w, mut r, at, mut passed)?
+            }
+            assert status == Status.Finished
+        }
+    }
+}

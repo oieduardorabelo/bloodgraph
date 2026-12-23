@@ -141,3 +141,23 @@ test "recipe: find the save before a node, look at it and run again from there" 
         assert w.look<Count, Counter>(thread("fork")) { _ => true }?.progress.origin == Option.Some(from.clone())
     }
 }
+
+test "a fork from the newest save before a question can already hold the answer" {
+    let w = payment()?
+    let sends: u64 = 0
+    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, Observer.Silent } {
+        paused(w, mut sends)?
+        let r = open_payment(w, "b")?
+        assert refusal(mut r, waiting(r)?) is .None && drive_payment(w, mut r, true, mut sends)? == Status.Finished
+        let asks = Vec<bool>.new()
+        for revision in blood_checkpoint.History.list(thread("pay"), .None, 100)? {
+            let next = w.recall<Step, Payment>(thread("pay"), revision) { p => authorized(p) }?.next
+            if !(next is .Paused(_)) && next != Next.Node("approve") { continue }
+            let name = "fork${asks.len()}"
+            let f = w.fork<Step, Payment>(Origin { key: thread("pay"), revision }, thread(name), name, { mut _ => () }, { p => authorized(p) })?
+            asks.push(drive_payment(w, mut f, true, mut sends)? is .Paused(_))
+        }
+        // From new to old: answered, asked, not asked yet.
+        assert asks == [false, true, true] && sends == 2
+    }
+}

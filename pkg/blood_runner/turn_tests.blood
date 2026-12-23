@@ -176,3 +176,80 @@ test "a migration is saved before any handler, also for a finished run" {
         }
     }
 }
+
+@derive(Copy, Eq) priv enum Talk { Measure, Shorten, Reply }
+
+/// `summary` stands for all messages that are gone.
+@derive(Eq, std.Json) priv struct Chat { summary: str = "", messages: Vec<str> = [] }
+
+priv const KEEP: u64 = 2
+
+priv fn chat() -> Workflow<Talk> fails { blood_graph.Error } {
+    let g = blood_graph.StateGraph {}
+    g.add_node("measure", "Measure", ["long", "short"])
+    g.add_node("shorten", "Shorten", [])
+    g.add_node("reply", "Reply", [])
+    g.add_edge(blood_graph.START, "measure")
+    g.branch("measure", "long", "shorten")
+    g.branch("measure", "short", "reply")
+    g.add_edge("shorten", "reply")
+    g.add_edge("reply", blood_graph.END)
+    let graph = g.compile()?.link<Talk>([
+        blood_graph.Handler { node: "measure", tag: Talk.Measure },
+        blood_graph.Handler { node: "shorten", tag: Talk.Shorten },
+        blood_graph.Handler { node: "reply", tag: Talk.Reply },
+    ])?
+    let small = codec("chat")
+    small.max_bytes = 1200
+    Workflow { graph, codec: small, limit: 3 }
+}
+
+/// A real app asks a model. The old summary goes in too, or the oldest messages would be lost.
+priv fn summarize(summary: str, old: Vec<str>) -> str { "${summary}${old.len()}." }
+
+priv fn talk(tag: Talk, s: Chat, most: u64) -> (Chat, Reply) {
+    match tag {
+        .Measure => (s.clone(), .Next(.Branch(if s.messages.len() > most { "long" } else { "short" }))),
+        .Shorten => {
+            let cut = s.messages.len() - KEEP
+            (Chat { summary: summarize(s.summary, s.messages[..cut].to_vec()), messages: s.messages[cut..].to_vec() }, .Next(.Plain))
+        }
+        .Reply => {
+            let next = s.clone()
+            next.messages.push("an answer of some length to ${s.messages[s.messages.len() - 1]}")
+            (next, .Next(.Plain))
+        }
+    }
+}
+
+/// How many of 20 turns fit in the save.
+priv fn turns(w: Workflow<Talk>, mut r: Run<Chat>, most: u64) -> u64 needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+    for turn in 1..=20u64 {
+        if turn > 1 { w.again(mut r) { mut s => s.messages.push("question $turn") }? }
+        let fits = try {
+            let _ = w.run<Talk, Chat, std.tasks.NoError>(mut r) { t, s => talk(t.tag, s, most) }?
+            true
+        } catch {
+            blood_checkpoint.Error.PayloadTooLarge => false,
+            _ => ?
+        }
+        if !fits { return turn - 1 }
+    }
+    20
+}
+
+test "recipe: a long chat keeps a summary and its last messages, so its saves stay small" {
+    let w = chat()?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let whole = w.start(thread("whole"), "a", Chat { messages: ["question 1"] })
+        assert turns(w, mut whole, 1000)? < 20
+        let short = w.start(thread("short"), "b", Chat { messages: ["question 1"] })
+        assert turns(w, mut short, 6)? == 20
+        let s = short.state()
+        assert s.messages.len() <= 7 && s.messages[s.messages.len() - 1] == "an answer of some length to question 20"
+        // Each message is either still there or counted once in the summary.
+        let gone: u64 = 0
+        for n in s.summary.split(".") { if n != "" { gone += std.num.parse_u64(n)? } }
+        assert gone + s.messages.len() == 40
+    }
+}
