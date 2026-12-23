@@ -60,7 +60,7 @@ find it again.
 | Command | What it checks |
 |---|---|
 | `make test-graph` | `blood_graph` only |
-| `make test-crash` | Kills a real program at random moments, on both savers |
+| `make test-crash` | Kills a real program at random moments, and lets three processes race on one run, on both savers |
 | `make soak` | Random workflows with failing saves, crashes and two simulated processes. An independent model predicts the end. |
 | `make verify` | Lint, all tests and everything above |
 

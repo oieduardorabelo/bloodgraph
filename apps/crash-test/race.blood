@@ -1,0 +1,68 @@
+namespace crash_test
+
+priv const RACERS: u64 = 3
+/// Each racer is killed this often at most and then left alone.
+priv const RACE_KILLS: u64 = 3
+priv const HANG_NS: u64 = 60_000_000_000
+
+@derive(Copy) priv struct Tally { kills: u64 = 0, losses: u64 = 0 }
+
+/// One process that starts again after a kill or a lost race, until it sees the end of the run.
+priv fn racer(program: str, saver: str, folder: str, run: u64, number: u64) -> Tally needs { std.sys.Process } fails { std.sys.IoError, Broken } {
+    let tally = Tally {}
+    for attempt in 0..200u64 {
+        let killing = tally.kills < RACE_KILLS
+        let limit = if killing { delay_ns(run + number * 7, attempt) } else { HANG_NS }
+        match launch(program, ["run", folder.clone(), "$number-$attempt", saver.clone()], limit)? {
+            .Killed => {
+                if !killing { fail Broken { reason: "racer $number hangs" } }
+                tally.kills += 1
+            }
+            .Lost => tally.losses += 1,
+            .Done(out) => {
+                if out != "${std.json.encode(expected())}\n" { fail Broken { reason: "wrong result $out" } }
+                return tally
+            }
+        }
+    }
+    fail Broken { reason: "racer $number never finished" }
+}
+
+priv fn attempt_race(program: str, saver: str, folder: str, run: u64, number: u64) -> Result<Tally, str> needs { std.sys.Process } {
+    let tally = racer(program, saver, folder, run, number) catch {
+        Broken { reason } => return .Err("$saver race $run: $reason"),
+        std.sys.IoError { kind, .. } => return .Err("$saver race $run: $kind"),
+    }
+    .Ok(tally)
+}
+
+priv fn race(program: str, saver: str, folder: str, run: u64, keys: Vec<str>) -> Tally needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Broken } {
+    std.sys.Fs.make_dir_all(folder)?
+    let numbers = [n for n in 1..=RACERS]
+    let sum = Tally {}
+    let results = std.tasks.par_map(numbers) { n => attempt_race(program, saver, folder, run, n) }
+    for result in results {
+        match result {
+            .Ok(tally) => {
+                sum.kills += tally.kills
+                sum.losses += tally.losses
+            }
+            .Err(reason) => fail Broken { reason: reason.clone() },
+        }
+    }
+    check_end(program, saver, folder, keys)?
+    sum
+}
+
+priv fn race_runs(saver: str, runs: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Broken } {
+    let program = std.sys.Process.self_path()?
+    let tmp = std.r#test.TempDir.with_prefix("race-test")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path().clone()
+    let keys = undisturbed(program, saver, "$root/undisturbed")?
+    for run in 1..=runs {
+        let sum = race(program, saver, "$root/$saver-$run", run, keys)?
+        if sum.losses == 0 || sum.kills == 0 { fail Broken { reason: "race $run was quiet: ${sum.losses} lost races, ${sum.kills} kills" } }
+        std.sys.Stdio.write_out("$saver race $run: ok with $RACERS processes, ${sum.losses} lost races, ${sum.kills} kills\n")?
+    }
+}

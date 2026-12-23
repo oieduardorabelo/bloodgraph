@@ -17,6 +17,11 @@ priv const WORKERS: u64 = 6
 
 priv struct Broken { reason: str }
 
+/// `Lost`: another process saved this step first.
+priv enum Setback { Lost, Fault(str) }
+
+priv const LOST: u8 = 3
+
 priv fn identity(graph: str) -> blood_checkpoint.Codec {
     blood_checkpoint.Codec { identity: blood_checkpoint.Identity { graph: graph.clone(), graph_version: 1, state_version: 1, policy_version: 1 }, max_bytes: 65536 }
 }
@@ -52,10 +57,24 @@ priv fn child() -> blood_runner.Workflow<Part> fails { blood_graph.Error } {
     blood_runner.Workflow { graph, codec: identity("piece"), limit: 2 }
 }
 
-priv fn effect(folder: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open("$folder/effects", .Append)?
+priv fn append(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
     defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, std.bytes.of_str("$key\n"))?
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))?
+}
+
+priv fn effect(folder: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError } { append("$folder/effects", key)? }
+
+/// Logs who saved each revision, because equal processes save equal content.
+priv layer Signed(folder: str, process: str): blood_checkpoint.Checkpointer needs { blood_checkpoint.Checkpointer, std.sys.Fs } {
+    fn latest(key: blood_checkpoint.Key) -> Option<blood_checkpoint.Record> fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.latest(key)? }
+    fn commit(key: blood_checkpoint.Key, expected: blood_checkpoint.Head, write_id: str, payload: blood_checkpoint.Payload) -> blood_checkpoint.Revision fails { blood_checkpoint.Error } {
+        let revision = blood_checkpoint.Checkpointer.commit(key, expected, write_id, payload)?
+        append("$folder/saved", "${std.json.encode(key.scope)} ${revision.number}\t$process") catch { std.sys.IoError { .. } => fail blood_checkpoint.Error.Unavailable }
+        revision
+    }
+    fn remove(key: blood_checkpoint.Key, expected: blood_checkpoint.Revision) fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.remove(key, expected)? }
+    fn keys(thread: str) -> Vec<blood_checkpoint.Key> fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.keys(thread)? }
 }
 
 priv fn work(w: blood_runner.Workflow<Stage>, c: blood_runner.Workflow<Part>, t: blood_runner.Ticket<Stage>, folder: str) -> blood_runner.Done<u64> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError } {
@@ -67,14 +86,21 @@ priv fn work(w: blood_runner.Workflow<Stage>, c: blood_runner.Workflow<Part>, t:
     w.record(t, [blood_graph.Write { field: "piece", value: r.state().value }])
 }
 
-priv fn attempt(w: blood_runner.Workflow<Stage>, c: blood_runner.Workflow<Part>, t: blood_runner.Ticket<Stage>, folder: str) -> Result<blood_runner.Done<u64>, str> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs } {
+priv fn attempt(w: blood_runner.Workflow<Stage>, c: blood_runner.Workflow<Part>, t: blood_runner.Ticket<Stage>, folder: str) -> Result<blood_runner.Done<u64>, Setback> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs } {
     let done = try { work(w, c, t, folder)? } catch {
-        std.sys.IoError { .. } => return .Err("effect log"),
-        blood_checkpoint.Error.Corrupt => return .Err("corrupt save"),
-        blood_checkpoint.Error.Conflict => return .Err("conflict"),
-        _ => return .Err("worker"),
+        std.sys.IoError { .. } => return .Err(.Fault("effect log")),
+        blood_checkpoint.Error.Corrupt => return .Err(.Fault("corrupt save")),
+        blood_checkpoint.Error.Conflict => return .Err(.Lost),
+        _ => return .Err(.Fault("worker")),
     }
     .Ok(done)
+}
+
+priv fn logged(move result: Result<blood_runner.Done<u64>, Setback>, folder: str) -> Result<blood_runner.Done<u64>, Setback> needs { std.sys.Fs } {
+    if result is .Err(.Fault(reason)) {
+        append("$folder/faults", reason) catch { std.sys.IoError { .. } => return .Err(.Fault("fault log")) }
+    }
+    result
 }
 
 priv fn open(w: blood_runner.Workflow<Stage>, id: str) -> blood_runner.Run<Sum> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, blood_runner.Error } {
@@ -86,6 +112,7 @@ priv fn open(w: blood_runner.Workflow<Stage>, id: str) -> blood_runner.Run<Sum> 
 }
 
 priv fn finish(folder: str, id: str) -> Report needs { blood_checkpoint.Checkpointer, blood_checkpoint.History, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs, std.tasks.Tasks } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, Broken } {
+    // `settle` returns only the first setback of a wave, so each fault also goes to a log.
     let w = parent()?
     let c = child()?
     let r = open(w, id)?
@@ -103,8 +130,11 @@ priv fn finish(folder: str, id: str) -> Report needs { blood_checkpoint.Checkpoi
         while true {
             let tickets = b.next(4)?
             if tickets.len() == 0 { break }
-            if b.settle(std.tasks.par_map(tickets) { t => attempt(w, c, t, folder) })? is .Some(reason) {
-                fail Broken { reason }
+            if b.settle(std.tasks.par_map(tickets) { t => logged(attempt(w, c, t, folder), folder) })? is .Some(setback) {
+                match setback {
+                    .Lost => fail blood_checkpoint.Error.Conflict,
+                    .Fault(reason) => fail Broken { reason: reason.clone() },
+                }
             }
         }
         w.join(mut r, b) { s, write =>
@@ -119,13 +149,13 @@ priv fn finish(folder: str, id: str) -> Report needs { blood_checkpoint.Checkpoi
     Report { sum: r.state().to_owned(), revisions: history.len() }
 }
 
-priv const USAGE: str = "Usage: crash-test kill file|sqlite RUNS\n       crash-test run FOLDER ATTEMPT file|sqlite"
+priv const USAGE: str = "Usage: crash-test kill|race file|sqlite RUNS\n       crash-test run FOLDER ATTEMPT file|sqlite"
 
 priv fn run(folder: str, attempt: str, saver: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, Broken } {
     let options = blood_checkpoint.Options { retention: .All }
     let report = match saver {
-        "file" => provide { blood_checkpoint.file.Open("$folder/saves", options), blood_runner.Observer.Silent } { finish(folder, attempt)? },
-        "sqlite" => provide { blood_checkpoint.sqlite.Open("$folder/saves/runs.db", options), blood_runner.Observer.Silent } { finish(folder, attempt)? },
+        "file" => provide { blood_checkpoint.file.Open("$folder/saves", options), Signed(folder, attempt), blood_runner.Observer.Silent } { finish(folder, attempt)? },
+        "sqlite" => provide { blood_checkpoint.sqlite.Open("$folder/saves/runs.db", options), Signed(folder, attempt), blood_runner.Observer.Silent } { finish(folder, attempt)? },
         _ => fail Broken { reason: USAGE.clone() },
     }
     std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
@@ -137,6 +167,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         provide { std.tasks.PoolTasks } {
             if args.len() == 3 && args[0] == "kill" {
                 kill_runs(args[1], std.num.parse_u64(args[2])?)?
+            } else if args.len() == 3 && args[0] == "race" {
+                race_runs(args[1], std.num.parse_u64(args[2])?)?
             } else if args.len() == 4 && args[0] == "run" {
                 run(args[1], args[2], args[3])?
             } else {
@@ -146,6 +178,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         0
     } catch {
         Broken { reason } => { std.sys.Stdio.eprintln(reason); 1 }
+        blood_checkpoint.Error.Conflict => LOST,
         _ => ?
     }
 }

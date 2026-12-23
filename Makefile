@@ -15,13 +15,15 @@ test-graph:
 	$(BLOOD) lint pkg/blood_graph
 	$(BLOOD) test pkg/blood_graph
 
-# Kill a durable program at random moments, on the real disk.
+# Kill a durable program at random moments on the real disk, then let several processes race on one run.
 .PHONY: test-crash
 test-crash:
 	mkdir -p bin
 	$(BLOOD) build crash_test.main -o ./bin/crash-test
 	./bin/crash-test kill file 5
 	./bin/crash-test kill sqlite 5
+	./bin/crash-test race file 5
+	./bin/crash-test race sqlite 5
 
 # Random workflows with failing saves, crashes and restarts, on every saver.
 .PHONY: soak
