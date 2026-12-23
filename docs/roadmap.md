@@ -110,13 +110,15 @@ Only [examples/agent](../examples/agent/) exists, with a fake model.
 
 ## Order
 
-1. **Node policies and tracing:** retry, timeouts, recovery, check before a repeat, the OpenTelemetry layer.
-2. **`Store` and `Cache`**, with memory and SQLite.
-3. **Agents:** messages, one model provider, tools, the agent loop. Then the real app.
-4. **More machines and search:** Postgres, Redis, search by meaning, time travel inside child graphs.
-5. **CI.**
+1. **Check before a repeat:** the node for services that ignore the key. [Proposal](repeat-proposal.md)
+2. **One real agent**, as an app: a real model through [openrouter-blood-sdk](https://github.com/oieduardorabelo/openrouter-blood-sdk),
+   streamed text, two or three tools, and a question before a dangerous one. The tests keep a fake model.
+3. **Packages from what worked there:** messages, tools, the agent loop.
+4. **What the agent missed most.** Probably `Store` and ready-made retry.
+5. **Later:** OpenTelemetry, `Cache`, a schema of the answer, Postgres, Redis, search by meaning, time travel inside child graphs.
+6. **CI.**
 
-Steps 3 and 4 can use Blood's `http`, `pg` and `redis` packages. Their TLS is unaudited and not for production yet.
+A real app comes before more core features, so that needs choose them and not a comparison.
 
 ## Different on purpose
 
