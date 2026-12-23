@@ -143,7 +143,7 @@ priv fn remembering(keys: Vec<blood_checkpoint.Key>, parent: blood_checkpoint.Ke
     found
 }
 
-/// Tasks of `key` at this revision that entered a child.
+/// Tasks of `key` at this revision that entered a child, in declared order.
 priv fn tasks_below(keys: Vec<blood_checkpoint.Key>, key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Vec<str> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error } {
     let tasks = Vec<str>.new()
     for k in keys {
@@ -154,6 +154,9 @@ priv fn tasks_below(keys: Vec<blood_checkpoint.Key>, key: blood_checkpoint.Key, 
     for (caller, _, _) in remembering(keys, key)? {
         if caller.revision == revision && !tasks.contains(caller.task) { tasks.push(caller.task.clone()) }
     }
+    // Declared order: `task/2` comes before `task/10`.
+    tasks.sort()
+    tasks.sort_by_key { t => t.len() }
     tasks
 }
 

@@ -103,6 +103,20 @@ test "one node asks two questions, and the order of the answers does not matter"
     }
 }
 
+test "questions come in the order of their tasks, also when the last task asks first" {
+    let w = trip(20)?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let stops = ["stop $i" for i in 0..12]
+        let r = w.start(thread("trip"), "a", Trip { stops: stops.clone() })
+        assert drive_trip(w, mut r)? == Status.Tasks
+        let b = w.open<Leg, Trip, str>(r)?
+        let tickets = b.next(12)?
+        for i in 0..12 { let _ = stay(w, tickets[11 - i], r.state())? }
+        let hotels = [w.question<Leg, Offer, Choice>(q)?.hotel.clone() for q in open_questions(thread("trip"))?]
+        assert hotels == stops
+    }
+}
+
 /// A process that repeats everything after a failed save.
 priv fn stubborn(w: Workflow<Leg>) -> (Vec<str>, u64) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
     let failures: u64 = 0

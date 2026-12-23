@@ -102,7 +102,7 @@ pub fn Workflow.reply<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Wo
     }
 }
 
-/// What a run waits for: its own pause, or those of its child graphs. Empty when nobody has to answer. It needs no
+/// What a run waits for: its own pause, or those of its child graphs in the order of their tasks. Empty when nobody has to answer. It needs no
 /// workflow, so it works for every thread of a saver. When the run moves on meanwhile, a question can be old or missing.
 /// An old one is harmless, because `Run.answer` refuses it.
 pub fn open_questions(key: blood_checkpoint.Key) -> Vec<Question> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error, Error } {
