@@ -3,8 +3,11 @@
 Durable graph workflows in Blood. **Goal:** a run killed at any moment continues with the correct state, and every external
 effect has a key that makes a repeat safe.
 
-**Scope:** the graph core, the runner and the file and SQLite savers. Agents, model providers, `Store` and `Cache` come
-later. Do not start them unless the user asks. `examples/agent` is only an example with a fake model.
+**Direction:** the abilities of LangGraph, made for Blood and safe after a crash. Not its API. `docs/roadmap.md` lists per domain
+what is done and what is missing.
+
+**Scope today:** the graph core, the runner and the file and SQLite savers. Do not start another roadmap item unless the user
+asks. `examples/agent` is only an example with a fake model.
 
 ## Route
 
