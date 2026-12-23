@@ -20,10 +20,10 @@ priv struct Inquiry<Q, A> {
     answer: Option<A>,
 }
 
-priv fn Inquiry.asked<Q, A: std.Clone>(i: Inquiry<Q, A>) -> Asked<A> fails { bloodgraph_checkpoint.Error } {
+priv fn Inquiry.asked<Q, A: std.Clone>(i: Inquiry<Q, A>) -> Asked<A> fails { Error } {
     if i.pause is .Some(pause) && i.answer is .None { return .Open(pause.clone()) }
     if i.pause is .None && i.answer is .Some(answer) { return .Answered(answer.clone()) }
-    fail bloodgraph_checkpoint.Error.Corrupt
+    fail Error { kind: .Save(.Corrupt) }
 }
 
 priv fn Workflow.question_key<T>(w: Workflow<T>, t: Ticket<T>, name: str) -> bloodgraph_checkpoint.Key fails { Error } {
@@ -33,82 +33,79 @@ priv fn Workflow.question_key<T>(w: Workflow<T>, t: Ticket<T>, name: str) -> blo
 /// Save a question to a person, or find its answer. Any node or worker of a durable run can ask, also several questions
 /// with different names. On `.Open` reply with `Reply.Wait` or `Ticket.wait` and do no effects before. Later the same
 /// step runs again and gets the answer. The saved question stands, so a repeat with other data changes nothing.
-pub fn Workflow.ask<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, question: Q) -> Asked<A> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+pub fn Workflow.ask<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, question: Q) -> Asked<A> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let key = w.question_key(t, name)?
-    let .Some(record) = bloodgraph_checkpoint.Checkpointer.latest(key)? else { return w.put_question<T, Q, A>(t, name, .Missing, question)? }
-    codec_beside(w, "question").decode<Inquiry<Q, A>>(record.payload)?.asked()?
+    let .Some(record) = saved_head(key)? else { return w.put_question<T, Q, A>(t, name, .Missing, question)? }
+    unpack<Inquiry<Q, A>>(codec_beside(w, "question"), record.payload)?.asked()?
 }
 
 /// After the answer `wrong`: ask the same person again, for example with a hint in the data. The new question has a new
 /// ID, so a late answer to the old one is refused. When another process asked again first and has a newer answer, you
 /// get that one. So check each answer, in a loop.
-pub fn Workflow.ask_again<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, wrong: A, question: Q) -> Asked<A> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+pub fn Workflow.ask_again<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, wrong: A, question: Q) -> Asked<A> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let key = w.question_key(t, name)?
-    let .Some(record) = bloodgraph_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
-    let now = codec_beside(w, "question").decode<Inquiry<Q, A>>(record.payload)?.asked()?
+    let .Some(record) = saved_head(key)? else { fail Error { kind: .Missing } }
+    let now = unpack<Inquiry<Q, A>>(codec_beside(w, "question"), record.payload)?.asked()?
     if !(now is .Answered(a) && std.json.encode(a) == std.json.encode(wrong)) { return now }
     w.put_question<T, Q, A>(t, name, .At(record.revision), question)?
 }
 
-priv fn Workflow.put_question<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, head: bloodgraph_checkpoint.Head, question: Q) -> Asked<A> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn Workflow.put_question<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, head: bloodgraph_checkpoint.Head, question: Q) -> Asked<A> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let key = w.question_key(t, name)?
     let number: u64 = if head is .At(revision) { revision.number } else { 0 }
     // The step holds the run ID, so a question that was deleted and asked again gets another ID.
     let id = child_id([t.step.clone(), t.task.clone(), name.clone(), "$number"])
     let next = Inquiry<Q, A> { pause: .Some(Pause { name: name.clone(), id: id.clone() }), question: question.clone(), answer: .None }
-    try {
-        let _ = bloodgraph_checkpoint.Checkpointer.commit(key, head, id, codec_beside(w, "question").encode(next)?)?
-        next.asked()?
-    } catch {
+    let payload = pack(codec_beside(w, "question"), next)?
+    let _ = bloodgraph_checkpoint.Checkpointer.commit(key, head, id, payload) catch {
         // Another process of this run asked first. Its question counts.
         bloodgraph_checkpoint.Error.Conflict => {
-            let .Some(first) = bloodgraph_checkpoint.Checkpointer.latest(key)? else { fail bloodgraph_checkpoint.Error.Conflict }
-            codec_beside(w, "question").decode<Inquiry<Q, A>>(first.payload)?.asked()?
+            let .Some(first) = saved_head(key)? else { fail Error { kind: .Save(.Conflict) } }
+            return unpack<Inquiry<Q, A>>(codec_beside(w, "question"), first.payload)?.asked()?
         }
-        _ => ?
+        e => fail from_saver(e),
     }
+    next.asked()?
 }
 
 /// The data of an open question from `open_questions`, to show it. `w` is the workflow that asked, which can be a child
 /// graph. A plain `Reply.Pause` has no data and fails with `Incompatible`.
-pub fn Workflow.question<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, q: Question) -> Q needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
-    let .Some(record) = bloodgraph_checkpoint.Checkpointer.latest(q.key)? else { fail Error.Missing }
-    let saved = codec_beside(w, "question").decode<Inquiry<Q, A>>(record.payload)?
+pub fn Workflow.question<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, q: Question) -> Q needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
+    let .Some(record) = saved_head(q.key)? else { fail Error { kind: .Missing } }
+    let saved = unpack<Inquiry<Q, A>>(codec_beside(w, "question"), record.payload)?
     let _ = saved.asked()?
-    if saved.pause != Option.Some(q.pause.clone()) { fail Error.WrongPause }
+    if saved.pause != Option.Some(q.pause.clone()) { fail Error { kind: .WrongPause } }
     saved.question.clone()
 }
 
 /// Answer a question from any process, then run its workflow again. The first answer counts, and another one fails with
 /// `WrongPause`. After a failed save repeat it: the same answer again changes nothing. Check the answer in the step
 /// that asked, because this runs no handler.
-pub fn Workflow.reply<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, q: Question, answer: A) needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
-    let .Some(record) = bloodgraph_checkpoint.Checkpointer.latest(q.key)? else { fail Error.Missing }
+pub fn Workflow.reply<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, q: Question, answer: A) needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
+    let .Some(record) = saved_head(q.key)? else { fail Error { kind: .Missing } }
     let codec = codec_beside(w, "question")
-    let saved = codec.decode<Inquiry<Q, A>>(record.payload)?
+    let saved = unpack<Inquiry<Q, A>>(codec, record.payload)?
     let _ = saved.asked()?
-    let payload = codec.encode(Inquiry<Q, A> { pause: .None, question: saved.question.clone(), answer: .Some(answer.clone()) })?
+    let payload = pack(codec, Inquiry<Q, A> { pause: .None, question: saved.question.clone(), answer: .Some(answer.clone()) })?
     // Fits only an answer to this one question.
     let write_id = "reply/${q.pause.id}"
     if saved.pause != Option.Some(q.pause.clone()) {
         if record.write_id == write_id && record.payload == payload { return }
-        fail Error.WrongPause
+        fail Error { kind: .WrongPause }
     }
-    try {
-        let _ = bloodgraph_checkpoint.Checkpointer.commit(q.key, .At(record.revision), write_id, payload)?
-    } catch {
-        bloodgraph_checkpoint.Error.Conflict | bloodgraph_checkpoint.Error.WriteIdReused => fail Error.WrongPause,
-        _ => ?
+    let _ = bloodgraph_checkpoint.Checkpointer.commit(q.key, .At(record.revision), write_id, payload) catch {
+        bloodgraph_checkpoint.Error.Conflict | bloodgraph_checkpoint.Error.WriteIdReused => fail Error { kind: .WrongPause },
+        e => fail from_saver(e),
     }
 }
 
 /// What a run waits for: its own pause, or those of its child graphs in the order of their tasks. Empty when nobody has to answer. It needs no
 /// workflow, so it works for every thread of a saver. When the run moves on meanwhile, a question can be old or missing.
 /// An old one is harmless, because `Run.answer` refuses it.
-pub fn open_questions(key: bloodgraph_checkpoint.Key) -> Vec<Question> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_checkpoint.Error, Error } {
-    let below = bloodgraph_checkpoint.Checkpointer.keys(key.thread)?
-    let .Some(record) = bloodgraph_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
-    asked_by(below, key, record)?
+pub fn open_questions(key: bloodgraph_checkpoint.Key) -> Vec<Question> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { Error } {
+    let below = saved_keys(key.thread)?
+    let .Some(record) = saved_head(key)? else { fail Error { kind: .Missing } }
+    asked_by(below, key, record) catch { e => fail from_saver(e) }
 }
 
 /// Open pauses of the children that this task entered.

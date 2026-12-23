@@ -12,7 +12,7 @@ priv fn half_fails(w: Workflow<Leg>, mut b: Batch<Leg, str>, reason: str) -> Vec
     b.settle(move results)?
 }
 
-priv fn trip_states(w: Workflow<Leg>) -> Vec<TaskState> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn trip_states(w: Workflow<Leg>) -> Vec<TaskState> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { Error } {
     states(w.look<Leg, Trip>(thread("trip")) { _ => true }?.tasks<Trip>(thread("trip"))?)
 }
 

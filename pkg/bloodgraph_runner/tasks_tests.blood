@@ -9,7 +9,7 @@ priv fn child_key(parent: bloodgraph_checkpoint.Key, visit: str, name: str) -> b
     key
 }
 
-priv fn tasks_error(s: Snapshot<Trip>, key: bloodgraph_checkpoint.Key) -> Option<bloodgraph_checkpoint.Error> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } {
+priv fn tasks_error(s: Snapshot<Trip>, key: bloodgraph_checkpoint.Key) -> Option<Error> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } {
     let read = try s.tasks<Trip>(key)
     if read is .Err(e) { .Some(e) } else { .None }
 }
@@ -48,7 +48,7 @@ test "a parallel step tells saved, waiting and open tasks apart" {
         assert states(before.tasks<Trip>(thread("trip"))?) == [TaskState.Saved, TaskState.Saved, TaskState.Saved]
         w.join(mut r, b) { s, write => add(s, write.value) }?
         assert drive_trip(w, mut r)? == Status.Finished && open_questions(thread("trip"))?.len() == 0
-        assert tasks_error(before, thread("trip")) == Option.Some(bloodgraph_checkpoint.Error.Conflict)
+        assert tasks_error(before, thread("trip")) == Option.Some(Error { kind: .Save(.Conflict) })
         assert w.look<Leg, Trip>(thread("trip")) { _ => true }?.tasks<Trip>(thread("trip"))?.len() == 0
     }
 }
@@ -60,12 +60,12 @@ test "a saved result of an unknown task is refused" {
         let _ = drive_trip(w, mut r)?
         let s = w.look<Leg, Trip>(thread("trip")) { _ => true }?
         let _ = bloodgraph_checkpoint.TaskJournal.record(thread("trip"), s.revision, "book/7", w.codec.encode("x")?)?
-        assert tasks_error(s, thread("trip")) == Option.Some(bloodgraph_checkpoint.Error.Corrupt)
+        assert tasks_error(s, thread("trip")) == Option.Some(Error { kind: .Save(.Corrupt) })
     }
 }
 
 /// `outer` waits for `middle`, which waits for the desk.
-priv fn relay(middle: Workflow<Solo>, desk: Workflow<Desk>, t: Ticket<Solo>, s: Trip, o: Office) -> (Trip, Reply) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn relay(middle: Workflow<Solo>, desk: Workflow<Desk>, t: Ticket<Solo>, s: Trip, o: Office) -> (Trip, Reply) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     let r = middle.enter<Solo, Solo, Trip>(t, "middle", Trip { stops: [] }) { _ => true }?
     match drive_solo(middle, desk, mut r, o, .None)? {
         .Waiting(pauses) => (s.clone(), .Wait(pauses.clone())),
@@ -79,8 +79,8 @@ test "a single node shows the question of a child of its child" {
     provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let o = office("", false)
         let r = w.start(thread("solo"), "a", Trip { stops: [] })
-        let status = w.run<Solo, Trip, Error>(mut r) { t, s => relay(w, desk, t, s, o) catch { _ => fail Error.Missing } }?
-        let .Waiting(asked) = status else { fail Error.Missing }
+        let status = w.run<Solo, Trip, Error>(mut r) { t, s => relay(w, desk, t, s, o) catch { _ => fail Error { kind: .Missing } } }?
+        let .Waiting(asked) = status else { fail Error { kind: .Missing } }
         let s = w.look<Solo, Trip>(thread("solo")) { _ => true }?
         assert s.next == Next.Node("only")
         let middle = child_key(thread("solo"), "only/0@${s.revision.number}", "middle")
@@ -111,7 +111,7 @@ test "a question from an earlier visit of the node does not count" {
 }
 
 /// The first worker gives up on the question of its child and records a result. The others wait.
-priv fn half(w: Workflow<Leg>, desk: Workflow<Desk>, t: Ticket<Solo>, s: Trip, o: Office) -> (Trip, Reply) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error, Trouble } {
+priv fn half(w: Workflow<Leg>, desk: Workflow<Desk>, t: Ticket<Solo>, s: Trip, o: Office) -> (Trip, Reply) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error, Trouble } {
     let r = w.enter<Solo, Leg, Trip>(t, "trip", Trip { stops: ["Bonn", "Rome"] }) { _ => true }?
     let _ = drive_trip(w, mut r)?
     let b = w.open<Leg, Trip, str>(r)?
@@ -131,10 +131,10 @@ test "a parallel child shows only the questions of its unfinished tasks" {
     provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let o = office("", false)
         let r = w.start(thread("solo"), "a", Trip { stops: [] })
-        let status = w.run<Solo, Trip, Error>(mut r) { t, s => half(many, desk, t, s, o) catch { _ => fail Error.Missing } }?
-        let .Waiting(asked) = status else { fail Error.Missing }
+        let status = w.run<Solo, Trip, Error>(mut r) { t, s => half(many, desk, t, s, o) catch { _ => fail Error { kind: .Missing } } }?
+        let .Waiting(asked) = status else { fail Error { kind: .Missing } }
         let tasks = w.look<Solo, Trip>(thread("solo")) { _ => true }?.tasks<Trip>(thread("solo"))?
-        let .Waiting(open) = tasks[0].state else { fail Error.Missing }
+        let .Waiting(open) = tasks[0].state else { fail Error { kind: .Missing } }
         assert tasks.len() == 1 && open.len() == 1 && asked == [open[0].pause.clone()]
         assert open_questions(thread("solo"))? == open
         assert desk.look<Desk, Booking>(open[0].key) { _ => true }?.progress.state.stop == "Rome"
@@ -147,11 +147,11 @@ test "a paused run has no tasks and needs no journal" {
     provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Disabled, Observer.Silent } {
         paused(w, mut sends)?
         let s = w.look<Step, Payment>(thread("pay")) { p => authorized(p) }?
-        let .Paused(pause) = s.next else { fail Error.NotPaused }
+        let .Paused(pause) = s.next else { fail Error { kind: .NotPaused } }
         assert s.tasks<Payment>(thread("pay"))?.len() == 0
         provide { bloodgraph_checkpoint.TaskJournal.Memory } {
             assert open_questions(thread("pay"))? == [Question { key: thread("pay"), pause: pause.clone() }]
-            let nobody = try { open_questions(thread("nobody"))?.len() > 9 } catch { Error.Missing => true, _ => ? }
+            let nobody = try { open_questions(thread("nobody"))?.len() > 9 } catch { Error { kind: .Missing } => true, _ => ? }
             assert nobody
         }
     }

@@ -49,11 +49,11 @@ priv fn lead(t: Ticket<Leg>, s: Trip) -> (Trip, Reply) {
     }
 }
 
-priv fn drive_trip(w: Workflow<Leg>, mut r: Run<Trip>) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn drive_trip(w: Workflow<Leg>, mut r: Run<Trip>) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     w.run<Leg, Trip, std.tasks.NoError>(mut r) { t, s => lead(t, s) }?
 }
 
-priv fn reopen_trip(w: Workflow<Leg>, name: str, id: str) -> Run<Trip> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn reopen_trip(w: Workflow<Leg>, name: str, id: str) -> Run<Trip> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     w.resume<Leg, Trip>(thread(name), id) { p => p.state.reports <= p.state.rounds }?
 }
 
@@ -83,7 +83,7 @@ priv fn serve(t: Ticket<Desk>, s: Booking, o: Office) -> (Booking, Reply) fails 
     }
 }
 
-priv fn book(w: Workflow<Leg>, desk: Workflow<Desk>, t: Ticket<Leg>, s: Trip, o: Office) -> Done<str> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error, Trouble } {
+priv fn book(w: Workflow<Leg>, desk: Workflow<Desk>, t: Ticket<Leg>, s: Trip, o: Office) -> Done<str> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error, Trouble } {
     let stop = s.stops[t.index].clone()
     let r = desk.enter<Leg, Desk, Booking>(t, "booking", Booking { stop: stop.clone(), asks: stop == "Rome" }) { p => p.state.code != "" || p.position.outcomes.len() == 0 }?
     let status = desk.run<Desk, Booking, Trouble>(mut r) { d, b => serve(d, b, o)? }?
@@ -95,7 +95,7 @@ priv fn book(w: Workflow<Leg>, desk: Workflow<Desk>, t: Ticket<Leg>, s: Trip, o:
     w.record(t, [bloodgraph.Write { field: "booked", value: r.state().code.clone() }])
 }
 
-priv fn book_all(w: Workflow<Leg>, desk: Workflow<Desk>, mut r: Run<Trip>, active: u64, o: Office) -> Option<Trouble> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer, std.tasks.Tasks } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn book_all(w: Workflow<Leg>, desk: Workflow<Desk>, mut r: Run<Trip>, active: u64, o: Office) -> Option<Trouble> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer, std.tasks.Tasks } fails { Error } {
     let b = w.open<Leg, Trip, str>(r)?
     while true {
         let tickets = b.next(active)?
@@ -217,7 +217,7 @@ test "nested children keep the whole path of their parents" {
                 assert outer.len() == 2 && !ids.contains(child.id)
                 ids.push(child.id.clone())
                 let _ = desk.run<Desk, Booking, Error>(mut child) { d, s =>
-                    let leaf = desk.enter<Desk, Desk, Booking>(d, "x", Booking { stop: "Oslo" }) { _ => true } catch { _ => fail Error.Missing }
+                    let leaf = desk.enter<Desk, Desk, Booking>(d, "x", Booking { stop: "Oslo" }) { _ => true } catch { _ => fail Error { kind: .Missing } }
                     let inner = scope_of(leaf)
                     assert inner.len() == 4 && inner[0] == outer[0] && inner[1] == outer[1]
                     assert !paths.contains(inner)
@@ -275,7 +275,7 @@ test "a child of an ephemeral run cannot save" {
             let _ = desk.enter<Leg, Desk, Booking>(tickets[0], "booking", Booking { stop: "Oslo" }) { _ => true }?
             false
         } catch {
-            Error.WrongMode => true,
+            Error { kind: .WrongMode } => true,
             _ => ?
         }
         assert refused
@@ -290,7 +290,7 @@ test "too many workers fail before the first one starts" {
             let _ = drive_trip(w, mut r)?
             false
         } catch {
-            bloodgraph.Error { kind, .. } => kind == .Exhausted,
+            Error { kind: .Graph(e) } => e.kind == .Exhausted,
             _ => ?
         }
         assert exhausted && Log.events() == [Event.Committed { step: 0 }, Event.Started { node: "plan", step: 0 }, Event.Failed { node: "plan", step: 0 }]
@@ -308,7 +308,7 @@ priv fn solo() -> Workflow<Solo> fails { bloodgraph.Error } {
     Workflow { graph, codec: codec("solo"), limit: 1 }
 }
 
-priv fn delegate(desk: Workflow<Desk>, t: Ticket<Solo>, s: Trip, o: Office, answer: Option<Pause>) -> (Trip, Reply) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error, Trouble } {
+priv fn delegate(desk: Workflow<Desk>, t: Ticket<Solo>, s: Trip, o: Office, answer: Option<Pause>) -> (Trip, Reply) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error, Trouble } {
     let r = desk.enter<Solo, Desk, Booking>(t, "booking", Booking { stop: "Rome", asks: true }) { _ => true }?
     if answer is .Some(a) && r.pause() == Option.Some(a.clone()) { r.answer(a) { mut b => b.confirmed = true }? }
     let status = desk.run<Desk, Booking, Trouble>(mut r) { d, b => serve(d, b, o)? }?
@@ -318,9 +318,9 @@ priv fn delegate(desk: Workflow<Desk>, t: Ticket<Solo>, s: Trip, o: Office, answ
     }
 }
 
-priv fn drive_solo(w: Workflow<Solo>, desk: Workflow<Desk>, mut r: Run<Trip>, o: Office, answer: Option<Pause>) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn drive_solo(w: Workflow<Solo>, desk: Workflow<Desk>, mut r: Run<Trip>, o: Office, answer: Option<Pause>) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     w.run<Solo, Trip, Error>(mut r) { t, s =>
-        delegate(desk, t, s, o, answer) catch { _ => fail Error.Missing }
+        delegate(desk, t, s, o, answer) catch { _ => fail Error { kind: .Missing } }
     }?
 }
 
@@ -330,15 +330,15 @@ test "a parent waits for its child, survives a restart and finds the same child"
     provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Recording } {
         let o = office("", false)
         let r = w.start(thread("solo"), "a", Trip { stops: [] })
-        let .Waiting(asked) = drive_solo(w, desk, mut r, o, .None)? else { fail Error.Missing }
+        let .Waiting(asked) = drive_solo(w, desk, mut r, o, .None)? else { fail Error { kind: .Missing } }
         assert asked.len() == 1 && asked[0].name == "confirm"
         assert Log.events().contains(Event.Paused { pause: "confirm" })
-        let .Some(before) = bloodgraph_checkpoint.Checkpointer.latest(thread("solo"))? else { fail Error.Missing }
+        let .Some(before) = bloodgraph_checkpoint.Checkpointer.latest(thread("solo"))? else { fail Error { kind: .Missing } }
         assert r.state().reports == 0
         let again = w.resume<Solo, Trip>(thread("solo"), "b") { _ => true }?
         let wrong = Pause { name: "confirm", id: "old" }
         assert drive_solo(w, desk, mut again, o, .Some(wrong))? == Status.Waiting(asked.clone())
-        let .Some(after) = bloodgraph_checkpoint.Checkpointer.latest(thread("solo"))? else { fail Error.Missing }
+        let .Some(after) = bloodgraph_checkpoint.Checkpointer.latest(thread("solo"))? else { fail Error { kind: .Missing } }
         assert before.revision == after.revision
         assert drive_solo(w, desk, mut again, o, .Some(asked[0].clone()))? == Status.Finished
         assert again.state().booked == ["R-Rome"]
@@ -354,7 +354,7 @@ test "a wait without a question is refused" {
             let _ = w.run<Solo, Trip, std.tasks.NoError>(mut r) { _, s => (s.clone(), .Wait([])) }?
             false
         } catch {
-            Error.NotPaused => true,
+            Error { kind: .NotPaused } => true,
             _ => ?
         }
         assert refused
@@ -370,7 +370,7 @@ test "a wait without a question is refused" {
             let _ = b.settle(move results)?
             false
         } catch {
-            Error.NotPaused => true,
+            Error { kind: .NotPaused } => true,
             _ => ?
         }
         assert refused
@@ -398,7 +398,7 @@ test "waiting workers list their questions and let their siblings finish" {
             w.join(mut r, b) { s, write => add(s, write.value) }?
             false
         } catch {
-            Error.Unsettled => true,
+            Error { kind: .Unsettled } => true,
             _ => ?
         }
         assert refused && !Log.events().contains(Event.Returned { node: "book/0", step: 1 })
@@ -428,7 +428,7 @@ test "waiting workers list their questions and let their siblings finish" {
     }
 }
 
-priv fn book_or_wait(w: Workflow<Leg>, desk: Workflow<Desk>, t: Ticket<Leg>, s: Trip, o: Office, answers: Vec<Pause>) -> Done<str> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error, Trouble } {
+priv fn book_or_wait(w: Workflow<Leg>, desk: Workflow<Desk>, t: Ticket<Leg>, s: Trip, o: Office, answers: Vec<Pause>) -> Done<str> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error, Trouble } {
     let stop = s.stops[t.index].clone()
     let r = desk.enter<Leg, Desk, Booking>(t, "booking", Booking { stop: stop.clone(), asks: stop != "Oslo" }) { _ => true }?
     for a in answers { if r.pause() == Option.Some(a.clone()) { r.answer(a) { mut b => b.confirmed = true }? } }
@@ -448,19 +448,19 @@ test "the write ID does not grow with the depth of children" {
                 entered = .Some(t.clone())
                 (s.clone(), .Stop)
             }?
-            let .Some(t) = entered else { fail Error.Missing }
+            let .Some(t) = entered else { fail Error { kind: .Missing } }
             last = .Some(t.clone())
             r = w.enter<Solo, Solo, Trip>(t, "x", Trip { stops: [] }) { _ => true }?
         }
         // Also when the deepest child continues after a restart.
-        let .Some(t) = last else { fail Error.Missing }
+        let .Some(t) = last else { fail Error { kind: .Missing } }
         for reply in [Reply.Stop, Reply.Next(.Plain)] {
             let again = w.enter<Solo, Solo, Trip>(t, "x", Trip { stops: [] }) { _ => true }?
             let _ = w.run<Solo, Trip, std.tasks.NoError>(mut again) { _, s => (s.clone(), reply.clone()) }?
         }
         let ids = Vec<str>.new()
         for key in bloodgraph_checkpoint.Checkpointer.keys("deep")? {
-            let .Some(record) = bloodgraph_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
+            let .Some(record) = bloodgraph_checkpoint.Checkpointer.latest(key)? else { fail Error { kind: .Missing } }
             assert record.write_id.len() < 100 && !ids.contains(record.write_id)
             ids.push(record.write_id.clone())
         }
@@ -502,7 +502,7 @@ test "children of finished steps can go, and the open ones stay" {
         assert prune_children(thread("trip"))? == 3
         assert bloodgraph_checkpoint.Checkpointer.keys("trip")?.len() == 2
         assert desk.look<Desk, Booking>(own) { _ => true }?.next == Next.Finished
-        let nobody = try { prune_children(thread("nobody"))? > 9 } catch { Error.Missing => true, _ => ? }
+        let nobody = try { prune_children(thread("nobody"))? > 9 } catch { Error { kind: .Missing } => true, _ => ? }
         assert nobody
     }
 }
@@ -520,7 +520,7 @@ test "a second child with the same name in one step is the first one" {
                     let child = desk.enter<Solo, Desk, Booking>(t, name, Booking { stop: stop.clone() }) { _ => true }?
                     let _ = desk.run<Desk, Booking, Trouble>(mut child) { d, b => serve(d, b, o)? }?
                     child.state().code.clone()
-                } catch { _ => fail Error.Missing }
+                } catch { _ => fail Error { kind: .Missing } }
                 next = add(next, code)
             }
             (next, .Next(.Plain))
@@ -571,7 +571,7 @@ priv fn check_page(t: Ticket<Review>, s: Page) -> (Page, Reply) {
 }
 
 /// The whole child graph is one node of its parent, and both have the same state type.
-priv fn as_node<P, T: std.Clone>(child: Workflow<T>, t: Ticket<P>, s: Page, answer: Option<Pause>, handle: |Ticket<T>, Page| -> (Page, Reply) from {}) -> (Page, Reply) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn as_node<P, T: std.Clone>(child: Workflow<T>, t: Ticket<P>, s: Page, answer: Option<Pause>, handle: |Ticket<T>, Page| -> (Page, Reply) from {}) -> (Page, Reply) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     let r = child.enter<P, T, Page>(t, "graph", s) { _ => true }?
     if answer is .Some(a) && r.pause() == Option.Some(a.clone()) { r.answer(a) { mut p => p.approved = true }? }
     match child.run<T, Page, std.tasks.NoError>(mut r, handle)? {
@@ -580,14 +580,14 @@ priv fn as_node<P, T: std.Clone>(child: Workflow<T>, t: Ticket<P>, s: Page, answ
         .Waiting(all) => (s.clone(), .Wait(all.clone())),
         .Stopped => (s.clone(), .Stop),
         // A child with a parallel step needs `open` and `join` here.
-        .Tasks => fail Error.NotParallel,
+        .Tasks => fail Error { kind: .NotParallel },
     }
 }
 
-priv fn drive_press(w: Workflow<Press>, child: Workflow<Review>, mut r: Run<Page>, answer: Option<Pause>) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn drive_press(w: Workflow<Press>, child: Workflow<Review>, mut r: Run<Page>, answer: Option<Pause>) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     w.run<Press, Page, Error>(mut r) { t, s =>
         match t.tag {
-            .Review => as_node<Press, Review>(child, t, s, answer) { c, p => check_page(c, p) } catch { _ => fail Error.Missing },
+            .Review => as_node<Press, Review>(child, t, s, answer) { c, p => check_page(c, p) } catch { _ => fail Error { kind: .Missing } },
             .Print => (Page { printed: true, ..s.clone() }, .Next(.Plain)),
         }
     }?
@@ -598,7 +598,7 @@ test "recipe: a whole graph is one node" {
     let child = review()?
     provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start(thread("t"), "a", Page { text: " hello " })
-        let .Waiting(asked) = drive_press(w, child, mut r, .None)? else { fail Error.NotPaused }
+        let .Waiting(asked) = drive_press(w, child, mut r, .None)? else { fail Error { kind: .NotPaused } }
         assert r.state().text == " hello "
         let next = w.resume<Press, Page>(thread("t"), "b") { _ => true }?
         assert drive_press(w, child, mut next, .Some(asked[0].clone()))? == Status.Finished

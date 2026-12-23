@@ -47,12 +47,12 @@ priv fn words_in(text: str) -> u64 {
 }
 
 /// `None`: a signal stopped it. The same command continues.
-priv fn total(id: str, files: Vec<str>, signals: std.sys.SignalWatcher) -> Option<Job> needs { std.sys.Signals, bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError, std.os.Errno } {
+priv fn total(id: str, files: Vec<str>, signals: std.sys.SignalWatcher) -> Option<Job> needs { std.sys.Signals, bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError, std.os.Errno } {
     let w = workflow()?
     let key = bloodgraph_checkpoint.Key { thread: id.clone() }
     let invocation = std.text.to_hex(std.sys.Random.bytes(16)?)
     let run = w.resume<Step, Job>(key, invocation) { _ => true } catch {
-        bloodgraph_runner.Error.Missing => w.start(key, invocation, Job { files: files.clone() }),
+        bloodgraph_runner.Error { kind: .Missing } => w.start(key, invocation, Job { files: files.clone() }),
         _ => ?
     }
     let stopping = false
@@ -93,7 +93,7 @@ priv fn release(move signals: std.sys.SignalWatcher) needs { std.sys.Signals, st
     std.sys.SignalWatcher.close(move signals) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot release the signals") }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError, std.os.Errno } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError, std.os.Errno } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "graph" {
         std.sys.Stdio.write_out(bloodgraph.svg(workflow()?.graph.graph()))?

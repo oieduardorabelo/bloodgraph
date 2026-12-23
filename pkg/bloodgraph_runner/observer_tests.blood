@@ -66,7 +66,7 @@ test "a failed save reports no commit until the save is repeated" {
                 let _ = drive(w, mut r, mut calls)?
                 false
             } catch {
-                bloodgraph_checkpoint.Error.Unavailable | bloodgraph_checkpoint.Error.CommitUnknown => true,
+                Error { kind: .Save(.Unavailable) } | Error { kind: .Save(.CommitUnknown) } => true,
                 _ => ?
             }
             let expected = Vec<Event>.new()
@@ -95,7 +95,7 @@ test "a failing handler and a wrong route report a failure and no proposal" {
             let _ = w.run_ephemeral<Step, Payment, Offline>(mut r) { _, s => (s.clone(), .Next(.Branch("nowhere"))) }?
             false
         } catch {
-            bloodgraph.Error { kind, .. } => kind == .UnknownOutcome,
+            Error { kind: .Graph(e) } => e.kind == .UnknownOutcome,
             _ => ?
         }
         assert offline && lost
@@ -147,7 +147,7 @@ test "a stale writer and a used up step limit end the trace with their reason" {
             let _ = drive(w, mut stale, mut calls)?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Conflict => true,
+            Error { kind: .Save(.Conflict) } => true,
             _ => ?
         }
         assert conflict && calls == 0
@@ -159,7 +159,7 @@ test "a stale writer and a used up step limit end the trace with their reason" {
             let _ = drive(w, mut r, mut calls)?
             false
         } catch {
-            bloodgraph.Error { kind, .. } => kind == .Exhausted,
+            Error { kind: .Graph(e) } => e.kind == .Exhausted,
             _ => ?
         }
         let events = Log.events()

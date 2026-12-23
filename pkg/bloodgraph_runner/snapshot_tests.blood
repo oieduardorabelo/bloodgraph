@@ -1,6 +1,6 @@
 namespace bloodgraph_runner
 
-priv fn seen(w: Workflow<Step>) -> (Next, bloodgraph_checkpoint.Revision) needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn seen(w: Workflow<Step>) -> (Next, bloodgraph_checkpoint.Revision) needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let s = w.look<Step, Payment>(thread("pay")) { p => authorized(p) }?
     (s.next, s.revision)
 }
@@ -22,7 +22,7 @@ test "look names the pause, the next node and the end, and changes nothing" {
         assert drive_payment(w, mut r, true, mut sends)? == Status.Finished && sends == 1
         assert seen(w)?.0 == Next.Finished
         let s = w.look<Step, Payment>(thread("pay")) { p => authorized(p) }?
-        let .Some(record) = bloodgraph_checkpoint.Checkpointer.latest(thread("pay"))? else { fail Error.Missing }
+        let .Some(record) = bloodgraph_checkpoint.Checkpointer.latest(thread("pay"))? else { fail Error { kind: .Missing } }
         assert s.progress.state.sent && s.revision == record.revision && s.saved_at == record.saved_at
     }
 }
@@ -48,13 +48,13 @@ test "look tells a run without steps from a finished one" {
 }
 
 /// True when `look` fails with `expected`.
-priv fn look_fails(w: Workflow<Count>, consistent: bool, expected: bloodgraph_checkpoint.Error) -> bool needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn look_fails(w: Workflow<Count>, consistent: bool, expected: bloodgraph_checkpoint.Error) -> bool needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     try {
         let _ = w.look<Count, Counter>(thread("t")) { _ => consistent }?
         false
     } catch {
-        bloodgraph_checkpoint.Error.Corrupt => expected == .Corrupt,
-        bloodgraph_checkpoint.Error.Incompatible => expected == .Incompatible,
+        Error { kind: .Save(.Corrupt) } => expected == .Corrupt,
+        Error { kind: .Save(.Incompatible) } => expected == .Incompatible,
         _ => ?
     }
 }
@@ -66,7 +66,7 @@ test "look refuses a missing, foreign or inconsistent run" {
             let _ = w.look<Count, Counter>(thread("t")) { _ => true }?
             false
         } catch {
-            Error.Missing => true,
+            Error { kind: .Missing } => true,
             _ => ?
         }
         let calls: u64 = 0

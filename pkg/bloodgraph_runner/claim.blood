@@ -32,13 +32,13 @@ priv fn claim_key<T>(w: Workflow<T>, t: Ticket<T>, name: str) -> bloodgraph_chec
 /// Call it right before an effect that must not repeat without a check, when the service ignores `Ticket.key`. The claim is
 /// saved before you get `Mine`. Each later call of this step gets `Unsure`, also after a restart. There is no call for
 /// "done": the save of the step ends it. Use one name per effect, and never `Reply.Pause` in such a step.
-pub fn Workflow.claim<T>(w: Workflow<T>, t: Ticket<T>, name: str) -> Claim needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+pub fn Workflow.claim<T>(w: Workflow<T>, t: Ticket<T>, name: str) -> Claim needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     take_claim(w, t, name, .None)?
 }
 
 /// You checked that the effect of claim `number` did not happen, or a person allows a repeat. Takes the claim for one more
 /// try. Only one caller gets `Mine` for a number. Stop other processes of this run first, because one can still do the effect.
-pub fn Workflow.claim_after_check<T>(w: Workflow<T>, t: Ticket<T>, name: str, number: u64) -> Claim needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+pub fn Workflow.claim_after_check<T>(w: Workflow<T>, t: Ticket<T>, name: str, number: u64) -> Claim needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     take_claim(w, t, name, .Some(number))?
 }
 
@@ -53,7 +53,7 @@ pub enum Permit<A> { Mine { again: bool }, Waits(Pause), Refused(A), Taken }
 /// `repeat` says if an answer allows one more try. When that one dies too, there is a new question.
 /// Stop other processes of this run before somebody allows a repeat, because one can still do the effect.
 /// Call it right before the effect: `w.claim_or_ask<Step, Payment, Verdict>(t, "pay", payment) { a => a == .Repeat }`.
-pub fn Workflow.claim_or_ask<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, question: Q, repeat: |A| -> bool from {}) -> Permit<A> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+pub fn Workflow.claim_or_ask<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, question: Q, repeat: |A| -> bool from {}) -> Permit<A> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let .Unsure { number, .. } = w.claim(t, name)? else { return .Mine { again: false } }
     // With `claim@` no other question can have this name, and with the number an old answer never allows a new repeat.
     match w.ask<T, Q, A>(t, "$CLAIM$name $number", question)? {
@@ -65,20 +65,20 @@ pub fn Workflow.claim_or_ask<T, Q: std.Json + std.Clone, A: std.Json + std.Clone
     }
 }
 
-priv fn take_claim<T>(w: Workflow<T>, t: Ticket<T>, name: str, checked: Option<u64>) -> Claim needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn take_claim<T>(w: Workflow<T>, t: Ticket<T>, name: str, checked: Option<u64>) -> Claim needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let key = claim_key(w, t, name)?
     // Unique per call, so two callers never share one save.
     let write_id = child_id([new_attempt(t.step), t.task.clone(), name.clone()])
-    let seal = codec_beside(w, "claim").encode(Seal { claimed_by: t.attempt.clone() })?
+    let seal = pack(codec_beside(w, "claim"), Seal { claimed_by: t.attempt.clone() })?
     while true {
-        let head = match bloodgraph_checkpoint.Checkpointer.latest(key)? {
+        let head = match saved_head(key)? {
             .None => {
-                if checked.is_some() { fail Error.Missing }
+                if checked.is_some() { fail Error { kind: .Missing } }
                 bloodgraph_checkpoint.Head.Missing
             }
             .Some(r) => {
                 let number = r.revision.number
-                let _ = codec_beside(w, "claim").decode<Seal>(r.payload)?
+                let _ = unpack<Seal>(codec_beside(w, "claim"), r.payload)?
                 if checked != Option.Some(number) { return .Unsure { number, since: r.saved_at } }
                 bloodgraph_checkpoint.Head.At(r.revision)
             }
@@ -86,23 +86,23 @@ priv fn take_claim<T>(w: Workflow<T>, t: Ticket<T>, name: str, checked: Option<u
         let _ = bloodgraph_checkpoint.Checkpointer.commit(key, head, write_id, seal) catch {
             bloodgraph_checkpoint.Error.CommitUnknown => bloodgraph_checkpoint.Checkpointer.commit(key, head, write_id, seal) catch {
                 bloodgraph_checkpoint.Error.Conflict => continue,
-                _ => ?
+                e => fail from_saver(e),
             },
             // Another caller was first. Look what it left.
             bloodgraph_checkpoint.Error.Conflict => continue,
-            _ => ?
+            e => fail from_saver(e),
         }
         return .Mine
     }
-    fail bloodgraph_checkpoint.Error.Conflict
+    fail Error { kind: .Save(.Conflict) }
 }
 
 /// Claims without a saved result in the current step of a run, child graphs included. For people and tools, for example
 /// before `migrate` or `fork`, which start without claims. Like `open_questions` it needs no workflow and is no snapshot.
-pub fn open_claims(key: bloodgraph_checkpoint.Key) -> Vec<OpenClaim> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_checkpoint.Error, Error } {
-    let keys = bloodgraph_checkpoint.Checkpointer.keys(key.thread)?
-    let .Some(record) = bloodgraph_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
-    claims_below(keys, key, record.revision)?
+pub fn open_claims(key: bloodgraph_checkpoint.Key) -> Vec<OpenClaim> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { Error } {
+    let keys = saved_keys(key.thread)?
+    let .Some(record) = saved_head(key)? else { fail Error { kind: .Missing } }
+    claims_below(keys, key, record.revision) catch { e => fail from_saver(e) }
 }
 
 priv fn claims_below(keys: Vec<bloodgraph_checkpoint.Key>, key: bloodgraph_checkpoint.Key, revision: bloodgraph_checkpoint.Revision) -> Vec<OpenClaim> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_checkpoint.Error } {

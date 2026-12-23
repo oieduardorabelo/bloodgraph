@@ -21,7 +21,7 @@ The codec `Identity` holds the graph name and three versions. Raise one when old
 
 ```blood
 let run = w.resume<Step, Job>(key, invocation) { _ => true } catch {
-    bloodgraph_runner.Error.Missing => w.start(key, invocation, Job { files: files.clone() }),
+    bloodgraph_runner.Error { kind: .Missing } => w.start(key, invocation, Job { files: files.clone() }),
     _ => ?
 }
 ```
@@ -29,7 +29,17 @@ let run = w.resume<Step, Job>(key, invocation) { _ => true } catch {
 - `key` names the run. `invocation` must be new for each process, for example 16 random bytes.
 - The closure can compare the saved state with its route. Return false to refuse the save.
 - `run` continues until the end, a pause, a fan-out or a stop, and returns a `Status`.
-- After an error from the saver, call `run` again.
+- After `Unavailable` or `CommitUnknown` from the saver, call `run` again. After `Conflict` another process went on, so `resume` first.
+- Every call of `bloodgraph_runner` fails with one type, `Error { kind }`. `kind` also holds an error of the saver, `.Save(e)`, or of
+  the graph, `.Graph(e)`. So one arm is enough for all, next to the errors of your own handler:
+
+```blood
+w.run<Step, Job, Offline>(mut run) { t, s => work(t, s)? } catch {
+    Offline {} => retry_later(),
+    bloodgraph_runner.Error { kind: .Save(.Conflict) } => stop("another process works on this run"),
+    bloodgraph_runner.Error { kind } => stop(message(kind)),
+}
+```
 
 A handler gets a `Ticket` and the state. It returns the next state and a reply: `.Next(outcome)`, `.Pause(name)`,
 `.Wait(pauses)` or `.Stop`. Send `Ticket.key` with every external effect. `Ticket.steps_left` tells a loop when to end by itself,

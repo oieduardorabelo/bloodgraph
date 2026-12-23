@@ -30,7 +30,7 @@ priv layer Mail.Forgets: Mail needs { Mail } {
     }
 }
 
-priv fn trouble(command: Command, invocation: str) -> Option<Trouble> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, Model, Mail, Screen } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error } {
+priv fn trouble(command: Command, invocation: str) -> Option<Trouble> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, Model, Mail, Screen } fails { bloodgraph.Error, bloodgraph_runner.Error } {
     try {
         chat(command, "t", invocation)?
         .None
@@ -41,13 +41,13 @@ priv fn trouble(command: Command, invocation: str) -> Option<Trouble> needs { bl
     }
 }
 
-priv fn saved() -> (Vec<Message>, bloodgraph_runner.Next) needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error } {
+priv fn saved() -> (Vec<Message>, bloodgraph_runner.Next) needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph.Error, bloodgraph_runner.Error } {
     let s = workflow()?.look<Step, Chat>(bloodgraph_checkpoint.Key { thread: "t" }) { _ => true }?
     (s.progress.state.messages.clone(), s.next)
 }
 
 /// Answers the open question.
-priv fn reply(decision: Decision) -> Command needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error } {
+priv fn reply(decision: Decision) -> Command needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph.Error, bloodgraph_runner.Error } {
     let question = if saved()?.1 is .Paused(p) { question_of(p) } else { "" }
     .Answer { decision, question }
 }
@@ -84,7 +84,7 @@ test "a denied mail stays here, and the chat goes on" {
             chat(late, "t", "c")?
             false
         } catch {
-            bloodgraph_runner.Error.NotPaused => true,
+            bloodgraph_runner.Error { kind: .NotPaused } => true,
             _ => ?
         }
         assert nothing
@@ -96,7 +96,7 @@ test "a denied mail stays here, and the chat goes on" {
                 chat(late, "t", "f$i")?
                 false
             } catch {
-                bloodgraph_runner.Error.WrongPause => true,
+                bloodgraph_runner.Error { kind: .WrongPause } => true,
                 _ => ?
             }
             assert refused

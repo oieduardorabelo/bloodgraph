@@ -61,15 +61,16 @@ pub struct Batch<T, U> {
     priv slots: Vec<Slot<U>>,
 }
 
-pub fn Workflow.open<T: std.Clone, S, U: std.Json>(w: Workflow<T>, r: Run<S>) -> Batch<T, U> needs { bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+pub fn Workflow.open<T: std.Clone, S, U: std.Json>(w: Workflow<T>, r: Run<S>) -> Batch<T, U> needs { bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     let b = new_batch<T, S, U>(w, r)?
-    let .Some(p) = parent_of(r) else { fail Error.WrongMode }
-    bloodgraph_checkpoint.TaskJournal.forget(p.key, p.revision)?
-    for saved in bloodgraph_checkpoint.TaskJournal.completed(p.key, p.revision)? {
+    let .Some(p) = parent_of(r) else { fail Error { kind: .WrongMode } }
+    bloodgraph_checkpoint.TaskJournal.forget(p.key, p.revision) catch { e => fail from_saver(e) }
+    let done = bloodgraph_checkpoint.TaskJournal.completed(p.key, p.revision) catch { e => fail from_saver(e) }
+    for saved in done {
         let place = Option<u64>.None
         for i in 0..b.tickets.len() { if b.tickets[i].task == saved.task { place = .Some(i) } }
-        let .Some(i) = place else { fail bloodgraph_checkpoint.Error.Corrupt }
-        b.slots[i] = .Back(.Finished(w.codec.decode<Vec<bloodgraph.Write<U>>>(saved.payload)?))
+        let .Some(i) = place else { fail Error { kind: .Save(.Corrupt) } }
+        b.slots[i] = .Back(.Finished(unpack<Vec<bloodgraph.Write<U>>>(w.codec, saved.payload)?))
     }
     for i in 0..b.tickets.len() {
         if b.slots[i] is .Back(_) { Observer.emit(b.source, .Recovered { node: b.tickets[i].task.clone(), step: b.step }) }
@@ -77,19 +78,19 @@ pub fn Workflow.open<T: std.Clone, S, U: std.Json>(w: Workflow<T>, r: Run<S>) ->
     b
 }
 
-pub fn Workflow.open_ephemeral<T: std.Clone, S, U>(w: Workflow<T>, r: Run<S>) -> Batch<T, U> fails { bloodgraph.Error, Error } {
-    if r.mode is .Durable { .. } { fail Error.WrongMode }
+pub fn Workflow.open_ephemeral<T: std.Clone, S, U>(w: Workflow<T>, r: Run<S>) -> Batch<T, U> fails { Error } {
+    if r.mode is .Durable { .. } { fail Error { kind: .WrongMode } }
     new_batch<T, S, U>(w, r)?
 }
 
-priv fn new_batch<T: std.Clone, S, U>(w: Workflow<T>, r: Run<S>) -> Batch<T, U> fails { bloodgraph.Error, Error } {
+priv fn new_batch<T: std.Clone, S, U>(w: Workflow<T>, r: Run<S>) -> Batch<T, U> fails { Error } {
     expect_workflow<T, S>(w, r)?
-    if r.pending.is_some() { fail Error.Unsettled }
-    let ready = r.confirmed.cursor.ready()?
-    let .Tasks(nodes) = ready else { fail Error.NotParallel }
+    if r.pending.is_some() { fail Error { kind: .Unsettled } }
+    let ready = r.confirmed.cursor.ready() catch { e => fail from_graph(e) }
+    let .Tasks(nodes) = ready else { fail Error { kind: .NotParallel } }
     let b = Batch<T, U> { id: step_id(r), source: source_of(r), step: r.confirmed.progress.position.outcomes.len(), tickets: [], slots: [] }
     for i in 0..nodes.len() {
-        b.tickets.push(new_ticket<T, S>(w, r, nodes[i], i)?)
+        b.tickets.push(new_ticket<T, S>(w, r, nodes[i], i) catch { e => fail from_graph(e) })
         b.slots.push(.Waiting)
     }
     b
@@ -98,8 +99,8 @@ priv fn new_batch<T: std.Clone, S, U>(w: Workflow<T>, r: Run<S>) -> Batch<T, U> 
 /// The next unfinished tasks in declared order, at most `active`. Settle them before you ask again.
 /// Empty means that the batch can join, unless `pauses` has open questions.
 pub fn Batch.next<T: std.Clone, U>(mut b: Batch<T, U>, active: u64) -> Vec<Ticket<T>> needs { Observer } fails { Error } {
-    if active == 0 { fail Error.NoCapacity }
-    if b.out() > 0 { fail Error.Unsettled }
+    if active == 0 { fail Error { kind: .NoCapacity } }
+    if b.out() > 0 { fail Error { kind: .Unsettled } }
     let tickets = Vec<Ticket<T>>.new()
     for i in 0..b.tickets.len() {
         if tickets.len() == active { break }
@@ -141,7 +142,7 @@ priv fn Batch.owner<T, U>(b: Batch<T, U>, task: str, batch: str, taken: Vec<u64>
 /// Keeps finished results and returns every error, in the order of `results`. Tasks without a result can run again, and
 /// `Snapshot.tasks` shows them as `Failed`. A set with a wrong result is refused as a whole.
 pub fn Batch.settle<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U>, E>>) -> Vec<E> needs { bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
-    if b.source is .Ephemeral(_) { fail Error.WrongMode }
+    if b.source is .Ephemeral(_) { fail Error { kind: .WrongMode } }
     let out = [i for i in 0..b.slots.len() if b.slots[i] is .Out]
     let failures = take_results<T, U, E>(mut b, move results)?
     for i in out { if b.slots[i] is .Waiting { note_try(b.tickets[i], .None) } }
@@ -149,17 +150,17 @@ pub fn Batch.settle<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U
 }
 
 pub fn Batch.settle_ephemeral<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U>, E>>) -> Vec<E> needs { Observer } fails { Error } {
-    if b.source is .Durable(_) { fail Error.WrongMode }
+    if b.source is .Durable(_) { fail Error { kind: .WrongMode } }
     take_results<T, U, E>(mut b, move results)?
 }
 
 priv fn take_results<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U>, E>>) -> Vec<E> needs { Observer } fails { Error } {
-    if results.len() > b.out() { fail Error.WrongBatch }
+    if results.len() > b.out() { fail Error { kind: .WrongBatch } }
     let taken = Vec<u64>.new()
     for result in results {
         if result is .Ok(done) {
-            let .Some(i) = b.owner(done.task, done.batch, taken) else { fail Error.WrongBatch }
-            if done.result is .Paused(pauses) && pauses.len() == 0 { fail Error.NotPaused }
+            let .Some(i) = b.owner(done.task, done.batch, taken) else { fail Error { kind: .WrongBatch } }
+            if done.result is .Paused(pauses) && pauses.len() == 0 { fail Error { kind: .NotPaused } }
             taken.push(i)
         }
     }
@@ -193,13 +194,13 @@ priv fn take_results<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<
 }
 
 /// `apply` gets every write in declared task order. The next `run` saves state and route together.
-pub fn Workflow.join<T, S: std.Clone, U: std.Clone>(w: Workflow<T>, mut r: Run<S>, b: Batch<T, U>, apply: |S, bloodgraph.Write<U>| -> S from {}) needs { Observer } fails { bloodgraph.Error, Error } {
+pub fn Workflow.join<T, S: std.Clone, U: std.Clone>(w: Workflow<T>, mut r: Run<S>, b: Batch<T, U>, apply: |S, bloodgraph.Write<U>| -> S from {}) needs { Observer } fails { Error } {
     expect_workflow<T, S>(w, r)?
-    if r.pending.is_some() { fail Error.Unsettled }
-    if b.id != step_id(r) { fail Error.WrongBatch }
+    if r.pending.is_some() { fail Error { kind: .Unsettled } }
+    if b.id != step_id(r) { fail Error { kind: .WrongBatch } }
     let writes = Vec<bloodgraph.Write<U>>.new()
     for slot in b.slots {
-        let .Back(.Finished(list)) = slot else { fail Error.Unsettled }
+        let .Back(.Finished(list)) = slot else { fail Error { kind: .Unsettled } }
         for write in list { writes.push(bloodgraph.Write { field: write.field.clone(), value: write.value.clone() }) }
     }
     let next = r.confirmed.clone()
@@ -209,7 +210,7 @@ pub fn Workflow.join<T, S: std.Clone, U: std.Clone>(w: Workflow<T>, mut r: Run<S
     } catch {
         e => {
             Observer.emit(b.source, .Blocked { step: b.step, kind: e.kind })
-            fail e
+            fail from_graph(e)
         }
     }
     for write in writes { next.progress.state = apply(next.progress.state, write) }

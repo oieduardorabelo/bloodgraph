@@ -17,20 +17,21 @@ pub struct Snapshot<S> {
 }
 
 /// See where a run is. Nothing runs and nothing changes. A run of another workflow fails with `Incompatible`.
-pub fn Workflow.look<T, S: std.Json>(w: Workflow<T>, key: bloodgraph_checkpoint.Key, consistent: |Progress<S>| -> bool from {}) -> Snapshot<S> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
-    let .Some(record) = bloodgraph_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
+pub fn Workflow.look<T, S: std.Json>(w: Workflow<T>, key: bloodgraph_checkpoint.Key, consistent: |Progress<S>| -> bool from {}) -> Snapshot<S> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
+    let .Some(record) = saved_head(key)? else { fail Error { kind: .Missing } }
     w.snapshot<T, S>(record, consistent)?
 }
 
 /// Like `look`, for an old revision.
-pub fn Workflow.recall<T, S: std.Json>(w: Workflow<T>, key: bloodgraph_checkpoint.Key, revision: bloodgraph_checkpoint.Revision, consistent: |Progress<S>| -> bool from {}) -> Snapshot<S> needs { bloodgraph_checkpoint.History } fails { bloodgraph_checkpoint.Error, Error } {
-    let .Some(record) = bloodgraph_checkpoint.History.read(key, revision)? else { fail Error.Missing }
+pub fn Workflow.recall<T, S: std.Json>(w: Workflow<T>, key: bloodgraph_checkpoint.Key, revision: bloodgraph_checkpoint.Revision, consistent: |Progress<S>| -> bool from {}) -> Snapshot<S> needs { bloodgraph_checkpoint.History } fails { Error } {
+    let old = bloodgraph_checkpoint.History.read(key, revision) catch { e => fail from_saver(e) }
+    let .Some(record) = old else { fail Error { kind: .Missing } }
     w.snapshot<T, S>(record, consistent)?
 }
 
-priv fn Workflow.snapshot<T, S: std.Json>(w: Workflow<T>, record: bloodgraph_checkpoint.Record, consistent: |Progress<S>| -> bool from {}) -> Snapshot<S> fails { bloodgraph_checkpoint.Error } {
-    let progress = w.codec.decode<Progress<S>>(record.payload)?
-    let cursor = check_progress(w, progress, consistent)?
+priv fn Workflow.snapshot<T, S: std.Json>(w: Workflow<T>, record: bloodgraph_checkpoint.Record, consistent: |Progress<S>| -> bool from {}) -> Snapshot<S> fails { Error } {
+    let progress = unpack<Progress<S>>(w.codec, record.payload)?
+    let cursor = check_progress(w, progress, consistent) catch { e => fail from_saver(e) }
     let next = next_of(cursor, progress.pause)
     Snapshot { progress, next, revision: record.revision, saved_at: record.saved_at }
 }

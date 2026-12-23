@@ -66,7 +66,7 @@ priv fn handle(t: bloodgraph_runner.Ticket<Step>, s: Chat) -> (Chat, bloodgraph_
 /// Short enough to type. An answer must name the question it is for, or a late one could approve the next mail.
 priv fn question_of(p: bloodgraph_runner.Pause) -> str { std.text.to_hex(std.hash.blake3(std.bytes.of_str(p.id)).to_vec().slice(0, 4)) }
 
-priv fn chat(command: Command, id: str, invocation: str) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, Model, Mail, Screen } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, Trouble } {
+priv fn chat(command: Command, id: str, invocation: str) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, Model, Mail, Screen } fails { bloodgraph.Error, bloodgraph_runner.Error, Trouble } {
     let w = workflow()?
     let key = bloodgraph_checkpoint.Key { thread: id.clone() }
     let run = match command {
@@ -74,8 +74,8 @@ priv fn chat(command: Command, id: str, invocation: str) needs { bloodgraph_chec
         .Continue | .Answer { .. } => w.resume<Step, Chat>(key, invocation) { _ => true }?,
     }
     if command is .Answer { decision, question } {
-        let .Some(pause) = run.pause() else { fail bloodgraph_runner.Error.NotPaused }
-        if question_of(pause) != question { fail bloodgraph_runner.Error.WrongPause }
+        let .Some(pause) = run.pause() else { fail bloodgraph_runner.Error { kind: .NotPaused } }
+        if question_of(pause) != question { fail bloodgraph_runner.Error { kind: .WrongPause } }
         run.answer(pause) { mut s => s.decision = decision }?
     }
     let status = w.run<Step, Chat, Trouble>(mut run) { t, s => handle(t, s)? }?
@@ -86,9 +86,9 @@ priv fn chat(command: Command, id: str, invocation: str) needs { bloodgraph_chec
 }
 
 /// A new chat, or the next message of a finished turn.
-priv fn open(w: bloodgraph_runner.Workflow<Step>, key: bloodgraph_checkpoint.Key, invocation: str, text: str) -> bloodgraph_runner.Run<Chat> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error } {
+priv fn open(w: bloodgraph_runner.Workflow<Step>, key: bloodgraph_checkpoint.Key, invocation: str, text: str) -> bloodgraph_runner.Run<Chat> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_runner.Error } {
     let run = w.resume<Step, Chat>(key, invocation) { _ => true } catch {
-        bloodgraph_runner.Error.Missing => return w.start(key, invocation, Chat { messages: [.User(text.clone())] }),
+        bloodgraph_runner.Error { kind: .Missing } => return w.start(key, invocation, Chat { messages: [.User(text.clone())] }),
         _ => ?
     }
     w.again(mut run) { mut s => s.messages.push(.User(text.clone())) }?
@@ -96,7 +96,7 @@ priv fn open(w: bloodgraph_runner.Workflow<Step>, key: bloodgraph_checkpoint.Key
 }
 
 /// Reads the saved chat. Nothing runs.
-priv fn show(id: str) needs { bloodgraph_checkpoint.Checkpointer, Screen } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error } {
+priv fn show(id: str) needs { bloodgraph_checkpoint.Checkpointer, Screen } fails { bloodgraph.Error, bloodgraph_runner.Error } {
     let chat = workflow()?.look<Step, Chat>(bloodgraph_checkpoint.Key { thread: id.clone() }) { _ => true }?
     for m in chat.progress.state.messages {
         Screen.show(match m {
@@ -125,7 +125,7 @@ priv fn command_of(args: Vec<str>) -> Command fails { Usage } {
     }
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError, std.os.Errno, Trouble, Usage } {
+priv fn run(args: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError, std.os.Errno, Trouble, Usage } {
     if args.len() == 1 && args[0] == "graph" { return std.sys.Stdio.write_out(bloodgraph.svg(workflow()?.graph.graph()))? }
     if args.len() < 2 { fail Usage {} }
     provide { bloodgraph_checkpoint.sqlite.Open("agent.db", .{}), bloodgraph_runner.Observer.Silent, Screen.Console, Model.Fake, Mail.File("agent-mails.txt") } {
@@ -135,7 +135,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, s
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError, std.os.Errno } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError, std.os.Errno } {
     let args = std.os.args()
     try {
         run(args)?
@@ -144,10 +144,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
         Usage {} => { std.sys.Stdio.eprintln("Usage: agent ask ID TEXT | approve ID QUESTION | deny ID QUESTION | continue ID | show ID | graph"); 2 }
         Trouble.Model => { std.sys.Stdio.eprintln("The model stopped. Use continue."); 1 }
         Trouble.Mail => { std.sys.Stdio.eprintln("The mail did not go out. Use continue."); 1 }
-        bloodgraph_runner.Error.Missing => { std.sys.Stdio.eprintln("There is no such chat."); 1 }
-        bloodgraph_runner.Error.NotPaused => { std.sys.Stdio.eprintln("The model did not ask anything."); 1 }
-        bloodgraph_runner.Error.WrongPause => { std.sys.Stdio.eprintln("This answers another question. Use show to see the open one."); 1 }
-        bloodgraph_runner.Error.NotFinished => { std.sys.Stdio.eprintln("This turn is not finished. Use show to see why."); 1 }
+        bloodgraph_runner.Error { kind: .Missing } => { std.sys.Stdio.eprintln("There is no such chat."); 1 }
+        bloodgraph_runner.Error { kind: .NotPaused } => { std.sys.Stdio.eprintln("The model did not ask anything."); 1 }
+        bloodgraph_runner.Error { kind: .WrongPause } => { std.sys.Stdio.eprintln("This answers another question. Use show to see the open one."); 1 }
+        bloodgraph_runner.Error { kind: .NotFinished } => { std.sys.Stdio.eprintln("This turn is not finished. Use show to see why."); 1 }
         _ => ?
     }
 }

@@ -27,7 +27,7 @@ test "recipe: ask again after a wrong answer" {
         let r = w.start(thread("t"), "a", Person {})
         let old = Vec<Pause>.new()
         for (typed, hint) in [("ten", ""), ("-1", "ten is not a number"), ("42", "-1 is not a number")] {
-            let .Paused(pause) = w.run<Form, Person, std.tasks.NoError>(mut r) { _, s => ask_age(s) }? else { fail Error.NotPaused }
+            let .Paused(pause) = w.run<Form, Person, std.tasks.NoError>(mut r) { _, s => ask_age(s) }? else { fail Error { kind: .NotPaused } }
             assert w.look<Form, Person>(thread("t")) { _ => true }?.progress.state.hint == hint
             // Each question has its own ID, so a late answer to an earlier one is refused.
             for p in old {
@@ -35,7 +35,7 @@ test "recipe: ask again after a wrong answer" {
                     r.answer(p) { mut s => s.typed = "7" }?
                     false
                 } catch {
-                    Error.WrongPause => true,
+                    Error { kind: .WrongPause } => true,
                     _ => ?
                 }
                 assert refused
@@ -53,7 +53,7 @@ test "recipe: ask again after a wrong answer" {
 
 /// Stops at the breakpoints. Call it again to go on. `passed` is the step where the last call stopped, and its key stays
 /// the same after a restart.
-priv fn debug(w: Workflow<Count>, mut r: Run<Counter>, at: Vec<Break>, mut passed: str) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn debug(w: Workflow<Count>, mut r: Run<Counter>, at: Vec<Break>, mut passed: str) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     let last = ""
     w.run<Count, Counter, std.tasks.NoError>(mut r) { t, s =>
         let hit = at.contains(Break.Before(t.node.clone())) || at.contains(Break.After(last.clone()))

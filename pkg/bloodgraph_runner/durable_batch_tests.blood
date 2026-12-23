@@ -17,7 +17,7 @@ priv fn wave(w: Workflow<Region>, r: Run<Survey>, mut b: Batch<Region, Update>, 
     b.settle(move results)?
 }
 
-priv fn reopen(w: Workflow<Region>, id: str) -> Run<Survey> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn reopen(w: Workflow<Region>, id: str) -> Run<Survey> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     w.resume<Region, Survey>(thread("s"), id) { p => (p.state.total == 60) == (p.position.outcomes.len() >= 2) }?
 }
 
@@ -62,7 +62,7 @@ test "a crash around the join repeats no task and joins once" {
                 let _ = saved(w, mut r)?
                 false
             } catch {
-                bloodgraph_checkpoint.Error.Unavailable | bloodgraph_checkpoint.Error.CommitUnknown => true,
+                Error { kind: .Save(.Unavailable) } | Error { kind: .Save(.CommitUnknown) } => true,
                 _ => ?
             }
             assert lost
@@ -119,14 +119,14 @@ test "two processes at one fan-out publish one join" {
         assert b.settle(move results)?.len() == 0
         w.join(mut first, a) { s, u => merge(s, u) }?
         w.join(mut second, b) { s, u => merge(s, u) }?
-        let .Some(merged) = second.pending.clone() else { fail Error.Missing }
+        let .Some(merged) = second.pending.clone() else { fail Error { kind: .Missing } }
         assert merged.progress.state == joined()
         assert saved(w, mut first)? == Status.Finished
         let conflict = try {
             let _ = saved(w, mut second)?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Conflict => true,
+            Error { kind: .Save(.Conflict) } => true,
             _ => ?
         }
         // Known limit: revisions protect the state, not the effects.
@@ -144,14 +144,14 @@ test "a batch keeps the mode of its run" {
             let _ = w.open_ephemeral<Region, Survey, Update>(r)?
             false
         } catch {
-            Error.WrongMode => true,
+            Error { kind: .WrongMode } => true,
             _ => ?
         }
         let disabled = try {
             let _ = w.open<Region, Survey, Update>(r)?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Disabled => true,
+            Error { kind: .Save(.Disabled) } => true,
             _ => ?
         }
         let quick_run = w.start_ephemeral("e", Survey {})
@@ -160,7 +160,7 @@ test "a batch keeps the mode of its run" {
             let _ = w.open<Region, Survey, Update>(quick_run)?
             false
         } catch {
-            Error.WrongMode => true,
+            Error { kind: .WrongMode } => true,
             _ => ?
         }
         assert skipped && disabled && wrong
@@ -172,13 +172,13 @@ test "a saved result for a task that does not exist is corrupt" {
     provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start(thread("s"), "a", Survey {})
         let _ = saved(w, mut r)?
-        let .Some(head) = bloodgraph_checkpoint.Checkpointer.latest(thread("s"))? else { fail Error.Missing }
+        let .Some(head) = bloodgraph_checkpoint.Checkpointer.latest(thread("s"))? else { fail Error { kind: .Missing } }
         let _ = bloodgraph_checkpoint.TaskJournal.record(thread("s"), head.revision, "east/0", w.codec.encode(Vec<bloodgraph.Write<Update>>.new())?)?
         let corrupt = try {
             let _ = w.open<Region, Survey, Update>(r)?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Corrupt => true,
+            Error { kind: .Save(.Corrupt) } => true,
             _ => ?
         }
         assert corrupt
@@ -240,7 +240,7 @@ test "two threads with the same run ID do not share batches" {
             w.join(mut second, b) { s, u => merge(s, u) }?
             false
         } catch {
-            Error.WrongBatch => true,
+            Error { kind: .WrongBatch } => true,
             _ => ?
         }
         assert refused
@@ -277,7 +277,7 @@ test "a wrong write is not saved, so a corrected worker can run again" {
             w.join(mut r, b) { s, u => merge(s, u) }?
             false
         } catch {
-            bloodgraph.Error { kind, .. } => kind == .UnknownField,
+            Error { kind: .Graph(e) } => e.kind == .UnknownField,
             _ => ?
         }
         let corrected = w.open<Region, Survey, Update>(r)?
@@ -308,7 +308,7 @@ priv fn both(limit: u64) -> Workflow<Look> fails { bloodgraph.Error } {
 }
 
 /// Also checks the steps that each ticket has left.
-priv fn drive_both(w: Workflow<Look>, mut r: Run<Counter>) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer, std.test.Asserts } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn drive_both(w: Workflow<Look>, mut r: Run<Counter>) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer, std.test.Asserts } fails { Error } {
     w.run<Look, Counter, std.tasks.NoError>(mut r) { t, s =>
         assert t.steps_left == w.limit - 3
         (s, .Next(.Plain))

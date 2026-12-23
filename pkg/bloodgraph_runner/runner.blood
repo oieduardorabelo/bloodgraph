@@ -28,17 +28,6 @@ pub struct Pause {
 @derive(Eq)
 pub enum Status { Finished, Paused(Pause), Waiting(Vec<Pause>), Tasks, Stopped }
 
-/// - `NotPaused`: nothing is waiting, or a `Wait` has no pause.
-/// - `Unsettled`: earlier work is not confirmed yet. Continue the run first.
-/// - `WrongMode`: a durable call on an ephemeral run, or the reverse.
-/// - `WrongBatch`: a result belongs to another run or step, or one task has two results.
-/// - `WrongWorkflow`: another graph or version.
-/// - `NotFinished`: a new turn can only start at END.
-/// - `Shared`: two tasks of one step entered the same remembering child.
-/// - `Claimed`: a step with a claim, also in its child graph, replied `Pause`, which would lose the claim. Use `ask` and `Wait`.
-@derive(Copy, Eq)
-pub enum Error { NotPaused, WrongPause, Unsettled, Missing, WrongMode, NotParallel, WrongBatch, WrongWorkflow, NotFinished, Shared, Claimed, NoCapacity }
-
 /// Saved together or not at all.
 @derive(std.Json)
 pub struct Progress<S> {
@@ -117,10 +106,11 @@ pub fn Workflow.start<T, S: std.Clone>(w: Workflow<T>, key: bloodgraph_checkpoin
 
 /// Start a new run at a node, to skip steps or to try a part of a graph. The save keeps the entry, so it never claims
 /// that earlier steps ran. The next turn begins at START again.
-pub fn Workflow.start_at<T, S: std.Clone>(w: Workflow<T>, key: bloodgraph_checkpoint.Key, id: str, state: S, node: str) -> Run<S> fails { bloodgraph.Error } {
+pub fn Workflow.start_at<T, S: std.Clone>(w: Workflow<T>, key: bloodgraph_checkpoint.Key, id: str, state: S, node: str) -> Run<S> fails { Error } {
     let graph = w.graph.graph()
-    let position = graph.position_at(node, w.limit)?
-    let first = Place { progress: Progress { state: state.clone(), position, pause: .None, origin: .None, caller: .None }, cursor: graph.start_at(node, w.limit)? }
+    let position = graph.position_at(node, w.limit) catch { e => fail from_graph(e) }
+    let cursor = graph.start_at(node, w.limit) catch { e => fail from_graph(e) }
+    let first = Place { progress: Progress { state: state.clone(), position, pause: .None, origin: .None, caller: .None }, cursor }
     new_run(w, id, .Durable { key: key.clone(), writes: 0, head: .Missing }, first)
 }
 
@@ -131,9 +121,9 @@ pub fn Workflow.start_ephemeral<T, S: std.Clone>(w: Workflow<T>, id: str, state:
 
 /// Runs no handler. A changed graph is fine when the route of this turn still goes through the same nodes, or when the
 /// turn is finished. Otherwise it fails with `Incompatible`, see `migrate`. The turn keeps its step limit. `consistent` checks the state against its route.
-pub fn Workflow.resume<T, S: std.Json + std.Clone>(w: Workflow<T>, key: bloodgraph_checkpoint.Key, id: str, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+pub fn Workflow.resume<T, S: std.Json + std.Clone>(w: Workflow<T>, key: bloodgraph_checkpoint.Key, id: str, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let (saved, head) = load<S>(w.codec, key)?
-    let cursor = check_progress(w, saved, consistent)?
+    let cursor = check_progress(w, saved, consistent) catch { e => fail from_saver(e) }
     let mode = Mode.Durable { key: key.clone(), writes: 0, head }
     Run { id: id.clone(), identity: w.codec.identity.clone(), shape: shape_of(w), mode, confirmed: Place { progress: saved, cursor }, pending: .None }
 }
@@ -145,22 +135,22 @@ pub fn Workflow.resume<T, S: std.Json + std.Clone>(w: Workflow<T>, key: bloodgra
 ///
 /// Keys change. Let open children finish first, because `enter` starts new ones. Settle effects in doubt,
 /// because they and all tasks of an unfinished parallel step can run again.
-pub fn Workflow.migrate<T, O: std.Json, S: std.Json + std.Clone>(w: Workflow<T>, key: bloodgraph_checkpoint.Key, id: str, from: bloodgraph_checkpoint.Codec, convert: |Progress<O>| -> Option<Progress<S>> from {}, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+pub fn Workflow.migrate<T, O: std.Json, S: std.Json + std.Clone>(w: Workflow<T>, key: bloodgraph_checkpoint.Key, id: str, from: bloodgraph_checkpoint.Codec, convert: |Progress<O>| -> Option<Progress<S>> from {}, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let (old, head) = load<O>(from, key)?
     let origin = old.origin.clone()
     let caller = old.caller.clone()
-    let .Some(next) = convert(old) else { fail bloodgraph_checkpoint.Error.Incompatible }
+    let .Some(next) = convert(old) else { fail Error { kind: .Save(.Incompatible) } }
     next.origin = origin
     next.caller = caller
-    let cursor = check_progress(w, next, consistent)?
+    let cursor = check_progress(w, next, consistent) catch { e => fail from_saver(e) }
     let first = Place { progress: next, cursor }
     let mode = Mode.Durable { key: key.clone(), writes: 0, head }
     new_run(w, id, mode, first)
 }
 
-priv fn load<S: std.Json>(codec: bloodgraph_checkpoint.Codec, key: bloodgraph_checkpoint.Key) -> (Progress<S>, bloodgraph_checkpoint.Head) needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
-    let .Some(record) = bloodgraph_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
-    (codec.decode<Progress<S>>(record.payload)?, .At(record.revision))
+priv fn load<S: std.Json>(codec: bloodgraph_checkpoint.Codec, key: bloodgraph_checkpoint.Key) -> (Progress<S>, bloodgraph_checkpoint.Head) needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
+    let .Some(record) = saved_head(key)? else { fail Error { kind: .Missing } }
+    (unpack<Progress<S>>(codec, record.payload)?, .At(record.revision))
 }
 
 /// Returns where the route ends.
@@ -176,10 +166,11 @@ priv fn check_progress<T, S>(w: Workflow<T>, saved: Progress<S>, consistent: |Pr
 /// Start a finished run over from START with new input and the full step limit. `run` saves the input before
 /// the first handler. The saved route covers this turn only, so `consistent` must not expect it to
 /// explain the whole state.
-pub fn Workflow.again<T, S: std.Clone>(w: Workflow<T>, mut r: Run<S>, update: |mut S| -> () from {}) fails { bloodgraph.Error, Error } {
+pub fn Workflow.again<T, S: std.Clone>(w: Workflow<T>, mut r: Run<S>, update: |mut S| -> () from {}) fails { Error } {
     expect_workflow<T, S>(w, r)?
-    if r.pending.is_some() { fail Error.Unsettled }
-    if r.confirmed.cursor.ready()? != bloodgraph.Ready.End { fail Error.NotFinished }
+    if r.pending.is_some() { fail Error { kind: .Unsettled } }
+    let ready = r.confirmed.cursor.ready() catch { e => fail from_graph(e) }
+    if ready != bloodgraph.Ready.End { fail Error { kind: .NotFinished } }
     let next = w.first_place(r.confirmed.progress.state)
     next.progress.origin = r.confirmed.progress.origin.clone()
     next.progress.caller = r.confirmed.progress.caller.clone()
@@ -189,18 +180,18 @@ pub fn Workflow.again<T, S: std.Clone>(w: Workflow<T>, mut r: Run<S>, update: |m
 
 /// The answer is saved before the paused node runs again.
 pub fn Run.answer<S: std.Clone>(mut r: Run<S>, pause: Pause, update: |mut S| -> () from {}) fails { Error } {
-    if r.pending.is_some() { fail Error.Unsettled }
-    let .Some(waiting) = r.confirmed.progress.pause.clone() else { fail Error.NotPaused }
-    if waiting != pause { fail Error.WrongPause }
+    if r.pending.is_some() { fail Error { kind: .Unsettled } }
+    let .Some(waiting) = r.confirmed.progress.pause.clone() else { fail Error { kind: .NotPaused } }
+    if waiting != pause { fail Error { kind: .WrongPause } }
     let next = r.confirmed.clone()
     update(mut next.progress.state)
     next.progress.pause = .None
     r.pending = .Some(next)
 }
 
-priv fn expect_workflow<T, S>(w: Workflow<T>, r: Run<S>) fails { bloodgraph.Error, Error } {
-    if r.identity != w.codec.identity { fail Error.WrongWorkflow }
-    if r.shape != shape_of(w) { fail bloodgraph.Error { kind: .Incompatible, reason: "Another graph or step limit" } }
+priv fn expect_workflow<T, S>(w: Workflow<T>, r: Run<S>) fails { Error } {
+    if r.identity != w.codec.identity { fail Error { kind: .WrongWorkflow } }
+    if r.shape != shape_of(w) { fail from_graph(bloodgraph.Error { kind: .Incompatible, reason: "Another graph or step limit" }) }
 }
 
 priv fn source_of<S>(r: Run<S>) -> Source {
@@ -219,8 +210,8 @@ priv fn Run.publish<S: std.Clone>(mut r: Run<S>, place: Place<S>) needs { Observ
 
 priv enum Stepped<S> { Advance(Place<S>), Wait(Vec<Pause>), Stop }
 
-priv fn Workflow.decide<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, r: Run<S>, node: bloodgraph.NodeId, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E, failed: |Ticket<T>| -> () from {}) -> Stepped<S> needs { Observer } fails { bloodgraph.Error, Error, E } {
-    let ticket = new_ticket<T, S>(w, r, node, 0)?
+priv fn Workflow.decide<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, r: Run<S>, node: bloodgraph.NodeId, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E, failed: |Ticket<T>| -> () from {}) -> Stepped<S> needs { Observer } fails { Error, E } {
+    let ticket = new_ticket<T, S>(w, r, node, 0) catch { e => fail from_graph(e) }
     let step = r.confirmed.progress.position.outcomes.len()
     let id = ticket.key.clone()
     Observer.emit(source_of(r), .Started { node: node.name(), step })
@@ -232,10 +223,10 @@ priv fn Workflow.decide<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, r: Run<S>
     let (state, reply) = handle(ticket, r.confirmed.progress.state)?
     next.progress.state = state
     match reply {
-        .Next(outcome) => { next.cursor = w.graph.graph().record(mut next.progress.position, next.cursor, outcome)? }
+        .Next(outcome) => { next.cursor = w.graph.graph().record(mut next.progress.position, next.cursor, outcome) catch { e => fail from_graph(e) } }
         .Pause(name) => { next.progress.pause = .Some(Pause { name: name.clone(), id }) }
         .Wait(pauses) => {
-            if pauses.len() == 0 { fail Error.NotPaused }
+            if pauses.len() == 0 { fail Error { kind: .NotPaused } }
             return .Wait(pauses.clone())
         }
         .Stop => return .Stop,
@@ -244,7 +235,7 @@ priv fn Workflow.decide<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, r: Run<S>
     .Advance(next)
 }
 
-priv fn Workflow.step<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut r: Run<S>, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E, failed: |Ticket<T>| -> () from {}) -> Option<Status> needs { Observer } fails { bloodgraph.Error, Error, E } {
+priv fn Workflow.step<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut r: Run<S>, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E, failed: |Ticket<T>| -> () from {}) -> Option<Status> needs { Observer } fails { Error, E } {
     if r.confirmed.progress.pause is .Some(pause) {
         Observer.emit(source_of(r), .Paused { pause: pause.name.clone() })
         return .Some(.Paused(pause.clone()))
@@ -252,7 +243,7 @@ priv fn Workflow.step<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut r: Run<
     let ready = try { r.confirmed.cursor.ready()? } catch {
         e => {
             Observer.emit(source_of(r), .Blocked { step: r.confirmed.progress.position.outcomes.len(), kind: e.kind })
-            fail e
+            fail from_graph(e)
         }
     }
     match ready {
@@ -283,7 +274,7 @@ priv fn Workflow.step<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut r: Run<
 /// Continue until END, a pause, a fan-out or a stop, and save every step before the next handler. After a failed save call it
 /// again: it repeats the save, not the handler. If the process died between an effect and its save, the
 /// handler runs again with the same `Ticket.key`.
-pub fn Workflow.run<T: std.Clone, S: std.Json + std.Clone, E>(w: Workflow<T>, mut r: Run<S>, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error, E } {
+pub fn Workflow.run<T: std.Clone, S: std.Json + std.Clone, E>(w: Workflow<T>, mut r: Run<S>, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error, E } {
     expect_workflow<T, S>(w, r)?
     while true {
         r.save(w.codec)?
@@ -294,34 +285,36 @@ pub fn Workflow.run<T: std.Clone, S: std.Json + std.Clone, E>(w: Workflow<T>, mu
 
 /// A pause saves the run, so the step and its children would get new keys and lose their claims. Then the handler has to
 /// run again.
-priv fn Run.keep_claims<S>(mut r: Run<S>, next: Place<S>) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn Run.keep_claims<S>(mut r: Run<S>, next: Place<S>) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     let .Some(p) = parent_of(r) else { return }
     if next.progress.pause.is_none() || r.confirmed.progress.pause.is_some() { return }
-    if claims_below(bloodgraph_checkpoint.Checkpointer.keys(p.key.thread)?, p.key, p.revision)?.len() == 0 { return }
+    let keys = saved_keys(p.key.thread)?
+    let open = claims_below(keys, p.key, p.revision) catch { e => fail from_saver(e) }
+    if open.len() == 0 { return }
     r.pending = .None
     let step = next.progress.position.outcomes.len()
     let ready = try r.confirmed.cursor.ready()
     if ready is .Ok(.Node(node)) { Observer.emit(source_of(r), .Failed { node: node.name(), step }) }
-    fail Error.Claimed
+    fail Error { kind: .Claimed }
 }
 
-priv fn Run.save<S: std.Json + std.Clone>(mut r: Run<S>, codec: bloodgraph_checkpoint.Codec) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, Error } {
-    let .Durable { key, writes, head } = r.mode.clone() else { fail Error.WrongMode }
+priv fn Run.save<S: std.Json + std.Clone>(mut r: Run<S>, codec: bloodgraph_checkpoint.Codec) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
+    let .Durable { key, writes, head } = r.mode.clone() else { fail Error { kind: .WrongMode } }
     let .Some(next) = r.pending.clone() else { return }
     r.keep_claims(next)?
     let revision = try { bloodgraph_checkpoint.Checkpointer.commit(key, head, "${r.id}/$writes", codec.encode(next.progress)?)? } catch {
         e => {
             Observer.emit(source_of(r), .SaveFailed { step: next.progress.position.outcomes.len(), error: e })
-            fail e
+            fail from_saver(e)
         }
     }
     r.mode = .Durable { key, writes: writes + 1, head: .At(revision) }
     r.publish(next)
 }
 
-pub fn Workflow.run_ephemeral<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut r: Run<S>, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E) -> Status needs { Observer } fails { bloodgraph.Error, Error, E } {
+pub fn Workflow.run_ephemeral<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut r: Run<S>, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E) -> Status needs { Observer } fails { Error, E } {
     expect_workflow<T, S>(w, r)?
-    if r.mode is .Durable { .. } { fail Error.WrongMode }
+    if r.mode is .Durable { .. } { fail Error { kind: .WrongMode } }
     while true {
         if r.pending.clone() is .Some(next) { r.publish(next) }
         if Workflow.step<T, S, E>(w, mut r, handle, { _ => () })? is .Some(status) { return status.clone() }

@@ -5,7 +5,7 @@ namespace bloodgraph_runner
 @derive(Eq, std.Json) priv struct Choice { nights: u64, by: str = "" }
 
 /// Books a stop when somebody said how many nights. Zero nights is a wrong answer.
-priv fn stay(w: Workflow<Leg>, t: Ticket<Leg>, s: Trip) -> Done<str> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn stay(w: Workflow<Leg>, t: Ticket<Leg>, s: Trip) -> Done<str> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { Error } {
     let hotel = s.stops[t.index].clone()
     let asked = if hotel == "Bonn" { Asked<Choice>.Answered(Choice { nights: 1 }) } else { w.ask<Leg, Offer, Choice>(t, "nights", Offer { hotel: hotel.clone() })? }
     while asked is .Answered(c) && c.nights == 0 { asked = w.ask_again<Leg, Offer, Choice>(t, "nights", c, Offer { hotel: hotel.clone(), hint: "at least one" })? }
@@ -16,7 +16,7 @@ priv fn stay(w: Workflow<Leg>, t: Ticket<Leg>, s: Trip) -> Done<str> needs { blo
 }
 
 /// One wave over all open tasks. True when the step is joined.
-priv fn stay_all(w: Workflow<Leg>, mut r: Run<Trip>, mut worked: u64) -> bool needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn stay_all(w: Workflow<Leg>, mut r: Run<Trip>, mut worked: u64) -> bool needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     let b = w.open<Leg, Trip, str>(r)?
     let results = Vec<Result<Done<str>, std.tasks.NoError>>.new()
     for t in b.next(9)? {
@@ -30,14 +30,14 @@ priv fn stay_all(w: Workflow<Leg>, mut r: Run<Trip>, mut worked: u64) -> bool ne
 }
 
 /// The name of the error, or an empty text.
-priv fn reply_error(w: Workflow<Leg>, q: Question, answer: Choice) -> str needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn reply_error(w: Workflow<Leg>, q: Question, answer: Choice) -> str needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     try {
         w.reply<Leg, Offer, Choice>(q, answer)?
         ""
     } catch {
-        Error.WrongPause => "WrongPause",
-        Error.Missing => "Missing",
-        bloodgraph_checkpoint.Error.Incompatible => "Incompatible",
+        Error { kind: .WrongPause } => "WrongPause",
+        Error { kind: .Missing } => "Missing",
+        Error { kind: .Save(.Incompatible) } => "Incompatible",
         _ => ?
     }
 }
@@ -74,7 +74,7 @@ test "workers ask with data, siblings go on, and each answer works once" {
     }
 }
 
-priv fn two_questions(w: Workflow<Solo>, t: Ticket<Solo>, s: Trip) -> (Trip, Reply) needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn two_questions(w: Workflow<Solo>, t: Ticket<Solo>, s: Trip) -> (Trip, Reply) needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let next = s.clone()
     let open = Vec<Pause>.new()
     for name in ["from", "to"] {
@@ -91,14 +91,14 @@ test "one node asks two questions, and the order of the answers does not matter"
     provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start(thread("solo"), "a", Trip { stops: [] })
         for name in ["to", "from"] {
-            let status = w.run<Solo, Trip, Error>(mut r) { t, s => two_questions(w, t, s) catch { _ => fail Error.Missing } }?
+            let status = w.run<Solo, Trip, Error>(mut r) { t, s => two_questions(w, t, s) catch { _ => fail Error { kind: .Missing } } }?
             let open = open_questions(thread("solo"))?
             assert status is .Waiting(list) && list.len() == open.len()
             for q in open {
                 if q.pause.name == name { w.reply<Solo, Offer, Choice>(q, Choice { nights: name.len() })? }
             }
         }
-        assert w.run<Solo, Trip, Error>(mut r) { t, s => two_questions(w, t, s) catch { _ => fail Error.Missing } }? == Status.Finished
+        assert w.run<Solo, Trip, Error>(mut r) { t, s => two_questions(w, t, s) catch { _ => fail Error { kind: .Missing } } }? == Status.Finished
         assert r.state().booked == ["from 4", "to 2"]
     }
 }
@@ -118,13 +118,13 @@ test "questions come in the order of their tasks, also when the last task asks f
 }
 
 /// A process that repeats everything after a failed save.
-priv fn stubborn(w: Workflow<Leg>) -> (Vec<str>, u64) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn stubborn(w: Workflow<Leg>) -> (Vec<str>, u64) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     let failures: u64 = 0
     let worked: u64 = 0
     for id in 0..9u64 {
         let done = try {
             let r = w.resume<Leg, Trip>(thread("trip"), "p$id") { _ => true } catch {
-                Error.Missing => w.start(thread("trip"), "p$id", Trip { stops: ["Oslo"] }),
+                Error { kind: .Missing } => w.start(thread("trip"), "p$id", Trip { stops: ["Oslo"] }),
                 _ => ?
             }
             let status = drive_trip(w, mut r)?
@@ -140,7 +140,7 @@ priv fn stubborn(w: Workflow<Leg>) -> (Vec<str>, u64) needs { bloodgraph_checkpo
             }
             r.state().booked.clone()
         } catch {
-            bloodgraph_checkpoint.Error.Unavailable | bloodgraph_checkpoint.Error.CommitUnknown => {
+            Error { kind: .Save(.Unavailable) } | Error { kind: .Save(.CommitUnknown) } => {
                 failures += 1
                 continue
             }
@@ -148,7 +148,7 @@ priv fn stubborn(w: Workflow<Leg>) -> (Vec<str>, u64) needs { bloodgraph_checkpo
         }
         return (done, failures)
     }
-    fail Error.Missing
+    fail Error { kind: .Missing }
 }
 
 test "a failed save of a question or an answer loses nothing" {
@@ -175,7 +175,7 @@ test "a reply can be repeated when its save is unknown" {
                 w.reply<Leg, Offer, Choice>(q, Choice { nights: 2 })?
                 false
             } catch {
-                bloodgraph_checkpoint.Error.CommitUnknown => true,
+                Error { kind: .Save(.CommitUnknown) } => true,
                 _ => ?
             }
             assert unknown && reply_error(w, q, Choice { nights: 2 })? == "" && reply_error(w, q, Choice { nights: 3 })? == "WrongPause"
@@ -211,7 +211,7 @@ test "a plain pause has no data, also in the workflow that asks" {
             w.reply<Step, Offer, Choice>(q, Choice { nights: 1 })?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Incompatible => true,
+            Error { kind: .Save(.Incompatible) } => true,
             _ => ?
         }
         assert refused
@@ -241,8 +241,8 @@ test "when two processes ask or answer, the first one counts" {
         let asks = codec_beside(w, "question").encode(Inquiry<Offer, Choice> { pause: .Some(first.clone()), question: Offer { hotel: "Oslo" }, answer: .None })?
         provide { Rival(key, asks) } {
             let status = w.run<Solo, Trip, Error>(mut r) { t, s =>
-                let asked = w.ask<Solo, Offer, Choice>(t, "from", Offer { hotel: "Rome" }) catch { _ => fail Error.Missing }
-                let .Open(pause) = asked else { fail Error.NotPaused }
+                let asked = w.ask<Solo, Offer, Choice>(t, "from", Offer { hotel: "Rome" }) catch { _ => fail Error { kind: .Missing } }
+                let .Open(pause) = asked else { fail Error { kind: .NotPaused } }
                 (s.clone(), .Wait([pause.clone()]))
             }?
             assert status == Status.Waiting([first.clone()])
@@ -254,7 +254,7 @@ test "when two processes ask or answer, the first one counts" {
                 w.reply<Solo, Offer, Choice>(q, Choice { nights: 5 })?
                 false
             } catch {
-                Error.WrongPause => true,
+                Error { kind: .WrongPause } => true,
                 _ => ?
             }
             assert late
@@ -264,15 +264,15 @@ test "when two processes ask or answer, the first one counts" {
 
 @derive(Copy, Eq) priv enum Refused { Mode, Workflow, Incompatible, Missing }
 
-priv fn ask_error(w: Workflow<Solo>, t: Ticket<Solo>, again: bool) -> Option<Refused> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn ask_error(w: Workflow<Solo>, t: Ticket<Solo>, again: bool) -> Option<Refused> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     try {
         let _ = if again { w.ask_again<Solo, Offer, Choice>(t, "booking", Choice { nights: 0 }, Offer { hotel: "Rome" })? } else { w.ask<Solo, Offer, Choice>(t, "booking", Offer { hotel: "Rome" })? }
         .None
     } catch {
-        Error.WrongMode => .Some(.Mode),
-        Error.WrongWorkflow => .Some(.Workflow),
-        Error.Missing => .Some(.Missing),
-        bloodgraph_checkpoint.Error.Incompatible => .Some(.Incompatible),
+        Error { kind: .WrongMode } => .Some(.Mode),
+        Error { kind: .WrongWorkflow } => .Some(.Workflow),
+        Error { kind: .Missing } => .Some(.Missing),
+        Error { kind: .Save(.Incompatible) } => .Some(.Incompatible),
         _ => ?
     }
 }
@@ -286,7 +286,7 @@ test "a question does not mix with child graphs, other workflows or runs in memo
         let quick = w.start_ephemeral("e", Trip { stops: [] })
         let refused = Vec<Option<Refused>>.new()
         let _ = w.run_ephemeral<Solo, Trip, Error>(mut quick) { t, s =>
-            refused.push(ask_error(w, t, false) catch { _ => fail Error.Missing })
+            refused.push(ask_error(w, t, false) catch { _ => fail Error { kind: .Missing } })
             (s.clone(), .Stop)
         }?
         let r = w.start(thread("solo"), "a", Trip { stops: [] })
@@ -299,23 +299,23 @@ test "a question does not mix with child graphs, other workflows or runs in memo
                 let reply = delegate(desk, t, s, o, .None)?
                 refused.push(ask_error(w, t, false)?)
                 reply
-            } catch { _ => fail Error.Missing }
+            } catch { _ => fail Error { kind: .Missing } }
         }?
         assert refused == [Option.Some(Refused.Mode), Option.Some(Refused.Workflow), Option.Some(Refused.Missing), Option.Some(Refused.Incompatible)]
     }
 }
 
 /// Asks in the single node of `solo`, or asks again after the answer `wrong`. Returns the nights, or `.None` while the question is open.
-priv fn nights_now(w: Workflow<Solo>, mut r: Run<Trip>, wrong: Option<u64>) -> Option<u64> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn nights_now(w: Workflow<Solo>, mut r: Run<Trip>, wrong: Option<u64>) -> Option<u64> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     let found = Option<u64>.None
     let _ = w.run<Solo, Trip, Error>(mut r) { t, s =>
         let asked = try {
             if wrong is .Some(n) { w.ask_again<Solo, Offer, Choice>(t, "nights", Choice { nights: n }, Offer { hotel: "Rome" })? } else { w.ask<Solo, Offer, Choice>(t, "nights", Offer { hotel: "Rome" })? }
-        } catch { _ => fail Error.Missing }
+        } catch { _ => fail Error { kind: .Missing } }
         if asked is .Answered(c) { found = .Some(c.nights) }
         // A result of a single node must not hide its question.
         let done = w.record<Solo, u64>(t, [])
-        if done.unsaved != Option.Some(bloodgraph_checkpoint.Error.Incompatible) { fail Error.WrongMode }
+        if done.unsaved != Option.Some(bloodgraph_checkpoint.Error.Incompatible) { fail Error { kind: .WrongMode } }
         (s.clone(), .Stop)
     }?
     found
@@ -342,17 +342,17 @@ test "a question that is open and answered at once is damaged" {
         let r = w.start(thread("t"), "a", Trip { stops: [] })
         let _ = nights_now(w, mut r, .None)?
         let q = open_questions(thread("t"))?[0].clone()
-        let .Some(head) = bloodgraph_checkpoint.Checkpointer.latest(q.key)? else { fail Error.Missing }
+        let .Some(head) = bloodgraph_checkpoint.Checkpointer.latest(q.key)? else { fail Error { kind: .Missing } }
         let both = Inquiry<Offer, Choice> { pause: .Some(q.pause.clone()), question: Offer { hotel: "Rome" }, answer: .Some(Choice { nights: 1 }) }
         let _ = bloodgraph_checkpoint.Checkpointer.commit(q.key, .At(head.revision), "bad", codec_beside(w, "question").encode(both)?)?
         let shown = try {
             let _ = w.question<Solo, Offer, Choice>(q)?
             false
-        } catch { bloodgraph_checkpoint.Error.Corrupt => true, _ => ? }
+        } catch { Error { kind: .Save(.Corrupt) } => true, _ => ? }
         let answered = try {
             w.reply<Solo, Offer, Choice>(q, Choice { nights: 3 })?
             false
-        } catch { bloodgraph_checkpoint.Error.Corrupt => true, _ => ? }
+        } catch { Error { kind: .Save(.Corrupt) } => true, _ => ? }
         assert shown && answered
     }
 }

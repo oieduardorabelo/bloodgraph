@@ -77,8 +77,8 @@ priv fn task_name(node: str, index: u64) -> str { "$node/$index" }
 
 /// Refuses a ticket of another workflow.
 priv fn own_parent<T>(w: Workflow<T>, t: Ticket<T>) -> Parent fails { Error } {
-    let .Some(p) = t.parent.clone() else { fail Error.WrongMode }
-    if p.identity != w.codec.identity { fail Error.WrongWorkflow }
+    let .Some(p) = t.parent.clone() else { fail Error { kind: .WrongMode } }
+    if p.identity != w.codec.identity { fail Error { kind: .WrongWorkflow } }
     p
 }
 

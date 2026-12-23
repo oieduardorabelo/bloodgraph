@@ -4,7 +4,7 @@ namespace bloodgraph_runner
 priv fn pay_all(w: Workflow<Clerk>, name: str, mut paid: Map<str, u64>, careful: bool) -> Option<u64> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } {
     let ended: Option<Status> = try {
         let r = w.resume<Clerk, Notes>(thread(name), new_attempt("process")) { _ => true } catch {
-            Error.Missing => w.start(thread(name), new_attempt("process"), Notes {}),
+            Error { kind: .Missing } => w.start(thread(name), new_attempt("process"), Notes {}),
             _ => ?
         }
         let status = Status.Finished
@@ -49,7 +49,7 @@ test "the sweep finds a payment without a claim" {
 priv fn travel(w: Workflow<Leg>, desk: Workflow<Desk>, name: str, o: Office) -> Option<Trip> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer, std.tasks.Tasks } {
     let end: Option<Option<Trip>> = try {
         let r = reopen_trip(w, name, new_attempt("process")) catch {
-            Error.Missing => w.start(thread(name), new_attempt("process"), Trip { stops: ["Oslo", "Rome"], rounds: 2 }),
+            Error { kind: .Missing } => w.start(thread(name), new_attempt("process"), Trip { stops: ["Oslo", "Rome"], rounds: 2 }),
             _ => ?
         }
         let status = drive_trip(w, mut r)?

@@ -252,11 +252,11 @@ priv fn ask_data(w: bloodgraph_runner.Workflow<Spot>, t: bloodgraph_runner.Ticke
 }
 
 /// Two processes can answer at once, also in different ways.
-priv fn answer_data(w: bloodgraph_runner.Workflow<Spot>, name: str) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Dice } fails { bloodgraph_checkpoint.Error, bloodgraph_runner.Error } {
+priv fn answer_data(w: bloodgraph_runner.Workflow<Spot>, name: str) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Dice } fails { bloodgraph_runner.Error } {
     for q in bloodgraph_runner.open_questions(soak_key(name))? {
         if q.pause.name != "data" { continue }
         try { w.reply<Spot, u64, u64>(q, if chance(30) { RIGHT + 1 } else { RIGHT })? } catch {
-            bloodgraph_runner.Error.WrongPause => continue,
+            bloodgraph_runner.Error { kind: .WrongPause } => continue,
             _ => ?
         }
     }
@@ -344,9 +344,9 @@ priv fn soak_key(name: str) -> bloodgraph_checkpoint.Key { bloodgraph_checkpoint
 
 priv fn sound(p: bloodgraph_runner.Progress<Tale>) -> bool { p.state.turn >= 1 && p.state.turn <= 2 }
 
-priv fn enter_tale(w: bloodgraph_runner.Workflow<Spot>, plan: Vec<Seg>, id: str) -> bloodgraph_runner.Run<Tale> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, bloodgraph_runner.Error } {
+priv fn enter_tale(w: bloodgraph_runner.Workflow<Spot>, plan: Vec<Seg>, id: str) -> bloodgraph_runner.Run<Tale> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_runner.Error } {
     w.resume<Spot, Tale>(soak_key("soak"), id) { p => sound(p) } catch {
-        bloodgraph_runner.Error.Missing => w.start(soak_key("soak"), id, Tale { loops: [0u64 for _ in plan] }),
+        bloodgraph_runner.Error { kind: .Missing } => w.start(soak_key("soak"), id, Tale { loops: [0u64 for _ in plan] }),
         _ => ?
     }
 }
@@ -355,7 +355,7 @@ priv fn enter_tale(w: bloodgraph_runner.Workflow<Spot>, plan: Vec<Seg>, id: str)
 @derive(Copy, Eq) priv enum View { Alone, Racing }
 
 /// Every task is saved or asks, and `asked` are all the questions.
-priv fn check_view(w: bloodgraph_runner.Workflow<Spot>, name: str, asked: Vec<bloodgraph_runner.Pause>, view: View) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, World } fails { bloodgraph_checkpoint.Error, bloodgraph_runner.Error } {
+priv fn check_view(w: bloodgraph_runner.Workflow<Spot>, name: str, asked: Vec<bloodgraph_runner.Pause>, view: View) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, World } fails { bloodgraph_runner.Error } {
     let sane = try {
         let now = w.look<Spot, Tale>(soak_key(name)) { p => sound(p) }?
         let tasks = now.tasks<Tale>(soak_key(name))?
@@ -376,17 +376,17 @@ priv fn check_view(w: bloodgraph_runner.Workflow<Spot>, name: str, asked: Vec<bl
         }
         view == .Racing || (!open && seen == asked && [t.name.clone() for t in tasks] == expected)
     } catch {
-        bloodgraph_checkpoint.Error.Unavailable => view == .Racing,
-        bloodgraph_checkpoint.Error.Conflict => view == .Racing,
-        bloodgraph_checkpoint.Error.Corrupt => false,
-        bloodgraph_checkpoint.Error.Incompatible => false,
+        bloodgraph_runner.Error { kind: .Save(.Unavailable) } => view == .Racing,
+        bloodgraph_runner.Error { kind: .Save(.Conflict) } => view == .Racing,
+        bloodgraph_runner.Error { kind: .Save(.Corrupt) } => false,
+        bloodgraph_runner.Error { kind: .Save(.Incompatible) } => false,
         _ => ?
     }
     if !sane { World.misread() }
 }
 
 /// True at the very end.
-priv fn advance(w: bloodgraph_runner.Workflow<Spot>, plan: Vec<Seg>, kid: bloodgraph_runner.Workflow<KidPart>, name: str, view: View, mut r: bloodgraph_runner.Run<Tale>, mut answers: Vec<bloodgraph_runner.Pause>, risk: u64) -> bool needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, World, Dice } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, Boom } {
+priv fn advance(w: bloodgraph_runner.Workflow<Spot>, plan: Vec<Seg>, kid: bloodgraph_runner.Workflow<KidPart>, name: str, view: View, mut r: bloodgraph_runner.Run<Tale>, mut answers: Vec<bloodgraph_runner.Pause>, risk: u64) -> bool needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, World, Dice } fails { bloodgraph_runner.Error, Boom } {
     let known = answers.clone()
     let status = w.run<Spot, Tale, Boom>(mut r) { t, s => act(w, plan, kid, t, s, known, risk)? }?
     match status {

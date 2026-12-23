@@ -24,7 +24,7 @@ test "a fork continues from an old revision and leaves its source alone" {
             let _ = drive(w, mut clash, mut calls)?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Conflict => true,
+            Error { kind: .Save(.Conflict) } => true,
             _ => ?
         }
         assert refused && calls == 9
@@ -45,8 +45,8 @@ test "an answer fits the fork or its source, never both" {
             let pause = waiting(f)?
             assert pause.name == "approve-payment" && !ids.contains(pause.id)
             ids.push(pause.id.clone())
-            assert refusal(mut f, waiting(r)?) == Option.Some(Error.WrongPause)
-            assert refusal(mut r, pause) == Option.Some(Error.WrongPause)
+            assert refusal(mut f, waiting(r)?) == Option.Some(Error { kind: .WrongPause })
+            assert refusal(mut r, pause) == Option.Some(Error { kind: .WrongPause })
             assert refusal(mut f, pause) is .None
             assert drive_payment(w, mut f, true, mut sends)? == Status.Finished && f.state().payee == "Bob"
         }
@@ -64,7 +64,7 @@ test "a missing or inconsistent revision is refused" {
             let _ = w.recall<Count, Counter>(thread("t"), bloodgraph_checkpoint.Revision { number: 99 }) { _ => true }?
             false
         } catch {
-            Error.Missing => true,
+            Error { kind: .Missing } => true,
             _ => ?
         }
         let head = bloodgraph_checkpoint.History.list(thread("t"), .None, 1)?[0]
@@ -72,7 +72,7 @@ test "a missing or inconsistent revision is refused" {
             let _ = w.fork<Count, Counter>(Origin { key: thread("t"), revision: head }, thread("f"), "f", { mut s => s.value = 7 }, { p => counted(p) })?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Corrupt => true,
+            Error { kind: .Save(.Corrupt) } => true,
             _ => ?
         }
         assert missing && broken
@@ -130,11 +130,11 @@ test "recipe: find the save before a node, look at it and run again from there" 
         assert drive(w, mut r, mut calls)? == Status.Finished
         for page in [1u64, 2, 100] {
             assert before_node(w, thread("source"), "nowhere", page)? is .None
-            let .Some((_, s)) = before_node(w, thread("source"), "add", page)? else { fail Error.Missing }
+            let .Some((_, s)) = before_node(w, thread("source"), "add", page)? else { fail Error { kind: .Missing } }
             // The node ran three times. This is the save before the last one.
             assert s.progress.state.value == 2
         }
-        let .Some((from, _)) = before_node(w, thread("source"), "add", 100)? else { fail Error.Missing }
+        let .Some((from, _)) = before_node(w, thread("source"), "add", 100)? else { fail Error { kind: .Missing } }
         let f = w.fork<Count, Counter>(from, thread("fork"), "f", { mut _ => () }, { p => counted(p) })?
         calls = 0
         assert drive(w, mut f, mut calls)? == Status.Finished && calls == 2 && f.state().value == 3

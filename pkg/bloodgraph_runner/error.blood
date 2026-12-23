@@ -1,0 +1,39 @@
+namespace bloodgraph_runner
+
+/// - `NotPaused`: nothing is waiting, or a `Wait` has no pause.
+/// - `Unsettled`: earlier work is not confirmed yet. Continue the run first.
+/// - `WrongMode`: a durable call on an ephemeral run, or the reverse.
+/// - `WrongBatch`: a result belongs to another run or step, or one task has two results.
+/// - `WrongWorkflow`: another graph or version.
+/// - `NotFinished`: a new turn can only start at END.
+/// - `Shared`: two tasks of one step entered the same remembering child.
+/// - `Claimed`: a step with a claim, also in its child graph, replied `Pause`, which would lose the claim. Use `ask` and `Wait`.
+/// - `Save`: the saver failed or refused, or a save does not fit this workflow.
+/// - `Graph`: the graph refused the step.
+@derive(Eq)
+pub enum Error.Kind { NotPaused, WrongPause, Unsettled, Missing, WrongMode, NotParallel, WrongBatch, WrongWorkflow, NotFinished, Shared, Claimed, NoCapacity, Save(bloodgraph_checkpoint.Error), Graph(bloodgraph.Error) }
+
+/// All that a call of this package can fail with, besides the error of your own handler. So one arm catches it:
+/// `bloodgraph_runner.Error { kind } => ..`, and `bloodgraph_runner.Error { kind: .Save(.Conflict) } => ..` only one case.
+@derive(Eq)
+pub struct Error { pub kind: Error.Kind }
+
+priv fn from_saver(e: bloodgraph_checkpoint.Error) -> Error { Error { kind: .Save(e) } }
+
+priv fn from_graph(e: bloodgraph.Error) -> Error { Error { kind: .Graph(e.clone()) } }
+
+priv fn saved_head(key: bloodgraph_checkpoint.Key) -> Option<bloodgraph_checkpoint.Record> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
+    bloodgraph_checkpoint.Checkpointer.latest(key) catch { e => fail from_saver(e) }
+}
+
+priv fn saved_keys(thread: str) -> Vec<bloodgraph_checkpoint.Key> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
+    bloodgraph_checkpoint.Checkpointer.keys(thread) catch { e => fail from_saver(e) }
+}
+
+priv fn unpack<S: std.Json>(codec: bloodgraph_checkpoint.Codec, payload: bloodgraph_checkpoint.Payload) -> S fails { Error } {
+    codec.decode<S>(payload) catch { e => fail from_saver(e) }
+}
+
+priv fn pack<S: std.Json + std.Clone>(codec: bloodgraph_checkpoint.Codec, state: S) -> bloodgraph_checkpoint.Payload fails { Error } {
+    codec.encode(state) catch { e => fail from_saver(e) }
+}

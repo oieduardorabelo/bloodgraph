@@ -25,11 +25,11 @@ priv fn child_key_of(p: Parent, task: str, name: str) -> bloodgraph_checkpoint.K
 /// child runs nothing. `name` separates several children: a second call with the same name in one step returns the first
 /// child and ignores `state`. When the child pauses, reply with
 /// `Reply.Wait` or `Ticket.wait`, and the next try enters the same child.
-pub fn Workflow.enter<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t: Ticket<P>, name: str, state: S, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
-    let .Some(p) = t.parent.clone() else { fail Error.WrongMode }
+pub fn Workflow.enter<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t: Ticket<P>, name: str, state: S, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
+    let .Some(p) = t.parent.clone() else { fail Error { kind: .WrongMode } }
     let key = child_key_of(p, t.task, name)
     let parts: Vec<str> = [t.step.clone(), t.task.clone(), name.clone()]
-    let .Some(head) = bloodgraph_checkpoint.Checkpointer.latest(key)? else { return child.start(key, child_id(parts), state) }
+    let .Some(head) = saved_head(key)? else { return child.start(key, child_id(parts), state) }
     // A retry has the same step. The head keeps its write IDs apart from the first try.
     parts.push("${head.revision.number}")
     child.resume<T, S>(key, child_id(parts), consistent)?
@@ -54,19 +54,19 @@ priv fn memory_key(parent: bloodgraph_checkpoint.Key, name: str) -> bloodgraph_c
 /// - `Conflict`: a later step already entered it, so this process is late.
 ///
 /// A fork of the parent starts with an empty memory.
-pub fn Workflow.enter_again<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t: Ticket<P>, name: str, move first: S, update: |mut S| -> () from {}, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
-    let .Some(p) = t.parent.clone() else { fail Error.WrongMode }
+pub fn Workflow.enter_again<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t: Ticket<P>, name: str, move first: S, update: |mut S| -> () from {}, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
+    let .Some(p) = t.parent.clone() else { fail Error { kind: .WrongMode } }
     let key = memory_key(p.key, name)
     let caller = Caller { task: t.task.clone(), revision: p.revision }
     let parts: Vec<str> = [t.step.clone(), t.task.clone(), name.clone()]
-    let r = if bloodgraph_checkpoint.Checkpointer.latest(key)? is .Some(head) {
+    let r = if saved_head(key)? is .Some(head) {
         parts.push("${head.revision.number}")
         let r = child.resume<T, S>(key, child_id(parts), consistent)?
         // Every save of such a child has its caller.
-        let .Some(last) = r.confirmed.progress.caller.clone() else { fail bloodgraph_checkpoint.Error.Incompatible }
+        let .Some(last) = r.confirmed.progress.caller.clone() else { fail Error { kind: .Save(.Incompatible) } }
         if last == caller { return r }
-        if last.revision.number > caller.revision.number { fail bloodgraph_checkpoint.Error.Conflict }
-        if last.revision == caller.revision { fail Error.Shared }
+        if last.revision.number > caller.revision.number { fail Error { kind: .Save(.Conflict) } }
+        if last.revision == caller.revision { fail Error { kind: .Shared } }
         child.again(mut r) { mut _ => () }?
         r
     } else { child.start(key, child_id(parts), first) }
@@ -76,7 +76,7 @@ pub fn Workflow.enter_again<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t
 
 /// Input and caller are in the first save of the turn, so a repeat cannot add the input twice.
 priv fn begin_turn<S: std.Clone>(mut r: Run<S>, caller: Caller, update: |mut S| -> () from {}) fails { Error } {
-    let .Some(turn) = r.pending.clone() else { fail Error.Unsettled }
+    let .Some(turn) = r.pending.clone() else { fail Error { kind: .Unsettled } }
     update(mut turn.progress.state)
     turn.progress.caller = .Some(caller.clone())
     r.pending = .Some(turn)
@@ -85,16 +85,16 @@ priv fn begin_turn<S: std.Clone>(mut r: Run<S>, caller: Caller, update: |mut S| 
 /// Delete the child graphs of steps that are over. No later step can enter them again. Children of the current step stay.
 /// Returns how many it deleted. Stop all processes of the thread first: one that still works on an old step would start
 /// its child again and repeat the effects under new keys. Repeat it after a failure.
-pub fn prune_children(key: bloodgraph_checkpoint.Key) -> u64 needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_checkpoint.Error, Error } {
+pub fn prune_children(key: bloodgraph_checkpoint.Key) -> u64 needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { Error } {
     // First the keys, then the heads. So a child that starts meanwhile is not in the list.
-    let keys = bloodgraph_checkpoint.Checkpointer.keys(key.thread)?
+    let keys = saved_keys(key.thread)?
     let heads = Map.new<bloodgraph_checkpoint.Key, u64>()
     for k in keys {
-        if bloodgraph_checkpoint.Checkpointer.latest(k)? is .Some(r) { heads.insert(k.clone(), r.revision.number) }
+        if saved_head(k)? is .Some(r) { heads.insert(k.clone(), r.revision.number) }
     }
-    if heads.get_cloned(key) is .None { fail Error.Missing }
+    if heads.get_cloned(key) is .None { fail Error { kind: .Missing } }
     let old = [k.clone() for k in keys if starts_with(k.scope, key.scope) && is_over(heads, key, k)]
-    bloodgraph_checkpoint.delete_keys(old)?
+    bloodgraph_checkpoint.delete_keys(old) catch { e => fail from_saver(e) }
     old.len()
 }
 

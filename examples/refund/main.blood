@@ -45,7 +45,7 @@ priv fn handle(t: bloodgraph_runner.Ticket<Step>, s: Refund) -> (Refund, bloodgr
     }
 }
 
-priv fn advance(command: str, id: str, cents: u64) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, std.sys.Random, std.sys.Stdio } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError, std.os.Errno, Usage } {
+priv fn advance(command: str, id: str, cents: u64) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, std.sys.Random, std.sys.Stdio } fails { bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError, std.os.Errno, Usage } {
     let w = workflow()?
     let key = bloodgraph_checkpoint.Key { thread: id.clone() }
     // New for each process, so a retry after a crash cannot look like the write it repeats.
@@ -127,8 +127,8 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
         0
     } catch {
         Usage {} | std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("Usage: refund start ID CENTS | approve ID | deny ID | list | clean DAYS | graph"); 2 }
-        bloodgraph_checkpoint.Error.Conflict => { std.sys.Stdio.eprintln("This refund already exists."); 1 }
-        bloodgraph_runner.Error.Missing => { std.sys.Stdio.eprintln("There is no such refund."); 1 }
+        bloodgraph_runner.Error { kind: .Save(.Conflict) } => { std.sys.Stdio.eprintln("This refund already exists."); 1 }
+        bloodgraph_runner.Error { kind: .Missing } => { std.sys.Stdio.eprintln("There is no such refund."); 1 }
         _ => ?
     }
 }

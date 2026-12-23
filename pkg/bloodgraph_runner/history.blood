@@ -10,7 +10,7 @@ pub struct Origin {
 /// Start a new run at `key` from an old revision, which stays as it is. The first `run` saves it and fails with
 /// `Conflict` when `key` is in use. An open pause gets a new ID. The fork has its own ticket keys, so effects
 /// after `from` happen again. `Progress.origin` keeps `from`, also when the source is deleted later.
-pub fn Workflow.fork<T, S: std.Json + std.Clone>(w: Workflow<T>, from: Origin, key: bloodgraph_checkpoint.Key, id: str, update: |mut S| -> () from {}, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { bloodgraph_checkpoint.History } fails { bloodgraph_checkpoint.Error, Error } {
+pub fn Workflow.fork<T, S: std.Json + std.Clone>(w: Workflow<T>, from: Origin, key: bloodgraph_checkpoint.Key, id: str, update: |mut S| -> () from {}, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { bloodgraph_checkpoint.History } fails { Error } {
     let next = w.recall<T, S>(from.key, from.revision) { _ => true }?.progress
     update(mut next.state)
     next.origin = .Some(from.clone())
@@ -23,7 +23,7 @@ pub fn Workflow.fork<T, S: std.Json + std.Clone>(w: Workflow<T>, from: Origin, k
         parts.push(id.clone())
         next.pause = .Some(Pause { name: old.name.clone(), id: "fork:${std.json.encode(parts)}" })
     }
-    let cursor = check_progress(w, next, consistent)?
+    let cursor = check_progress(w, next, consistent) catch { e => fail from_saver(e) }
     let first = Place { progress: next, cursor }
     let mode = Mode.Durable { key: key.clone(), writes: 0, head: .Missing }
     new_run(w, id, mode, first)

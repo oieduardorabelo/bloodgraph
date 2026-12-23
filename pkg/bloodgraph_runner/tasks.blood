@@ -17,7 +17,7 @@ pub struct Task {
 
 /// The tasks of the step that `at` shows, in declared order. A single node is one task. Empty when nothing can run.
 /// `at` comes from `look` with the same key. It fails with `Conflict` when the run moved on, so look again. Children that run meanwhile can already be further.
-pub fn Snapshot.tasks<S>(at: Snapshot<S>, key: bloodgraph_checkpoint.Key) -> Vec<Task> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_checkpoint.Error } {
+pub fn Snapshot.tasks<S>(at: Snapshot<S>, key: bloodgraph_checkpoint.Key) -> Vec<Task> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { Error } {
     let nodes: Vec<str> = match at.next {
         .Node(name) => [name.clone()],
         .Tasks(names) => names.clone(),
@@ -25,21 +25,21 @@ pub fn Snapshot.tasks<S>(at: Snapshot<S>, key: bloodgraph_checkpoint.Key) -> Vec
     }
     let names = [task_name(nodes[i], i) for i in 0..nodes.len()]
     // Only parallel tasks use saved results. A single node always runs again.
-    let done = if at.next is .Tasks(_) { saved_tasks(key, at.revision)? } else { [] }
-    for task in done { if !names.contains(task) { fail bloodgraph_checkpoint.Error.Corrupt } }
-    let failures = if names.len() > 0 { bloodgraph_checkpoint.TaskJournal.failures(key, at.revision)? } else { [] }
-    let below = bloodgraph_checkpoint.Checkpointer.keys(key.thread)?
+    let done = if at.next is .Tasks(_) { saved_tasks(key, at.revision) catch { e => fail from_saver(e) } } else { [] }
+    for task in done { if !names.contains(task) { fail Error { kind: .Save(.Corrupt) } } }
+    let failures = if names.len() > 0 { bloodgraph_checkpoint.TaskJournal.failures(key, at.revision) catch { e => fail from_saver(e) } } else { [] }
+    let below = saved_keys(key.thread)?
     let tasks = Vec<Task>.new()
     for name in names {
         let state = if done.contains(name) { TaskState.Saved } else {
-            let asked = questions(below, key, at.revision, name)?
+            let asked = questions(below, key, at.revision, name) catch { e => fail from_saver(e) }
             if asked.len() > 0 { TaskState.Waiting(asked) } else { failure_state(failures, name) }
         }
         tasks.push(Task { name: name.clone(), state })
     }
     // The reads above are separate. When the run moved on, they do not belong to `at`.
-    let head = bloodgraph_checkpoint.Checkpointer.latest(key)?
-    if !(head is .Some(r) && r.revision == at.revision) { fail bloodgraph_checkpoint.Error.Conflict }
+    let head = saved_head(key)?
+    if !(head is .Some(r) && r.revision == at.revision) { fail Error { kind: .Save(.Conflict) } }
     tasks
 }
 

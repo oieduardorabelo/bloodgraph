@@ -128,7 +128,7 @@ test "attempts are counted over restarts, so a step that kills the process ends"
             while status is .None && started < 9 {
                 started += 1
                 let r = w.resume<Shop, Order>(thread("t"), "p$started") { _ => true } catch {
-                    Error.Missing => w.start(thread("t"), "p$started", Order {}),
+                    Error { kind: .Missing } => w.start(thread("t"), "p$started", Order {}),
                     _ => ?
                 }
                 status = try w.run<Shop, Order, std.tasks.Cancelled>(mut r) { t, s => trade(t, s, plan, mut keys, mut refunds)? }
@@ -219,7 +219,7 @@ test "a worker that gives up is a result, so the others count and the join decid
 }
 
 /// A signal handler can set the flag from another thread.
-priv fn drive_until(w: Workflow<Count>, mut r: Run<Counter>, stop: std.sync.Atomic<bool>, mut calls: u64) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn drive_until(w: Workflow<Count>, mut r: Run<Counter>, stop: std.sync.Atomic<bool>, mut calls: u64) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     w.run<Count, Counter, std.tasks.NoError>(mut r) { t, s =>
         if stop.load(.Acquire) { return (Counter { value: 99, ..s }, .Stop) }
         calls += 1
@@ -236,10 +236,10 @@ test "a graceful stop finishes the current step and another process continues" {
         let r = w.start(thread("t"), "a", Counter { target: 2 })
         assert drive_until(w, mut r, stop, mut calls)? == Status.Stopped && calls == 2
         // `Stop` drops the state and saves nothing, so the ticket keys stay. The observer sees no failure.
-        let .Some(before) = bloodgraph_checkpoint.Checkpointer.latest(thread("t"))? else { fail Error.Missing }
+        let .Some(before) = bloodgraph_checkpoint.Checkpointer.latest(thread("t"))? else { fail Error { kind: .Missing } }
         assert r.state().value == 1
         assert drive_until(w, mut r, stop, mut calls)? == Status.Stopped
-        let .Some(after) = bloodgraph_checkpoint.Checkpointer.latest(thread("t"))? else { fail Error.Missing }
+        let .Some(after) = bloodgraph_checkpoint.Checkpointer.latest(thread("t"))? else { fail Error { kind: .Missing } }
         assert before.revision == after.revision && before.revision.number == 3
         let events = Log.events()
         assert events[events.len() - 2] == Event.Started { node: "add", step: 2 } && events[events.len() - 1] == Event.Stopped { node: "add", step: 2 }
@@ -289,7 +289,7 @@ priv fn author() -> Workflow<Author> fails { bloodgraph.Error } {
 }
 
 /// Stops after `words` words, like a lost connection. Fail then, and never return half a text.
-priv fn dictate(w: Workflow<Author>, mut r: Run<Draft>, words: u64) -> bool needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer, Preview } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn dictate(w: Workflow<Author>, mut r: Run<Draft>, words: u64) -> bool needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer, Preview } fails { Error } {
     try {
         let _ = w.run<Author, Draft, Cut>(mut r) { t, _ =>
             let attempt = Preview.begin()
@@ -330,7 +330,7 @@ priv fn screen(chunks: Vec<Chunk>, key: str) -> (str, bool) {
 }
 
 /// The first process stops after two words and the second one finishes.
-priv fn stream(channel: std.sync.Channel<Chunk>) -> str needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer, std.test.Asserts } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn stream(channel: std.sync.Channel<Chunk>) -> str needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer, std.test.Asserts } fails { bloodgraph.Error, Error } {
     let w = author()?
     let first = channel.sink()
     defer std.sync.Sink.release(move first)
@@ -380,7 +380,7 @@ priv layer Follow(key: bloodgraph_checkpoint.Key, sink: std.sync.Sink<()>): Obse
 
 /// The screen: the saved state, or `.None` when nothing is new. A real one waits with `recv` in its own
 /// task, and repeats a look that failed, because its tick is gone. The same save can come twice.
-priv fn newest(w: Workflow<Count>, key: bloodgraph_checkpoint.Key, ticks: std.sync.Channel<()>) -> Option<Snapshot<Counter>> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn newest(w: Workflow<Count>, key: bloodgraph_checkpoint.Key, ticks: std.sync.Channel<()>) -> Option<Snapshot<Counter>> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let tick = ticks.try_recv()
     if tick is .Err(_) { return .None }
     .Some(w.look<Count, Counter>(key) { p => counted(p) }?)
@@ -399,7 +399,7 @@ test "a screen follows the saved state, and a slow one still gets the last" {
                 let r = w.start(thread("t"), "a", Counter { target: 2 })
                 let _ = w.run<Count, Counter, Error>(mut r) { t, s =>
                     if !slow {
-                        let seen = newest(w, thread("t"), ticks) catch { _ => fail Error.Missing }
+                        let seen = newest(w, thread("t"), ticks) catch { _ => fail Error { kind: .Missing } }
                         if seen is .Some(now) { shown.push(now.progress.state.value) }
                     }
                     count(t.tag, s)

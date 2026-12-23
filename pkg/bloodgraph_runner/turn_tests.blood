@@ -1,12 +1,12 @@
 namespace bloodgraph_runner
 
-priv fn again_error(w: Workflow<Count>, mut r: Run<Counter>) -> Option<Error> fails { bloodgraph.Error, Error } {
+priv fn again_error(w: Workflow<Count>, mut r: Run<Counter>) -> Option<Error> fails { Error } {
     try {
         w.again(mut r) { mut s => s.target += 1 }?
         .None
     } catch {
-        Error.NotFinished => .Some(.NotFinished),
-        Error.Unsettled => .Some(.Unsettled),
+        Error { kind: .NotFinished } => .Some(Error { kind: .NotFinished }),
+        Error { kind: .Unsettled } => .Some(Error { kind: .Unsettled }),
         _ => ?
     }
 }
@@ -16,12 +16,12 @@ test "a finished thread takes new input with fresh steps" {
     provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let calls: u64 = 0
         let r = w.start(thread("chat"), "a", Counter { target: 1 })
-        assert again_error(w, mut r)? == Option.Some(Error.Unsettled)
+        assert again_error(w, mut r)? == Option.Some(Error { kind: .Unsettled })
         for turn in 1..=4u64 {
             assert drive(w, mut r, mut calls)? == Status.Finished
             assert r.state().value == turn && calls == 2 * turn
             assert again_error(w, mut r)? is .None
-            assert r.state().target == turn && again_error(w, mut r)? == Option.Some(Error.Unsettled)
+            assert r.state().target == turn && again_error(w, mut r)? == Option.Some(Error { kind: .Unsettled })
         }
         assert drive(w, mut r, mut calls)? == Status.Finished
         let other = w.resume<Count, Counter>(thread("chat"), "b") { p => p.state.value > 0 }?
@@ -40,7 +40,7 @@ test "a new turn cannot skip unfinished work" {
             w.again(mut r) { mut s => s.decision = .Approved }?
             false
         } catch {
-            Error.NotFinished => true,
+            Error { kind: .NotFinished } => true,
             _ => ?
         }
         assert early && sends == 0
@@ -62,7 +62,7 @@ test "a batch of an earlier turn does not fit the next one" {
             w.join(mut r, old) { s, u => merge(s, u) }?
             false
         } catch {
-            Error.WrongBatch => true,
+            Error { kind: .WrongBatch } => true,
             _ => ?
         }
         assert refused && r.state().total == 60
@@ -96,17 +96,17 @@ priv fn count_v2(t: Count, s: Tally) -> (Tally, Reply) {
     }
 }
 
-priv fn moved(w: Workflow<Count>, id: str, consistent: bool, outcomes: Vec<bloodgraph.Outcome>) -> Run<Tally> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn moved(w: Workflow<Count>, id: str, consistent: bool, outcomes: Vec<bloodgraph.Outcome>) -> Run<Tally> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     w.migrate<Count, Counter, Tally>(thread("old"), id, codec("counter"), { old =>
         if old.position.outcomes.len() == 0 { return .None }
         w.progress(Tally { value: old.state.value, target: old.state.target, note: "moved" }, bloodgraph.START, outcomes, .None)
     }) { _ => consistent }?
 }
 
-priv fn move_error(w: Workflow<Count>, consistent: bool, outcomes: Vec<bloodgraph.Outcome>) -> Option<bloodgraph_checkpoint.Error> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn move_error(w: Workflow<Count>, consistent: bool, outcomes: Vec<bloodgraph.Outcome>) -> Option<bloodgraph_checkpoint.Error> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let _ = moved(w, "x", consistent, outcomes) catch {
-        bloodgraph_checkpoint.Error.Corrupt => return .Some(.Corrupt),
-        bloodgraph_checkpoint.Error.Incompatible => return .Some(.Incompatible),
+        Error { kind: .Save(.Corrupt) } => return .Some(.Corrupt),
+        Error { kind: .Save(.Incompatible) } => return .Some(.Incompatible),
         _ => ?
     }
     .None
@@ -123,7 +123,7 @@ test "a saved run moves to a new graph and state without running a handler" {
             let _ = drive(old, mut r, mut calls)?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Unavailable => true,
+            Error { kind: .Save(.Unavailable) } => true,
             _ => ?
         }
         assert stopped && r.state().value == 1
@@ -131,7 +131,7 @@ test "a saved run moves to a new graph and state without running a handler" {
             let _ = w.resume<Count, Tally>(thread("old"), "b") { _ => true }?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Incompatible => true,
+            Error { kind: .Save(.Incompatible) } => true,
             _ => ?
         }
         assert incompatible
@@ -150,7 +150,7 @@ test "a saved run moves to a new graph and state without running a handler" {
             let _ = drive(old, mut r, mut calls)?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Conflict => true,
+            Error { kind: .Save(.Conflict) } => true,
             _ => ?
         }
         assert conflict && move_error(w, true, route)? == Option.Some(bloodgraph_checkpoint.Error.Incompatible)
@@ -223,14 +223,14 @@ priv fn talk(tag: Talk, s: Chat, most: u64) -> (Chat, Reply) {
 }
 
 /// How many of 20 turns fit in the save.
-priv fn turns(w: Workflow<Talk>, mut r: Run<Chat>, most: u64) -> u64 needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn turns(w: Workflow<Talk>, mut r: Run<Chat>, most: u64) -> u64 needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     for turn in 1..=20u64 {
         if turn > 1 { w.again(mut r) { mut s => s.messages.push("question $turn") }? }
         let fits = try {
             let _ = w.run<Talk, Chat, std.tasks.NoError>(mut r) { t, s => talk(t.tag, s, most) }?
             true
         } catch {
-            bloodgraph_checkpoint.Error.PayloadTooLarge => false,
+            Error { kind: .Save(.PayloadTooLarge) } => false,
             _ => ?
         }
         if !fits { return turn - 1 }

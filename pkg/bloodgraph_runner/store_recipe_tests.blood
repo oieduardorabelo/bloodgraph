@@ -29,7 +29,7 @@ test "recipe: a step changes data of all threads once, although it runs again af
                         }?
                     }
                     false
-                } catch { bloodgraph_checkpoint.Error.Unavailable | bloodgraph_checkpoint.Error.CommitUnknown => true, _ => ? }
+                } catch { Error { kind: .Save(.Unavailable) } | Error { kind: .Save(.CommitUnknown) } => true, _ => ? }
                 assert died
                 let r = w.resume<Count, Counter>(thread(name), "b") { _ => true }?
                 let status = w.run<Count, Counter, bloodgraph_checkpoint.Error>(mut r) { t, s =>
@@ -38,7 +38,7 @@ test "recipe: a step changes data of all threads once, although it runs again af
                 }?
                 assert status == .Finished && runs == if fault == .BeforeCommit { 2 } else { 1 }
             }
-            let .Some(i) = bloodgraph_checkpoint.Store.get(["users", "42"], "visits")? else { fail Error.Missing }
+            let .Some(i) = bloodgraph_checkpoint.Store.get(["users", "42"], "visits")? else { fail Error { kind: .Missing } }
             assert i.read<u64>()? == 2
         }
     }

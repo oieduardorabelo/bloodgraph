@@ -48,7 +48,7 @@ priv fn film() -> Workflow<Film> fails { bloodgraph.Error } {
 @derive(Copy, Eq) priv struct Broken {}
 
 /// `log` stands for the outside world. The converter breaks once, before pass number `breaks_at`.
-priv fn convert(films: Workflow<Film>, t: Ticket<Studio>, movie: Movie, mut breaks_at: u64, mut log: Vec<str>) -> str needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error, Broken } {
+priv fn convert(films: Workflow<Film>, t: Ticket<Studio>, movie: Movie, mut breaks_at: u64, mut log: Vec<str>) -> str needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error, Broken } {
     let r = films.enter<Studio, Film, Movie>(t, "film", movie) { p => p.state.file == movie.file }?
     let _ = films.run<Film, Movie, Broken>(mut r) { f, m =>
         match f.tag {
@@ -66,7 +66,7 @@ priv fn convert(films: Workflow<Film>, t: Ticket<Studio>, movie: Movie, mut brea
     "${r.state().file} in ${r.state().done}"
 }
 
-priv fn work(films: Workflow<Film>, t: Ticket<Studio>, project: Project, mut breaks_at: u64, mut log: Vec<str>) -> str needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error, Broken } {
+priv fn work(films: Workflow<Film>, t: Ticket<Studio>, project: Project, mut breaks_at: u64, mut log: Vec<str>) -> str needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error, Broken } {
     match project.jobs[t.index] {
         .Copy(file) => {
             log.push("copy $file")
@@ -76,7 +76,7 @@ priv fn work(films: Workflow<Film>, t: Ticket<Studio>, project: Project, mut bre
     }
 }
 
-priv fn drive_studio(w: Workflow<Studio>, mut r: Run<Project>) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn drive_studio(w: Workflow<Studio>, mut r: Run<Project>) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     w.run<Studio, Project, std.tasks.NoError>(mut r) { t, s =>
         (s.clone(), .Next(if t.tag == .Plan { .Spawn { branch: "", count: s.jobs.len() } } else { .Plain }))
     }?

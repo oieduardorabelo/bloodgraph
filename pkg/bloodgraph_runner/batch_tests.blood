@@ -54,11 +54,11 @@ priv fn visit(task: Region, s: Survey) -> (Survey, Reply) {
     (if task == .Report { Survey { reported: true, ..s.clone() } } else { s.clone() }, .Next(.Plain))
 }
 
-priv fn quick(w: Workflow<Region>, mut r: Run<Survey>) -> Status needs { Observer } fails { bloodgraph.Error, Error } {
+priv fn quick(w: Workflow<Region>, mut r: Run<Survey>) -> Status needs { Observer } fails { Error } {
     w.run_ephemeral<Region, Survey, std.tasks.NoError>(mut r) { t, s => visit(t.tag, s) }?
 }
 
-priv fn saved(w: Workflow<Region>, mut r: Run<Survey>) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn saved(w: Workflow<Region>, mut r: Run<Survey>) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     w.run<Region, Survey, std.tasks.NoError>(mut r) { t, s => visit(t.tag, s) }?
 }
 
@@ -131,7 +131,7 @@ test "a failed task publishes nothing and only that task runs again" {
             w.join(mut r, b) { s, u => merge(s, u) }?
             false
         } catch {
-            Error.Unsettled => true,
+            Error { kind: .Unsettled } => true,
             _ => ?
         }
         assert early && r.state() == Survey {}
@@ -182,7 +182,7 @@ test "two writes to one field need a reducer" {
                 w.join(mut r, b) { s, u => merge(s, u) }?
                 false
             } catch {
-                bloodgraph.Error { kind, .. } => kind == .ConflictingWrites,
+                Error { kind: .Graph(e) } => e.kind == .ConflictingWrites,
                 _ => ?
             }
             assert conflict == (rule == .Single) && r.state() == Survey {}
@@ -203,7 +203,7 @@ test "no task starts when the steps cannot pay for all of them" {
             let _ = quick(w, mut r)?
             false
         } catch {
-            bloodgraph.Error { kind, .. } => kind == .Exhausted,
+            Error { kind: .Graph(e) } => e.kind == .Exhausted,
             _ => ?
         }
         let events = Log.events()
@@ -229,35 +229,35 @@ test "results and batches of another run or step are refused" {
             let _ = w.open_ephemeral<Region, Survey, Update>(r)?
             false
         } catch {
-            Error.Unsettled => true,
+            Error { kind: .Unsettled } => true,
             _ => ?
         }
         let _ = quick(w, mut r)?
         let b = w.open_ephemeral<Region, Survey, Update>(r)?
         let none = Vec<Result<Done<Update>, Down>>.new()
-        assert refused_next(mut b, 0) == Option.Some(Error.NoCapacity)
+        assert refused_next(mut b, 0) == Option.Some(Error { kind: .NoCapacity })
         let first = b.next(2)?
-        assert refused_next(mut b, 1) == Option.Some(Error.Unsettled)
+        assert refused_next(mut b, 1) == Option.Some(Error { kind: .Unsettled })
         let twin = w.start_ephemeral("twin", Survey { base: 5 })
         let _ = quick(w, mut twin)?
         let other = w.open_ephemeral<Region, Survey, Update>(twin)?
-        assert refused_settle(mut b, answers(other.next(2)?, twin.state(), .None)) == Option.Some(Error.WrongBatch)
+        assert refused_settle(mut b, answers(other.next(2)?, twin.state(), .None)) == Option.Some(Error { kind: .WrongBatch })
         let same: Vec<Ticket<Region>> = [first[0].clone(), first[0].clone()]
-        assert refused_settle(mut b, answers(same, r.state(), .None)) == Option.Some(Error.WrongBatch)
+        assert refused_settle(mut b, answers(same, r.state(), .None)) == Option.Some(Error { kind: .WrongBatch })
         let three: Vec<Ticket<Region>> = [first[0].clone(), first[1].clone(), first[1].clone()]
-        assert refused_settle(mut b, answers(three, r.state(), .Some(.South))) == Option.Some(Error.WrongBatch)
+        assert refused_settle(mut b, answers(three, r.state(), .Some(.South))) == Option.Some(Error { kind: .WrongBatch })
         assert b.settle_ephemeral(move none)?.len() == 0
         let wave = b.next(2)?
         assert wave.len() == 2 && wave[0].node == "north" && wave[1].node == "south"
         assert b.settle_ephemeral(answers(wave, r.state(), .None))?.len() == 0
-        assert refused_settle(mut b, answers(wave, r.state(), .None)) == Option.Some(Error.WrongBatch)
+        assert refused_settle(mut b, answers(wave, r.state(), .None)) == Option.Some(Error { kind: .WrongBatch })
         assert b.settle_ephemeral(answers(b.next(3)?, r.state(), .None))?.len() == 0
         w.join(mut r, b) { s, u => merge(s, u) }?
         let foreign = try {
             w.join(mut twin, b) { s, u => merge(s, u) }?
             false
         } catch {
-            Error.WrongBatch => true,
+            Error { kind: .WrongBatch } => true,
             _ => ?
         }
         assert early && foreign && twin.state() == Survey { base: 5 }
@@ -266,14 +266,14 @@ test "results and batches of another run or step are refused" {
             w.join(mut r, b) { s, u => merge(s, u) }?
             false
         } catch {
-            Error.WrongBatch => true,
+            Error { kind: .WrongBatch } => true,
             _ => ?
         }
         let finished = try {
             let _ = w.open_ephemeral<Region, Survey, Update>(r)?
             false
         } catch {
-            Error.NotParallel => true,
+            Error { kind: .NotParallel } => true,
             _ => ?
         }
         assert late && finished && r.state().total == 60
@@ -294,7 +294,7 @@ test "a join saves state and route together" {
                 let _ = saved(w, mut r)?
                 false
             } catch {
-                bloodgraph_checkpoint.Error.Unavailable | bloodgraph_checkpoint.Error.CommitUnknown => true,
+                Error { kind: .Save(.Unavailable) } | Error { kind: .Save(.CommitUnknown) } => true,
                 _ => ?
             }
             assert lost && r.state() == Survey {}
@@ -312,12 +312,12 @@ test "each kind of batch has its own settle" {
         let r = w.start(thread("s"), "a", Survey {})
         assert saved(w, mut r)? == Status.Tasks
         let b = w.open<Region, Survey, Update>(r)?
-        assert refused_settle(mut b, []) == Option.Some(Error.WrongMode)
+        assert refused_settle(mut b, []) == Option.Some(Error { kind: .WrongMode })
         let e = w.start_ephemeral("e", Survey {})
         assert quick(w, mut e)? == Status.Tasks
         let c = w.open_ephemeral<Region, Survey, Update>(e)?
         let none = Vec<Result<Done<Update>, Down>>.new()
-        let wrong = try { c.settle(move none)?.len() > 0 } catch { e => e == Error.WrongMode }
+        let wrong = try { c.settle(move none)?.len() > 0 } catch { e => e == Error { kind: .WrongMode } }
         assert wrong
     }
 }

@@ -22,9 +22,9 @@ priv fn pay_step(w: Workflow<Clerk>, t: Ticket<Clerk>, n: Notes, crash: Crash, m
 }
 
 /// A new process each time. `.None` when it died.
-priv fn pay_run(w: Workflow<Clerk>, id: str, crash: Crash, mut payments: u64) -> Option<Status> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn pay_run(w: Workflow<Clerk>, id: str, crash: Crash, mut payments: u64) -> Option<Status> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     let r = w.resume<Clerk, Notes>(thread("t"), id) { _ => true } catch {
-        Error.Missing => w.start(thread("t"), id, Notes {}),
+        Error { kind: .Missing } => w.start(thread("t"), id, Notes {}),
         _ => ?
     }
     try {
@@ -37,16 +37,16 @@ priv fn pay_run(w: Workflow<Clerk>, id: str, crash: Crash, mut payments: u64) ->
     }
 }
 
-priv fn say(w: Workflow<Clerk>, verdict: Verdict) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn say(w: Workflow<Clerk>, verdict: Verdict) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { Error } {
     for q in open_questions(thread("t"))? { w.reply<Clerk, str, Verdict>(q, verdict)? }
 }
 
-priv fn end_notes(w: Workflow<Clerk>) -> Vec<str> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn end_notes(w: Workflow<Clerk>) -> Vec<str> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     w.look<Clerk, Notes>(thread("t")) { _ => true }?.progress.state.heard.clone()
 }
 
 /// The ticket of the current node. The step does not end.
-priv fn ticket_of(w: Workflow<Clerk>, mut r: Run<Notes>) -> Ticket<Clerk> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn ticket_of(w: Workflow<Clerk>, mut r: Run<Notes>) -> Ticket<Clerk> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     let seen = Vec<Ticket<Clerk>>.new()
     let _ = w.run<Clerk, Notes, std.tasks.NoError>(mut r) { t, n =>
         seen.push(t.clone())
@@ -129,13 +129,13 @@ test "a process that saves its claim second does not get it" {
     provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, Checkpointer.Rivalled, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start(thread("t"), "a", Notes {})
         let t = ticket_of(w, mut r)?
-        let .Unsure { number, .. } = w.claim(t, "pay")? else { fail Error.WrongPause }
+        let .Unsure { number, .. } = w.claim(t, "pay")? else { fail Error { kind: .WrongPause } }
         // The next commit has no rival, and the one after it has.
         assert w.claim_after_check(t, "pay", number)? is .Mine
         // An old number is worth nothing.
-        let .Unsure { number: second, .. } = w.claim_after_check(t, "pay", number)? else { fail Error.WrongPause }
+        let .Unsure { number: second, .. } = w.claim_after_check(t, "pay", number)? else { fail Error { kind: .WrongPause } }
         assert second > number && w.claim_after_check(t, "pay", second)? is .Unsure { number: third, .. } && third > second
-        let missing = try { w.claim_after_check(t, "other", 1)? is .Mine } catch { Error.Missing => false, _ => ? }
+        let missing = try { w.claim_after_check(t, "other", 1)? is .Mine } catch { Error { kind: .Missing } => false, _ => ? }
         assert !missing
     }
 }
@@ -257,7 +257,7 @@ test "a step with a claim cannot pause, and its handler runs again" {
                     (Notes { heard: ["lost"] }, .Pause("ask"))
                 }?
                 false
-            } catch { Error.Claimed => true, _ => ? }
+            } catch { Error { kind: .Claimed } => true, _ => ? }
             assert refused
         }
         assert calls == 2 && r.pause() is .None && r.state() == Notes {}
@@ -284,7 +284,7 @@ test "a parent cannot pause over a claim of its child" {
                 (n.clone(), .Next(.Plain))
             }?
             false
-        } catch { Error.Claimed => true, _ => ? }
+        } catch { Error { kind: .Claimed } => true, _ => ? }
         assert refused && open_claims(thread("t"))?.len() == 1
     }
 }
@@ -296,14 +296,14 @@ test "only the owner of a durable step can claim" {
     provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
         let r = w.start(thread("t"), "a", Notes {})
         let t = ticket_of(w, mut r)?
-        let foreign = try { other.claim(t, "pay")? is .Mine } catch { Error.WrongWorkflow => false, _ => ? }
+        let foreign = try { other.claim(t, "pay")? is .Mine } catch { Error { kind: .WrongWorkflow } => false, _ => ? }
         let free = w.start_ephemeral("e", Notes {})
         let seen = Vec<Ticket<Clerk>>.new()
         let _ = w.run_ephemeral<Clerk, Notes, std.tasks.NoError>(mut free) { t, n =>
             seen.push(t.clone())
             (n.clone(), .Stop)
         }?
-        let loose = try { w.claim(seen[0], "pay")? is .Mine } catch { Error.WrongMode => false, _ => ? }
+        let loose = try { w.claim(seen[0], "pay")? is .Mine } catch { Error { kind: .WrongMode } => false, _ => ? }
         assert !foreign && !loose && bloodgraph_checkpoint.Checkpointer.keys("t")?.len() == 1
     }
 }

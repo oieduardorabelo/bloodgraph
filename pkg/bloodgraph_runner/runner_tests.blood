@@ -33,7 +33,7 @@ priv fn count(task: Count, s: Counter) -> (Counter, Reply) {
     }
 }
 
-priv fn drive(w: Workflow<Count>, mut r: Run<Counter>, mut calls: u64) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn drive(w: Workflow<Count>, mut r: Run<Counter>, mut calls: u64) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
     w.run<Count, Counter, std.tasks.NoError>(mut r) { t, s =>
         calls += 1
         count(t.tag, s)
@@ -63,7 +63,7 @@ test "the counter gives the same result in memory and with saves" {
     }
 }
 
-priv fn persistent(at: u64, mut calls: u64, mut failures: u64) -> u64 needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer, std.test.Asserts } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+priv fn persistent(at: u64, mut calls: u64, mut failures: u64) -> u64 needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer, std.test.Asserts } fails { bloodgraph.Error, Error } {
     let w = counter(8)?
     let r = w.start(thread("t"), "a", Counter { target: 2 })
     for attempt in 0..3 {
@@ -71,7 +71,7 @@ priv fn persistent(at: u64, mut calls: u64, mut failures: u64) -> u64 needs { bl
             let _ = drive(w, mut r, mut calls)?
             true
         } catch {
-            bloodgraph_checkpoint.Error.Unavailable | bloodgraph_checkpoint.Error.CommitUnknown => false,
+            Error { kind: .Save(.Unavailable) } | Error { kind: .Save(.CommitUnknown) } => false,
             _ => ?
         }
         if done { break }
@@ -107,7 +107,7 @@ test "a durable run without a saver stops before its first handler" {
             let _ = drive(w, mut r, mut calls)?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Disabled => true,
+            Error { kind: .Save(.Disabled) } => true,
             _ => ?
         }
     }
@@ -124,7 +124,7 @@ test "an exhausted run stays exhausted after a resume" {
                 let _ = drive(w, mut r, mut calls)?
                 false
             } catch {
-                bloodgraph.Error { kind, .. } => kind == .Exhausted,
+                Error { kind: .Graph(e) } => e.kind == .Exhausted,
                 _ => ?
             }
             assert exhausted && calls == 3 && r.state().value == 2
@@ -176,11 +176,11 @@ priv fn pay(step: Step, s: Payment, online: bool, mut sends: u64) -> (Payment, R
     }
 }
 
-priv fn drive_payment(w: Workflow<Step>, mut r: Run<Payment>, online: bool, mut sends: u64) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error, Offline } {
+priv fn drive_payment(w: Workflow<Step>, mut r: Run<Payment>, online: bool, mut sends: u64) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error, Offline } {
     w.run<Step, Payment, Offline>(mut r) { t, s => pay(t.tag, s, online, mut sends)? }?
 }
 
-priv fn open_payment(w: Workflow<Step>, id: str) -> Run<Payment> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+priv fn open_payment(w: Workflow<Step>, id: str) -> Run<Payment> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     w.resume<Step, Payment>(thread("pay"), id) { p => authorized(p) }?
 }
 
@@ -199,7 +199,7 @@ priv fn authorized(p: Progress<Payment>) -> bool {
 }
 
 priv fn waiting(r: Run<Payment>) -> Pause fails { Error } {
-    let .Some(pause) = r.confirmed.progress.pause.clone() else { fail Error.NotPaused }
+    let .Some(pause) = r.confirmed.progress.pause.clone() else { fail Error { kind: .NotPaused } }
     pause
 }
 
@@ -210,7 +210,7 @@ priv fn refusal(mut r: Run<Payment>, pause: Pause) -> Option<Error> {
     } catch { e => .Some(e) }
 }
 
-priv fn paused(w: Workflow<Step>, mut sends: u64) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer, std.test.Asserts } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error, Offline } {
+priv fn paused(w: Workflow<Step>, mut sends: u64) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer, std.test.Asserts } fails { Error, Offline } {
     let r = w.start(thread("pay"), "a", Payment { payee: "Ada" })
     assert drive_payment(w, mut r, true, mut sends)? == Status.Paused(waiting(r)?) && waiting(r)?.name == "approve-payment"
     assert r.state().ready && sends == 0
@@ -229,9 +229,9 @@ test "an approval survives a restart and works once" {
         }?
         let pause = waiting(r)?
         assert status == Status.Paused(pause.clone()) && steps == 0
-        assert refusal(mut r, Pause { name: "other-pause", id: pause.id.clone() }) == Option.Some(Error.WrongPause)
+        assert refusal(mut r, Pause { name: "other-pause", id: pause.id.clone() }) == Option.Some(Error { kind: .WrongPause })
         assert refusal(mut r, pause) is .None
-        assert refusal(mut r, pause) == Option.Some(Error.Unsettled)
+        assert refusal(mut r, pause) == Option.Some(Error { kind: .Unsettled })
         let offline = try {
             let _ = drive_payment(w, mut r, false, mut sends)?
             false
@@ -243,10 +243,10 @@ test "an approval survives a restart and works once" {
 
         let again = open_payment(w, "c")?
         assert again.state().decision == .Approved
-        assert refusal(mut again, pause) == Option.Some(Error.NotPaused)
+        assert refusal(mut again, pause) == Option.Some(Error { kind: .NotPaused })
         assert drive_payment(w, mut again, true, mut sends)? == Status.Finished
         assert sends == 1 && again.state().sent && again.state().payee == "Ada"
-        assert refusal(mut again, pause) == Option.Some(Error.NotPaused)
+        assert refusal(mut again, pause) == Option.Some(Error { kind: .NotPaused })
     }
 }
 
@@ -276,7 +276,7 @@ test "two answers to one pause cannot both continue" {
             let _ = drive_payment(w, mut second, true, mut sends)?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Conflict => true,
+            Error { kind: .Save(.Conflict) } => true,
             _ => ?
         }
         assert conflict && sends == 1 && second.state().decision == .Waiting
@@ -290,7 +290,7 @@ test "resume refuses missing runs, other workflows and inconsistent state" {
             let _ = open_payment(w, "b")?
             false
         } catch {
-            Error.Missing => true,
+            Error { kind: .Missing } => true,
             _ => ?
         }
         assert missing
@@ -302,14 +302,14 @@ test "resume refuses missing runs, other workflows and inconsistent state" {
             let _ = open_payment(w, "b")?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Incompatible => true,
+            Error { kind: .Save(.Incompatible) } => true,
             _ => ?
         }
         let corrupt = try {
             let _ = c.resume<Count, Counter>(thread("pay"), "b") { p => p.state.value == 99 }?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Corrupt => true,
+            Error { kind: .Save(.Corrupt) } => true,
             _ => ?
         }
         assert incompatible && corrupt
@@ -322,7 +322,7 @@ priv fn opens_as_corrupt(w: Workflow<Step>, p: Progress<Payment>) -> bool needs 
         let _ = open_payment(w, "b")?
         false
     } catch {
-        bloodgraph_checkpoint.Error.Corrupt => true,
+        Error { kind: .Save(.Corrupt) } => true,
         _ => ?
     }
     bloodgraph_checkpoint.Checkpointer.remove(thread("pay"), revision)?
@@ -333,7 +333,7 @@ test "resume refuses a send without approval and a pause that cannot run" {
     provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory } {
         let w = payment()?
         let route: Vec<bloodgraph.Outcome> = [.Plain, .Branch("approved")]
-        let .Some(p) = w.progress(Payment { payee: "Ada", ready: true, decision: .Approved }, bloodgraph.START, route, .None) else { fail Error.Missing }
+        let .Some(p) = w.progress(Payment { payee: "Ada", ready: true, decision: .Approved }, bloodgraph.START, route, .None) else { fail Error { kind: .Missing } }
         assert !opens_as_corrupt(w, p)?
         for decision in [Decision.Waiting, Decision.Denied] {
             let forged = p.clone()
@@ -361,7 +361,7 @@ test "a run keeps the mode it started with" {
             let _ = w.run_ephemeral<Count, Counter, std.tasks.NoError>(mut durable) { t, s => count(t.tag, s) }?
             false
         } catch {
-            Error.WrongMode => true,
+            Error { kind: .WrongMode } => true,
             _ => ?
         }
     }
@@ -372,14 +372,14 @@ test "a run keeps the mode it started with" {
             let _ = drive(w, mut ephemeral, mut calls)?
             false
         } catch {
-            Error.WrongMode => true,
+            Error { kind: .WrongMode } => true,
             _ => ?
         }
     }
     assert skipped && saved && calls == 0
 }
 
-priv fn send_once(w: Workflow<Step>, mut r: Run<Payment>, mut keys: Vec<str>, mut tries: u64) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error, Offline } {
+priv fn send_once(w: Workflow<Step>, mut r: Run<Payment>, mut keys: Vec<str>, mut tries: u64) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error, Offline } {
     w.run<Step, Payment, Offline>(mut r) { t, s =>
         if t.tag == .Send {
             tries += 1
@@ -404,7 +404,7 @@ test "a process lost between an effect and its save repeats the effect with the 
             let _ = send_once(w, mut r, mut keys, mut tries)?
             false
         } catch {
-            bloodgraph_checkpoint.Error.Unavailable => true,
+            Error { kind: .Save(.Unavailable) } => true,
             _ => ?
         }
         assert lost && tries == 1 && !r.state().sent
@@ -448,9 +448,9 @@ test "an old approval does not fit a later pause with the same name" {
         let _ = drive_payment(w, mut r, true, mut sends)?
         let second = waiting(r)?
         assert second.name == first.name && second.id != first.id
-        assert refusal(mut r, first) == Option.Some(Error.WrongPause)
+        assert refusal(mut r, first) == Option.Some(Error { kind: .WrongPause })
         let later = open_payment(w, "c")?
-        assert refusal(mut later, first) == Option.Some(Error.WrongPause) && refusal(mut later, second) is .None
+        assert refusal(mut later, first) == Option.Some(Error { kind: .WrongPause }) && refusal(mut later, second) is .None
         assert sends == 1
     }
 }
@@ -485,14 +485,14 @@ test "another workflow cannot save or continue a run" {
             let _ = drive_payment(other, mut r, true, mut sends)?
             false
         } catch {
-            Error.WrongWorkflow => true,
+            Error { kind: .WrongWorkflow } => true,
             _ => ?
         }
         let changed = try {
             let _ = drive_payment(same_name, mut r, true, mut sends)?
             false
         } catch {
-            bloodgraph.Error { kind, .. } => kind == .Incompatible,
+            Error { kind: .Graph(e) } => e.kind == .Incompatible,
             _ => ?
         }
         assert refused && changed && sends == 0

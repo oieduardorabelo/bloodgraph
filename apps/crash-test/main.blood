@@ -92,14 +92,14 @@ priv layer Signed(folder: str, process: str): bloodgraph_checkpoint.Checkpointer
     fn threads() -> Vec<bloodgraph_checkpoint.Thread> fails { bloodgraph_checkpoint.Error } { bloodgraph_checkpoint.Checkpointer.threads()? }
 }
 
-priv fn work(w: bloodgraph_runner.Workflow<Stage>, c: bloodgraph_runner.Workflow<Part>, t: bloodgraph_runner.Ticket<Stage>, folder: str) -> bloodgraph_runner.Done<u64> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, std.sys.Fs } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError } {
+priv fn work(w: bloodgraph_runner.Workflow<Stage>, c: bloodgraph_runner.Workflow<Part>, t: bloodgraph_runner.Ticket<Stage>, folder: str) -> bloodgraph_runner.Done<u64> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, std.sys.Fs } fails { bloodgraph_runner.Error, std.sys.IoError } {
     let r = c.enter<Stage, Part, Piece>(t, "piece", Piece { index: t.index }) { p => p.state.index == t.index }?
     let _ = c.run<Part, Piece, std.sys.IoError>(mut r) { p, s => add_digit(folder, p, s)? }?
     w.record(t, [bloodgraph.Write { field: "piece", value: r.state().value }])
 }
 
 /// The first worker of each round fails until its failure is saved. So the note must survive every kill.
-priv fn is_first_try(w: bloodgraph_runner.Workflow<Stage>, t: bloodgraph_runner.Ticket<Stage>, folder: str) -> bool needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, std.sys.Fs } fails { bloodgraph_checkpoint.Error, bloodgraph_runner.Error, Setback } {
+priv fn is_first_try(w: bloodgraph_runner.Workflow<Stage>, t: bloodgraph_runner.Ticket<Stage>, folder: str) -> bool needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, std.sys.Fs } fails { bloodgraph_runner.Error, Setback } {
     let key = bloodgraph_checkpoint.Key { thread: "crash" }
     let now = w.look<Stage, Sum>(key) { _ => true }?
     for task in now.tasks<Sum>(key)? {
@@ -118,7 +118,7 @@ priv fn is_first_try(w: bloodgraph_runner.Workflow<Stage>, t: bloodgraph_runner.
 }
 
 /// One question and one visit of a child that remembers. A lost or repeated visit changes the number.
-priv fn close_round(w: bloodgraph_runner.Workflow<Stage>, c: bloodgraph_runner.Workflow<Part>, t: bloodgraph_runner.Ticket<Stage>, s: Sum, folder: str) -> Result<Sum, bloodgraph_runner.Pause> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, std.sys.Fs } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError } {
+priv fn close_round(w: bloodgraph_runner.Workflow<Stage>, c: bloodgraph_runner.Workflow<Part>, t: bloodgraph_runner.Ticket<Stage>, s: Sum, folder: str) -> Result<Sum, bloodgraph_runner.Pause> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, std.sys.Fs } fails { bloodgraph_runner.Error, std.sys.IoError } {
     let approval = match w.ask<Stage, u64, Approval>(t, "approve", s.round)? {
         .Open(pause) => return .Err(pause.clone()),
         .Answered(a) => a,
@@ -130,14 +130,14 @@ priv fn close_round(w: bloodgraph_runner.Workflow<Stage>, c: bloodgraph_runner.W
 }
 
 /// A bank that ignores the key. Its list of payments is the check.
-priv fn pay_once(w: bloodgraph_runner.Workflow<Stage>, t: bloodgraph_runner.Ticket<Stage>, folder: str) needs { bloodgraph_checkpoint.Checkpointer, std.sys.Fs } fails { bloodgraph_checkpoint.Error, bloodgraph_runner.Error, std.sys.IoError, std.Malformed } {
+priv fn pay_once(w: bloodgraph_runner.Workflow<Stage>, t: bloodgraph_runner.Ticket<Stage>, folder: str) needs { bloodgraph_checkpoint.Checkpointer, std.sys.Fs } fails { bloodgraph_runner.Error, std.sys.IoError, std.Malformed } {
     let claim = w.claim(t, "pay")?
     if claim is .Unsure { number, .. } {
         append("$folder/doubts", t.key)?
         if lines_of("$folder/payments")?.contains(t.key) { return }
         claim = w.claim_after_check(t, "pay", number)?
     }
-    if claim is .Unsure { .. } { fail bloodgraph_checkpoint.Error.Conflict }
+    if claim is .Unsure { .. } { fail bloodgraph_runner.Error { kind: .Save(.Conflict) } }
     append("$folder/payments", t.key)?
 }
 
@@ -159,19 +159,19 @@ priv fn step(w: bloodgraph_runner.Workflow<Stage>, c: bloodgraph_runner.Workflow
         }
     } catch {
         std.sys.IoError { .. } => fail Setback.Fault("effect log"),
-        bloodgraph_checkpoint.Error.Conflict => fail Setback.Lost,
+        bloodgraph_runner.Error { kind: .Save(.Conflict) } => fail Setback.Lost,
         _ => fail Setback.Fault("the merge step"),
     }
 }
 
 /// Another process may have answered first.
-priv fn approve(w: bloodgraph_runner.Workflow<Stage>, process: str) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_checkpoint.Error, bloodgraph_runner.Error } {
+priv fn approve(w: bloodgraph_runner.Workflow<Stage>, process: str) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_runner.Error } {
     for q in bloodgraph_runner.open_questions(bloodgraph_checkpoint.Key { thread: "crash" })? {
         try {
             let round = w.question<Stage, u64, Approval>(q)?
             w.reply<Stage, u64, Approval>(q, Approval { by: process.clone(), amount: round * 10 + 1 })?
         } catch {
-            bloodgraph_runner.Error.WrongPause => continue,
+            bloodgraph_runner.Error { kind: .WrongPause } => continue,
             _ => ?
         }
     }
@@ -191,8 +191,8 @@ priv fn attempt(w: bloodgraph_runner.Workflow<Stage>, c: bloodgraph_runner.Workf
         Setback.Trial => return .Err(.Trial),
         Setback.Fault(reason) => return .Err(.Fault(reason.clone())),
         std.sys.IoError { .. } => return .Err(.Fault("effect log")),
-        bloodgraph_checkpoint.Error.Corrupt => return .Err(.Fault("corrupt save")),
-        bloodgraph_checkpoint.Error.Conflict => return .Err(.Lost),
+        bloodgraph_runner.Error { kind: .Save(.Corrupt) } => return .Err(.Fault("corrupt save")),
+        bloodgraph_runner.Error { kind: .Save(.Conflict) } => return .Err(.Lost),
         _ => return .Err(.Fault("worker")),
     }
     .Ok(done)
@@ -205,10 +205,10 @@ priv fn logged(move result: Result<bloodgraph_runner.Done<u64>, Setback>, folder
     result
 }
 
-priv fn open(w: bloodgraph_runner.Workflow<Stage>, id: str) -> bloodgraph_runner.Run<Sum> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, bloodgraph_runner.Error } {
+priv fn open(w: bloodgraph_runner.Workflow<Stage>, id: str) -> bloodgraph_runner.Run<Sum> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_runner.Error } {
     let key = bloodgraph_checkpoint.Key { thread: "crash" }
     w.resume<Stage, Sum>(key, id) { p => p.state.order.len() == p.state.round * WORKERS || p.state.order.len() == (p.state.round + 1) * WORKERS } catch {
-        bloodgraph_runner.Error.Missing => w.start(key, id, Sum {}),
+        bloodgraph_runner.Error { kind: .Missing } => w.start(key, id, Sum {}),
         _ => ?
     }
 }
@@ -224,7 +224,7 @@ priv fn finish(folder: str, id: str, hang: Option<u64>) -> Report needs { std.sy
             if next.round > s.round && hang == Option.Some(s.round) { while true { std.sys.Clock.sleep(std.time.seconds(60)) } }
             (next, reply)
         } catch {
-            Setback.Lost => fail bloodgraph_checkpoint.Error.Conflict,
+            Setback.Lost => fail bloodgraph_runner.Error { kind: .Save(.Conflict) },
             Setback.Trial => fail Broken { reason: "a trial outside of a worker" },
             Setback.Fault(reason) => fail Broken { reason: reason.clone() },
             _ => ?
@@ -241,7 +241,7 @@ priv fn finish(folder: str, id: str, hang: Option<u64>) -> Report needs { std.sy
             // A kill can come before `settle`, so each fault also goes to a log.
             let setbacks = b.settle(std.tasks.par_map(tickets) { t => logged(attempt(w, c, t, folder), folder) })?
             for setback in setbacks { if setback is .Fault(reason) { fail Broken { reason: reason.clone() } } }
-            for setback in setbacks { if setback is .Lost { fail bloodgraph_checkpoint.Error.Conflict } }
+            for setback in setbacks { if setback is .Lost { fail bloodgraph_runner.Error { kind: .Save(.Conflict) } } }
         }
         w.join(mut r, b) { s, write =>
             let next = s.clone()
@@ -287,7 +287,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Cloc
         0
     } catch {
         Broken { reason } => { std.sys.Stdio.eprintln(reason); 1 }
-        bloodgraph_checkpoint.Error.Conflict => LOST,
+        bloodgraph_runner.Error { kind: .Save(.Conflict) } => LOST,
         _ => ?
     }
 }
