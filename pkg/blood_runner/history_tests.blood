@@ -78,3 +78,31 @@ test "a missing or inconsistent revision is refused" {
         assert missing && broken
     }
 }
+
+test "a fork remembers its source through steps, turns, a migration and the loss of the source" {
+    let w = counter(20)?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let calls: u64 = 0
+        let source = blood_checkpoint.Key { thread: "source", scope: ["outer", "inner"] }
+        let r = w.start(source, "a", Counter { target: 2 })
+        assert drive(w, mut r, mut calls)? == Status.Finished
+        assert w.look<Count, Counter>(source) { _ => true }?.progress.origin is .None
+        let from = Origin { key: source, revision: blood_checkpoint.History.list(source, .None, 100)?[2] }
+        let f = w.fork<Count, Counter>(from, thread("old"), "f", { mut _ => () }, { p => counted(p) })?
+        assert drive(w, mut f, mut calls)? == Status.Finished
+        blood_checkpoint.delete_thread("source")?
+        let f = w.resume<Count, Counter>(thread("old"), "g") { p => counted(p) }?
+        w.again(mut f) { mut s => s.target = 3 }?
+        assert drive(w, mut f, mut calls)? == Status.Finished
+        assert w.look<Count, Counter>(thread("old")) { _ => true }?.progress.origin == Option.Some(from.clone())
+        let next = tally()?
+        let m = moved(next, "m", true, [.Branch("again"), .Plain, .Branch("done")])?
+        assert next.run<Count, Tally, std.tasks.NoError>(mut m) { _, s => (s.clone(), .Stop) }? == Status.Finished
+        assert next.look<Count, Tally>(thread("old")) { _ => true }?.progress.origin == Option.Some(from.clone())
+        // A fork of a fork names the run it came from, not the first one.
+        let head = Origin { key: thread("old"), revision: blood_checkpoint.History.list(thread("old"), .None, 1)?[0] }
+        let g = next.fork<Count, Tally>(head, thread("second"), "h", { mut _ => () }, { _ => true })?
+        assert next.run<Count, Tally, std.tasks.NoError>(mut g) { _, s => (s.clone(), .Stop) }? == Status.Finished
+        assert next.look<Count, Tally>(thread("second")) { _ => true }?.progress.origin == Option.Some(head.clone())
+    }
+}

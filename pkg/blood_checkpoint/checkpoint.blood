@@ -1,14 +1,14 @@
 namespace blood_checkpoint
 
 /// `scope` is the path of nested graph names. `blood_runner` adds elements like `node/0@7`, so do not use that form.
-@derive(Eq, Hash)
+@derive(Eq, Hash, std.Json)
 pub struct Key {
     pub thread: str,
     pub scope: Vec<str> = [],
 }
 
 /// Only grows for a key, even after a delete.
-@derive(Copy, Eq, Hash)
+@derive(Copy, Eq, Hash, std.Json)
 pub struct Revision { pub number: u64 }
 
 /// What a writer expects to be stored. Also the parent of a stored record.

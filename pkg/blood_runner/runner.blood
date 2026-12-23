@@ -43,6 +43,8 @@ pub struct Progress<S> {
     pub state: S,
     pub position: blood_graph.Position,
     pub pause: Option<Pause>,
+    /// The save that `fork` copied. Only `fork` sets it, and new turns and migrations keep it.
+    pub origin: Option<Origin>,
 }
 
 priv enum Mode {
@@ -85,7 +87,7 @@ priv fn Workflow.first_place<T, S: std.Clone>(w: Workflow<T>, state: S) -> Place
 pub fn Workflow.progress<T, S: std.Clone>(w: Workflow<T>, state: S, outcomes: Vec<blood_graph.Outcome>, pause: Option<Pause>) -> Progress<S> {
     let position = w.graph.graph().position(w.limit)
     position.outcomes = outcomes.clone()
-    Progress { state: state.clone(), position, pause: pause.clone() }
+    Progress { state: state.clone(), position, pause: pause.clone(), origin: .None }
 }
 
 /// `id` must be unique per invocation. Write IDs and batches start with it.
@@ -115,7 +117,9 @@ pub fn Workflow.resume<T, S: std.Json + std.Clone>(w: Workflow<T>, key: blood_ch
 /// because they and all tasks of an unfinished parallel step can run again.
 pub fn Workflow.migrate<T, O: std.Json, S: std.Json + std.Clone>(w: Workflow<T>, key: blood_checkpoint.Key, id: str, from: blood_checkpoint.Codec, convert: |Progress<O>| -> Option<Progress<S>> from {}, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
     let (old, head) = load<O>(from, key)?
+    let origin = old.origin.clone()
     let .Some(next) = convert(old) else { fail blood_checkpoint.Error.Incompatible }
+    next.origin = origin
     let cursor = check_progress(w, next, consistent)?
     let first = Place { progress: next, cursor }
     let mode = Mode.Durable { key: key.clone(), writes: 0, head }
@@ -146,6 +150,7 @@ pub fn Workflow.again<T, S: std.Clone>(w: Workflow<T>, mut r: Run<S>, update: |m
     if r.pending.is_some() { fail Error.Unsettled }
     if r.confirmed.cursor.ready()? != blood_graph.Ready.End { fail Error.NotFinished }
     let next = w.first_place(r.confirmed.progress.state)
+    next.progress.origin = r.confirmed.progress.origin.clone()
     update(mut next.progress.state)
     r.pending = .Some(next)
 }

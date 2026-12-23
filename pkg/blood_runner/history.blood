@@ -1,5 +1,7 @@
 namespace blood_runner
 
+/// One save of one run.
+@derive(Eq, std.Json)
 pub struct Origin {
     pub key: blood_checkpoint.Key,
     pub revision: blood_checkpoint.Revision,
@@ -7,10 +9,11 @@ pub struct Origin {
 
 /// Start a new run at `key` from an old revision, which stays as it is. The first `run` saves it and fails with
 /// `Conflict` when `key` is in use. An open pause gets a new ID. The fork has its own ticket keys, so effects
-/// after `from` happen again.
+/// after `from` happen again. `Progress.origin` keeps `from`, also when the source is deleted later.
 pub fn Workflow.fork<T, S: std.Json + std.Clone>(w: Workflow<T>, from: Origin, key: blood_checkpoint.Key, id: str, update: |mut S| -> () from {}, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { blood_checkpoint.History } fails { blood_checkpoint.Error, Error } {
     let next = w.recall<T, S>(from.key, from.revision) { _ => true }?.progress
     update(mut next.state)
+    next.origin = .Some(from.clone())
     if next.pause.clone() is .Some(old) {
         let parts: Vec<str> = [key.thread.clone()]
         for s in key.scope { parts.push(s.clone()) }

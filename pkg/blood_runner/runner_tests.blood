@@ -332,7 +332,7 @@ priv fn opens_as_corrupt(w: Workflow<Step>, p: Progress<Payment>) -> bool needs 
 test "resume refuses a send without approval and a pause that cannot run" {
     provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory } {
         let w = payment()?
-        let p = Progress { state: Payment { payee: "Ada", ready: true, decision: .Approved }, position: w.graph.graph().position(3), pause: Option<Pause>.None }
+        let p = Progress { state: Payment { payee: "Ada", ready: true, decision: .Approved }, position: w.graph.graph().position(3), pause: Option<Pause>.None, origin: Option<Origin>.None }
         p.position.outcomes.push(blood_graph.Outcome.Plain)
         p.position.outcomes.push(blood_graph.Outcome.Branch("approved"))
         assert !opens_as_corrupt(w, p)?
