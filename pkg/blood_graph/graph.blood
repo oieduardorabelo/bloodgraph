@@ -17,16 +17,31 @@ priv fn index(nodes: Vec<Vertex>, id: str) -> u64 {
     nodes.len()
 }
 
+/// Edges that go to the next row are straight. Each other one gets its own lane on the right.
+priv fn is_side(nodes: Vec<Vertex>, e: Edge) -> bool { index(nodes, e.target) != index(nodes, e.source) + 1 }
+
 pub fn svg(app: Compiled) -> str {
     let g = app.definition()
     let nodes = rows(g)
     let height = nodes.len() * 112
-    let width = 520 + g.edges.len() * 22
+    let sides: u64 = 0
+    let letters: u64 = 0
+    let straight: u64 = 0
+    for e in g.edges {
+        if !is_side(nodes, e) {
+            straight += e.outcome.len() + 3
+            continue
+        }
+        sides += 1
+        letters += e.outcome.len() + 3
+    }
+    let right = 330 + sides * 44 + letters * 9
+    let width = if right > 190 + straight * 9 { right } else { 190 + straight * 9 }
     let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$width\" height=\"$height\" viewBox=\"0 0 $width $height\">"
     out.push(r##"
 <defs>
   <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#08766d"/></marker>
-  <style>text{font-family:system-ui,sans-serif;fill:#142f42;font-size:18px;font-weight:650}.label{font-size:14px;fill:#08766d}.edge{fill:none;stroke:#08766d;stroke-width:2;marker-end:url(#tip)}</style>
+  <style>text{font-family:system-ui,sans-serif;fill:#142f42;font-size:18px;font-weight:650}.label{font-size:14px;fill:#08766d;paint-order:stroke;stroke:#f5f8fa;stroke-width:5px}.edge{fill:none;stroke:#08766d;stroke-width:2;marker-end:url(#tip)}</style>
 </defs>
 <rect width="100%" height="100%" fill="#f5f8fa"/>
 "##)
@@ -37,6 +52,9 @@ pub fn svg(app: Compiled) -> str {
         out.push("<rect x=\"40\" y=\"$y\" width=\"250\" height=\"52\" rx=\"18\" fill=\"$fill\" stroke=\"#bad1db\"/>")
         out.push("<text x=\"165\" y=\"${y+32}\" text-anchor=\"middle\">${xml(n.title)}</text>\n")
     }
+    let lane: u64 = 0
+    // Drawn last, so no line crosses them.
+    let labels = ""
     for i in 0..g.edges.len() {
         let e = g.edges[i]
         let source = index(nodes, e.source)
@@ -58,14 +76,17 @@ pub fn svg(app: Compiled) -> str {
                 out.push("<text class=\"label\" x=\"181\" y=\"${y+34}\">${xml(label)}</text>")
             }
         } else {
-            let x = 310 + i * 22
-            let dest = target * 112 + 44
-            out.push("<path class=\"edge\" d=\"M290 ${y-14}H$x V$dest H292\"/>")
-            out.push("<text class=\"label\" x=\"${width-175}\" y=\"${y-10}\">${xml(label)}</text>")
+            let exits: u64 = 0
+            for j in 0..i { if g.edges[j].source == e.source && is_side(nodes, g.edges[j]) { exits += 1 } }
+            let x = 318 + lane * 44
+            let from = y - 10 - exits % 3 * 16
+            lane += 1
+            out.push("<path class=\"edge\" d=\"M290 ${from}H$x V${target * 112 + 44} H292\"/>")
+            if label != "" { labels.push("<text class=\"label\" x=\"${x+8}\" y=\"${from+5}\">${xml(label)}</text>\n") }
         }
         out.push("\n")
     }
-    out.push("</svg>\n")
+    out.push("$labels</svg>\n")
     out
 }
 

@@ -84,6 +84,21 @@ test "SVG escapes labels and includes both boundaries" {
     assert image.contains("A &amp; B") && image.contains(">START<") && image.contains(">END<")
 }
 
+test "SVG puts the label of a side edge next to its line" {
+    let g = StateGraph {}
+    g.add_node("a", "A", ["on", "off"])
+    g.add_node("b", "B", ["back", "end"])
+    g.add_edge(START, "a")
+    g.branch("a", "on", "b")
+    g.branch("a", "off", END)
+    g.branch("b", "back", "a")
+    g.branch("b", "end", END)
+    let image = svg(g.compile()?)
+    for (line, label) in [("M290 184H318 ", "x=\"326\" y=\"189\">off<"), ("M290 296H362 ", "x=\"370\" y=\"301\">back<")] {
+        assert image.contains(line) && image.contains(label)
+    }
+}
+
 test "Mermaid uses safe identifiers and separates routes with a common target" {
     let g = StateGraph {}
     g.add_node("end", "Check \"input\"", ["pass", "skip|stop"])
