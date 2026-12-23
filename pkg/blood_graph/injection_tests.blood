@@ -1,0 +1,76 @@
+namespace blood_graph
+
+@derive(Copy) priv struct Unavailable {}
+
+priv service Saver {
+    fn commit(payload: [u8]) fails { Unavailable };
+}
+
+priv layer Reject: Saver {
+    fn commit(payload: [u8]) fails { Unavailable } {
+        fail Unavailable {}
+    }
+}
+
+priv service Receipt {
+    fn read() -> str;
+}
+
+priv layer Memory: Saver, Receipt {
+    let store: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+
+    fn commit(payload: [u8]) fails { Unavailable } {
+        let data = std.bytes.to_str(payload) catch { std.Malformed { .. } => fail Unavailable {} }
+        std.sync.Shared.with_mutex<str, ()>(store, |mut text: str| -> () {
+            text = data.clone()
+        })
+    }
+
+    fn read() -> str {
+        std.sync.Shared.with_mutex<str, str>(store, |mut text: str| -> str { text.clone() })
+    }
+}
+
+@derive(std.Json)
+priv struct Counter {
+    position: Position,
+    count: u64,
+}
+
+priv fn increment(app: Compiled, mut state: Counter) needs { Saver } fails { Error, Unavailable } {
+    let candidate = state.clone()
+    let _ = app.record(mut candidate.position, 2, .Plain)?
+    candidate.count += 1
+    Saver.commit(std.json.encode(candidate))?
+    state = candidate
+}
+
+test "swapping the saver preserves the graph and a failed save publishes nothing" {
+    let g = StateGraph {}
+    g.add_node("one", "First", [])
+    g.add_node("two", "Second", [])
+    g.add_edge(START, "one")
+    g.add_edge("one", "two")
+    g.add_edge("two", END)
+    let app = g.compile()?
+    let s = Counter { position: app.position(2), count: 0 }
+    let failed = provide { Reject } {
+        try {
+            increment(app, mut s)?
+            false
+        } catch { Unavailable {} => true, _ => ? }
+    }
+    assert failed
+    assert s.count == 0
+    assert app.restore(s.position, 2)?.remaining() == 2
+    provide { Memory } {
+        increment(app, mut s)?
+        let recovered = std.json.decode<Counter>(Receipt.read())?
+        assert recovered.count == 1
+        assert app.restore(recovered.position, 2)?.next()? == Option.Some(app.node_id("two")?)
+        increment(app, mut recovered)?
+        let done = std.json.decode<Counter>(Receipt.read())?
+        assert done.count == 2
+        assert app.restore(done.position, 2)?.next()? is .None
+    }
+}

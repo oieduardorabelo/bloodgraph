@@ -1,0 +1,438 @@
+namespace crash_test
+
+// A seed builds a random workflow. It runs with failing saves, lost acknowledgements, crashes and two
+// processes on one thread. A small model that uses nothing of the core predicts the end.
+
+@derive(Copy, Eq) priv enum Seg {
+    Plain,
+    Loop { back: u64, times: u64 },
+    Fixed(u64),
+    Spawned { count: u64, kids: bool },
+    Ask,
+    Kid(bool),
+}
+
+@derive(Copy, Eq) priv enum Role { Main, Task, Join }
+
+@derive(Copy, Eq) priv struct Spot { seg: u64, role: Role }
+
+@derive(Eq, std.Json) priv struct Tale { turn: u64 = 1, log: Vec<u64> = [], loops: Vec<u64>, answer: Option<u64> = .None }
+
+@derive(Copy, Eq) priv enum KidPart { Begin, End }
+
+@derive(Copy, Eq, std.Json) priv struct KidTale { asks: bool, answered: bool = false, value: u64 = 0 }
+
+@derive(Copy, Eq) priv struct Boom {}
+
+// Every decision comes from the seed, so a failure can be repeated.
+
+priv shareable service Dice {
+    fn below(n: u64) -> u64;
+}
+
+priv layer Seeded(seed: u64): Dice {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn below(n: u64) -> u64 {
+        std.sync.Shared.with_mutex(state, |mut x: u64| -> u64 {
+            if x == 0 { x = seed * 7919 + 17 }
+            x = (x * 1103515245 + 12345) % 2147483648
+            (x / 1024) % n
+        })
+    }
+}
+
+priv fn chance(percent: u64) -> bool needs { Dice } { Dice.below(100) < percent }
+
+// One key must always stand for the same work.
+
+priv shareable service World {
+    fn effect(key: str, what: str);
+    fn done() -> Vec<str>;
+    fn mixed() -> bool;
+}
+
+priv struct Deeds { by_key: Map<str, str>, mixed: bool = false }
+
+priv layer Watched: World {
+    let deeds: std.sync.Shared<std.sync.Mutex<Deeds>> = std.sync.Shared.new_mutex<Deeds>(Deeds { by_key: Map.new<str, str>() })
+    fn effect(key: str, what: str) {
+        std.sync.Shared.with_mutex(deeds, |mut d: Deeds| -> () {
+            let old = d.by_key.get_cloned(key) ?? what
+            if old != what { d.mixed = true }
+            d.by_key.insert(key.clone(), what.clone())
+        })
+    }
+    fn done() -> Vec<str> {
+        std.sync.Shared.with_mutex(deeds, |mut d: Deeds| -> Vec<str> {
+            let out = [d.by_key.get_cloned(k) ?? "" for k in d.by_key.keys()]
+            out.sort()
+            out
+        })
+    }
+    fn mixed() -> bool { std.sync.Shared.with_mutex(deeds, |mut d: Deeds| -> bool { d.mixed }) }
+}
+
+priv layer Storm(percent: u64): blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Dice } {
+    fn latest(key: blood_checkpoint.Key) -> Option<blood_checkpoint.Record> fails { blood_checkpoint.Error } {
+        if chance(percent) { fail blood_checkpoint.Error.Unavailable }
+        blood_checkpoint.Checkpointer.latest(key)?
+    }
+    fn commit(key: blood_checkpoint.Key, expected: blood_checkpoint.Head, write_id: str, payload: blood_checkpoint.Payload) -> blood_checkpoint.Revision fails { blood_checkpoint.Error } {
+        if chance(percent) { fail blood_checkpoint.Error.Unavailable }
+        let revision = blood_checkpoint.Checkpointer.commit(key, expected, write_id, payload)?
+        if chance(percent) { fail blood_checkpoint.Error.CommitUnknown }
+        revision
+    }
+    fn remove(key: blood_checkpoint.Key, expected: blood_checkpoint.Revision) fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.remove(key, expected)? }
+    fn keys(thread: str) -> Vec<blood_checkpoint.Key> fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.keys(thread)? }
+    fn completed(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision) -> Vec<blood_checkpoint.TaskResult> fails { blood_checkpoint.Error } {
+        if chance(percent) { fail blood_checkpoint.Error.Unavailable }
+        blood_checkpoint.TaskJournal.completed(key, parent)?
+    }
+    fn record(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision, task: str, payload: blood_checkpoint.Payload) -> blood_checkpoint.Payload fails { blood_checkpoint.Error } {
+        if chance(percent) { fail blood_checkpoint.Error.Unavailable }
+        let stands = blood_checkpoint.TaskJournal.record(key, parent, task, payload)?
+        if chance(percent) { fail blood_checkpoint.Error.CommitUnknown }
+        stands
+    }
+    fn forget(key: blood_checkpoint.Key, before: blood_checkpoint.Revision) fails { blood_checkpoint.Error } {
+        if chance(percent) { fail blood_checkpoint.Error.Unavailable }
+        blood_checkpoint.TaskJournal.forget(key, before)?
+    }
+}
+
+priv fn draw() -> Vec<Seg> needs { Dice } {
+    let out = Vec<Seg>.new()
+    for i in 0..(2 + Dice.below(5)) {
+        out.push(match Dice.below(8) {
+            0 => .Plain,
+            1 | 2 => .Loop { back: Dice.below(i + 1), times: 1 + Dice.below(2) },
+            3 => .Fixed(2 + Dice.below(3)),
+            4 | 5 => .Spawned { count: Dice.below(5), kids: Dice.below(2) == 0 },
+            6 => .Ask,
+            _ => .Kid(Dice.below(2) == 0),
+        })
+    }
+    out
+}
+
+priv fn soak_flow(plan: Vec<Seg>) -> blood_runner.Workflow<Spot> fails { blood_graph.Error } {
+    let g = blood_graph.StateGraph {}
+    let tags = Vec<blood_graph.Handler<Spot>>.new()
+    for i in 0..plan.len() {
+        let name = "s$i"
+        g.add_node(name, name, if plan[i] is .Loop { .. } { ["again", "on"] } else { [] })
+        tags.push(blood_graph.Handler { node: name.clone(), tag: Spot { seg: i, role: .Main } })
+        if plan[i] is .Fixed(_) || plan[i] is .Spawned { .. } {
+            g.add_node("s${i}j", "Join", [])
+            tags.push(blood_graph.Handler { node: "s${i}j", tag: Spot { seg: i, role: .Join } })
+        }
+        let tasks = if plan[i] is .Fixed(n) { n } else if plan[i] is .Spawned { .. } { 1 } else { 0 }
+        for k in 0..tasks {
+            g.add_node("s${i}t$k", "Task", [])
+            tags.push(blood_graph.Handler { node: "s${i}t$k", tag: Spot { seg: i, role: .Task } })
+        }
+    }
+    g.add_edge(blood_graph.START, "s0")
+    for i in 0..plan.len() {
+        let next = if i + 1 < plan.len() { "s${i + 1}" } else { blood_graph.END.clone() }
+        match plan[i] {
+            .Loop { back, .. } => {
+                g.branch("s$i", "again", "s$back")
+                g.branch("s$i", "on", next)
+            }
+            .Fixed(n) => {
+                g.fan_out(.Fixed, "s$i", "", ["s${i}t$k" for k in 0..n], "s${i}j")
+                g.add_edge("s${i}j", next)
+            }
+            .Spawned { .. } => {
+                g.fan_out(.Spawned, "s$i", "", ["s${i}t0"], "s${i}j")
+                g.add_edge("s${i}j", next)
+            }
+            _ => g.add_edge("s$i", next),
+        }
+    }
+    blood_runner.Workflow { graph: g.compile()?.link<Spot>(tags)?, codec: identity("soak"), limit: 1000, fields: [blood_graph.Field { name: "log", rule: .Reduced }] }
+}
+
+priv fn kid_flow() -> blood_runner.Workflow<KidPart> fails { blood_graph.Error } {
+    let g = blood_graph.StateGraph {}
+    g.add_node("begin", "Begin", [])
+    g.add_node("end", "End", [])
+    g.add_edge(blood_graph.START, "begin")
+    g.add_edge("begin", "end")
+    g.add_edge("end", blood_graph.END)
+    let graph = g.compile()?.link<KidPart>([
+        blood_graph.Handler { node: "begin", tag: KidPart.Begin },
+        blood_graph.Handler { node: "end", tag: KidPart.End },
+    ])?
+    blood_runner.Workflow { graph, codec: identity("kid"), limit: 2 }
+}
+
+priv fn work_on(key: str, what: str, risk: u64) needs { World, Dice } fails { Boom } {
+    if chance(risk) { fail Boom {} }
+    World.effect(key, what)
+    if chance(risk) { fail Boom {} }
+}
+
+@derive(Eq) priv enum KidEnd { Value(u64), Asks(blood_runner.Pause) }
+
+priv fn raise_kid(kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Spot>, asks: bool, what: str, answers: Vec<blood_runner.Pause>, risk: u64) -> KidEnd needs { blood_checkpoint.Checkpointer, blood_runner.Observer, World, Dice } fails { Boom } {
+    try {
+        let r = kid.enter<Spot, KidPart, KidTale>(t, "kid", KidTale { asks }) { p => p.state.asks == asks }?
+        if r.pause() is .Some(p) && answers.contains(p) { r.answer(p) { mut k => k.answered = true }? }
+        let status = kid.run<KidPart, KidTale, Boom>(mut r) { k, s =>
+            if k.tag == .End && s.asks && !s.answered { return (s, .Pause("kid")) }
+            work_on(k.key, "$what kid ${k.node}", risk)?
+            (KidTale { value: s.value + 1, ..s }, .Next(.Plain))
+        }?
+        if status is .Paused(p) { return .Asks(p.clone()) }
+        .Value(r.state().value)
+    } catch { _ => fail Boom {} }
+}
+
+/// Depends on everything before it, so a lost, repeated or reordered step changes the end.
+priv fn mark(s: Tale, seg: u64) -> u64 {
+    let x = seg + 1 + s.turn * 31
+    for n in s.log { x = (x * 131 + n) % 1000003 }
+    x
+}
+
+priv fn act(plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Spot>, s: Tale, answers: Vec<blood_runner.Pause>, risk: u64) -> (Tale, blood_runner.Reply) needs { blood_checkpoint.Checkpointer, blood_runner.Observer, World, Dice } fails { Boom } {
+    let i = t.tag.seg
+    let next = s.clone()
+    let what = "${t.node} ${mark(s, i)}"
+    if t.tag.role == .Join {
+        work_on(t.key, what, risk)?
+        next.log.push(mark(s, i))
+        return (next, .Next(.Plain))
+    }
+    let outcome = blood_graph.Outcome.Plain
+    match plan[i] {
+        .Ask => {
+            let .Some(answer) = s.answer else { return (next, .Pause("ask")) }
+            next.answer = .None
+            next.log.push(answer)
+        }
+        .Kid(asks) => {
+            match raise_kid(kid, t, asks, what, answers, risk)? {
+                .Asks(p) => return (next, .Wait([p.clone()])),
+                .Value(v) => next.log.push(v),
+            }
+        }
+        .Loop { times, .. } => {
+            let again = s.loops[i] < times
+            if again { next.loops[i] += 1 }
+            outcome = .Branch(if again { "again" } else { "on" })
+        }
+        .Spawned { count, .. } => { outcome = .Spawn { branch: "", count } }
+        _ => (),
+    }
+    work_on(t.key, what, risk)?
+    next.log.push(mark(s, i))
+    (next, .Next(outcome))
+}
+
+priv fn toil(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Spot>, s: Tale, answers: Vec<blood_runner.Pause>, risk: u64) -> blood_runner.Done<u64> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { Boom } {
+    let value = mark(s, t.tag.seg) + t.index
+    let what = "${t.task} $value"
+    if plan[t.tag.seg] is .Spawned { kids, .. } && kids {
+        match raise_kid(kid, t, t.index == 0, what, answers, risk)? {
+            .Asks(p) => return t.wait<Spot, u64>([p.clone()]),
+            .Value(v) => value += v,
+        }
+    }
+    work_on(t.key, what, risk)?
+    w.record(t, [blood_graph.Write { field: "log", value }])
+}
+
+priv fn soak_key(name: str) -> blood_checkpoint.Key { blood_checkpoint.Key { thread: name.clone() } }
+
+priv fn sound(p: blood_runner.Progress<Tale>) -> bool { p.state.turn >= 1 && p.state.turn <= 2 }
+
+priv fn enter_tale(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, id: str) -> blood_runner.Run<Tale> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, blood_runner.Error } {
+    w.resume<Spot, Tale>(soak_key("soak"), id) { p => sound(p) } catch {
+        blood_runner.Error.Missing => w.start(soak_key("soak"), id, Tale { loops: [0u64 for _ in plan] }),
+        _ => ?
+    }
+}
+
+/// True at the very end.
+priv fn advance(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, mut r: blood_runner.Run<Tale>, mut answers: Vec<blood_runner.Pause>, risk: u64) -> bool needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Boom } {
+    let known = answers.clone()
+    let status = w.run<Spot, Tale, Boom>(mut r) { t, s => act(plan, kid, t, s, known, risk)? }?
+    match status {
+        .Finished => {
+            if r.state().turn == 2 { return true }
+            w.again(mut r) { mut s =>
+                s.turn += 1
+                for i in 0..s.loops.len() { s.loops[i] = 0 }
+            }?
+        }
+        .Paused(p) => r.answer(p) { mut s => s.answer = .Some(7) }?,
+        .Waiting(open) => { for p in open { answers.push(p.clone()) } }
+        .Tasks => {
+            let b = w.open<Spot, Tale, u64>(r)?
+            while true {
+                let tickets = b.next(1 + Dice.below(3))?
+                if tickets.len() == 0 {
+                    let open = b.pauses()
+                    if open.len() == 0 { break }
+                    for p in open { answers.push(p.clone()) }
+                    b.wake()
+                    continue
+                }
+                let results = Vec<Result<blood_runner.Done<u64>, Boom>>.new()
+                let s = r.state().to_owned()
+                for t in tickets { results.push(try toil(w, plan, kid, t, s, answers, risk)) }
+                if b.settle(move results)? is .Some(e) && chance(50) { fail e }
+            }
+            w.join(mut r, b) { s, write =>
+                let next = s.clone()
+                next.log.push(write.value)
+                next
+            }?
+        }
+    }
+    false
+}
+
+priv fn live(plan: Vec<Seg>, risk: u64) -> Tale needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { blood_graph.Error, Boom } {
+    let w = soak_flow(plan)?
+    let kid = kid_flow()?
+    let runs = Vec<blood_runner.Run<Tale>>.new()
+    let answers = Vec<blood_runner.Pause>.new()
+    let opened: u64 = 0
+    for _ in 0..20000 {
+        opened += 1
+        if runs.len() < 2 {
+            let fresh: Option<blood_runner.Run<Tale>> = try enter_tale(w, plan, "p$opened")
+            if fresh is .Some(r) { runs.push(r.clone()) }
+            continue
+        }
+        let i = Dice.below(2)
+        let r = runs[i].clone()
+        let result: Option<bool> = try advance(w, plan, kid, mut r, mut answers, risk)
+        match result {
+            .Some(end) => {
+                if end { return r.state().to_owned() }
+                runs[i] = r
+            }
+            .None => {
+                runs[i] = r
+                if chance(50) { let _: Option<blood_runner.Run<Tale>> = try runs.swap_remove(i) }
+            }
+        }
+    }
+    fail Boom {}
+}
+
+@derive(Eq) priv struct Life { end: Tale, work: Vec<str>, revisions: u64 }
+
+priv fn predict(plan: Vec<Seg>) -> Life {
+    let s = Tale { loops: [0u64 for _ in plan] }
+    let work = Vec<str>.new()
+    let revisions: u64 = 1
+    for turn in 1..=2u64 {
+        if turn == 2 {
+            s.turn = 2
+            s.loops = [0u64 for _ in plan]
+            revisions += 1
+        }
+        let i: u64 = 0
+        while i < plan.len() {
+            let here = mark(s, i)
+            let what = "s$i $here"
+            let next = i + 1
+            match plan[i] {
+                .Plain | .Fixed(_) | .Spawned { .. } => (),
+                .Loop { back, times } => {
+                    if s.loops[i] < times {
+                        s.loops[i] += 1
+                        next = back
+                    }
+                }
+                .Ask => {
+                    revisions += 2
+                    s.log.push(7)
+                }
+                .Kid(_) => {
+                    for part in ["begin", "end"] { work.push("$what kid $part") }
+                    s.log.push(2)
+                }
+            }
+            work.push(what)
+            s.log.push(here)
+            revisions += 1
+            let (tasks, kids) = match plan[i] {
+                .Fixed(n) => (n, false),
+                .Spawned { count, kids } => (count, kids),
+                _ => (0u64, false),
+            }
+            let base = mark(s, i)
+            for k in 0..tasks {
+                let name = if plan[i] is .Fixed(_) { "s${i}t$k" } else { "s${i}t0" }
+                let job = "$name/$k ${base + k}"
+                if kids { for part in ["begin", "end"] { work.push("$job kid $part") } }
+                work.push(job)
+                s.log.push(base + k + (if kids { 2 } else { 0 }))
+            }
+            if tasks > 0 { revisions += 1 }
+            if plan[i] is .Fixed(_) || plan[i] is .Spawned { .. } {
+                let last = mark(s, i)
+                work.push("s${i}j $last")
+                s.log.push(last)
+                revisions += 1
+            }
+            i = next
+        }
+    }
+    work.sort()
+    Life { end: s, work, revisions }
+}
+
+priv fn whole_life(plan: Vec<Seg>, risk: u64) -> Life needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History, Dice, std.test.Asserts } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Boom } {
+    provide { blood_runner.Observer.Silent, Watched } {
+        let end = provide { Storm(risk) } { live(plan, risk)? }
+        let history = blood_checkpoint.History.list(soak_key("soak"), .None, 100000)?
+        assert !World.mixed()
+        let work = World.done()
+        let w = soak_flow(plan)?
+        let from = blood_runner.Origin { key: soak_key("soak"), revision: history[Dice.below(history.len())] }
+        let f = w.fork<Spot, Tale>(from, soak_key("fork"), "f", { mut _ => () }, { p => sound(p) })?
+        let kid = kid_flow()?
+        let answers = Vec<blood_runner.Pause>.new()
+        while !advance(w, plan, kid, mut f, mut answers, 0)? { () }
+        assert f.state() == end
+        for name in ["soak", "fork"] {
+            blood_checkpoint.delete_thread(name)?
+            assert blood_checkpoint.Checkpointer.keys(name)?.len() == 0
+        }
+        Life { end, work, revisions: history.len() }
+    }
+}
+
+priv fn compare(seed: u64) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History, std.test.Asserts } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Boom } {
+    let plan = provide { Seeded(seed) } { draw() }
+    let expected = predict(plan)
+    let life = provide { Seeded(seed + 1) } { whole_life(plan, if seed % 4 == 0 { 0 } else { 8 })? }
+    assert life.end == expected.end
+    assert life.work == expected.work
+    assert life.revisions == expected.revisions
+}
+
+test "random workflows survive a storm in memory" (seed: u64) {
+    provide { blood_checkpoint.History.Memory, blood_checkpoint.TaskJournal.Memory } { compare(seed)? }
+}
+
+test "random workflows survive a storm in files" (seed: u64) {
+    provide { std.sys.MemFs, blood_checkpoint.file.Open("/saves", .{ max_bytes: 1048576, retention: .All }) } { compare(seed)? }
+}
+
+test "random workflows survive a storm in SQLite" (seed: u64) {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { blood_checkpoint.sqlite.Open(tmp.join("runs.db")?, .{ max_bytes: 1048576, retention: .All }) } { compare(seed)? }
+    }
+}

@@ -1,0 +1,92 @@
+namespace refund
+
+@derive(Copy, Eq) priv enum Step { Check, Approve, Pay }
+
+@derive(Copy, Eq, std.Json) priv enum Decision { Open, Approved, Denied }
+
+@derive(Copy, std.Json) priv struct Refund { cents: u64, decision: Decision = .Open }
+
+@derive(Copy) priv struct Usage {}
+
+priv fn workflow() -> blood_runner.Workflow<Step> fails { blood_graph.Error } {
+    let g = blood_graph.StateGraph {}
+    g.add_node("check", "Check amount", ["small", "large"])
+    g.add_node("approve", "Ask a manager", ["yes", "no"])
+    g.add_node("pay", "Pay", [])
+    g.add_edge(blood_graph.START, "check")
+    g.branch("check", "small", "pay")
+    g.branch("check", "large", "approve")
+    g.branch("approve", "yes", "pay")
+    g.branch("approve", "no", blood_graph.END)
+    g.add_edge("pay", blood_graph.END)
+    let graph = g.compile()?.link<Step>([
+        blood_graph.Handler { node: "check", tag: Step.Check },
+        blood_graph.Handler { node: "approve", tag: Step.Approve },
+        blood_graph.Handler { node: "pay", tag: Step.Pay },
+    ])?
+    let identity = blood_checkpoint.Identity { graph: "refund", graph_version: 1, state_version: 1, policy_version: 1 }
+    blood_runner.Workflow { graph, codec: blood_checkpoint.Codec { identity, max_bytes: 4096 }, limit: 10 }
+}
+
+/// The runner saves the returned state and route before the next step starts.
+priv fn handle(t: blood_runner.Ticket<Step>, s: Refund) -> (Refund, blood_runner.Reply) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match t.tag {
+        .Check => (s, .Next(.Branch(if s.cents < 5000 { "small" } else { "large" }))),
+        .Approve => match s.decision {
+            .Open => (s, .Pause("manager")),
+            .Approved => (s, .Next(.Branch("yes"))),
+            .Denied => (s, .Next(.Branch("no"))),
+        },
+        .Pay => {
+            // A bank would get `t.key`. It is the same after a crash, so the bank can ignore a repeat.
+            std.sys.Stdio.write_out("pay ${s.cents} cents, key ${t.key}\n")?
+            (s, .Next(.Plain))
+        }
+    }
+}
+
+priv fn advance(command: str, id: str, cents: u64) needs { blood_checkpoint.Checkpointer, blood_runner.Observer, std.sys.Random, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.os.Errno, Usage } {
+    let w = workflow()?
+    let key = blood_checkpoint.Key { thread: id.clone() }
+    // New for each process, so a retry after a crash cannot look like the write it repeats.
+    let invocation = std.text.to_hex(std.sys.Random.bytes(16)?)
+    let run = match command {
+        "start" => w.start(key, invocation, Refund { cents }),
+        "approve" | "deny" => w.resume<Step, Refund>(key, invocation) { _ => true }?,
+        _ => fail Usage {},
+    }
+    if run.pause() is .Some(pause) {
+        run.answer(pause) { s => s.decision = if command == "approve" { .Approved } else { .Denied } }?
+    }
+    let status = w.run<Step, Refund, std.sys.IoError>(mut run) { t, s => handle(t, s)? }?
+    let line = match status {
+        .Paused(p) => "waiting for ${p.name}",
+        .Finished => "finished",
+        .Waiting(_) | .Tasks => "not used here",
+    }
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.os.Errno } {
+    let args = std.os.args()
+    try {
+        if args.len() == 1 && args[0] == "graph" {
+            std.sys.Stdio.write_out(blood_graph.mermaid(workflow()?.graph.graph()))?
+            return 0
+        }
+        let cents = match args.len() {
+            2 if args[0] != "start" => 0,
+            3 if args[0] == "start" => std.num.parse_u64(args[2])?,
+            _ => fail Usage {},
+        }
+        provide { blood_checkpoint.sqlite.Open("refunds.db", .{}), blood_runner.Observer.Silent } {
+            advance(args[0], args[1], cents)?
+        }
+        0
+    } catch {
+        Usage {} | std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("Usage: refund start ID CENTS | approve ID | deny ID | graph"); 2 }
+        blood_checkpoint.Error.Conflict => { std.sys.Stdio.eprintln("This refund already exists."); 1 }
+        blood_runner.Error.Missing => { std.sys.Stdio.eprintln("There is no such refund."); 1 }
+        _ => ?
+    }
+}

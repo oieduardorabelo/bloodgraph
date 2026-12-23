@@ -1,0 +1,67 @@
+namespace blood_graph
+
+priv fn repeating(reverse: bool) -> Compiled fails { Error } {
+    let g = StateGraph {}
+    g.add_node("task", "Task", ["again", "done"])
+    if !reverse { g.add_edge(START, "task") }
+    g.branch("task", "again", "task")
+    g.branch("task", "done", END)
+    if reverse { g.add_edge(START, "task") }
+    g.compile()?
+}
+
+test "restore a saved loop across equivalent graph builds" {
+    let g = repeating(false)?
+    let p = g.position(2)
+    p.outcomes.push(Outcome.Branch("again"))
+    let saved = std.json.decode<Position>(std.json.encode(p))?
+    let rebuilt = repeating(true)?
+    let cursor = rebuilt.restore(saved, 2)?
+    assert cursor.remaining() == 1
+    assert cursor.next()? == Option.Some(rebuilt.node_id("task")?)
+    p.outcomes.push(Outcome.Branch("done"))
+    let end = rebuilt.restore(p, 2)?
+    assert end.remaining() == 0
+    assert end.next()? is .None
+}
+
+priv fn refused(app: Compiled, p: Position, limit: u64) -> Option<Error.Kind> {
+    let _ = app.restore(p, limit) catch { Error { kind, .. } => return .Some(kind) }
+    .None
+}
+
+test "reject changed topology, budget, format and impossible history" {
+    let app = repeating(false)?
+    let saved = app.position(2)
+    assert refused(app, saved, 3) == Option.Some(Error.Kind.Incompatible)
+    let other = StateGraph {}
+    other.add_edge(START, END)
+    assert refused(other.compile()?, saved, 2) == Option.Some(Error.Kind.Incompatible)
+    saved.format = 99
+    assert refused(app, saved, 2) == Option.Some(Error.Kind.Incompatible)
+    saved.format = 1
+    saved.outcomes.push(Outcome.Plain)
+    assert refused(app, saved, 2) == Option.Some(Error.Kind.UnknownOutcome)
+    saved.outcomes.clear()
+    saved.outcomes.push(Outcome.Branch("done"))
+    saved.outcomes.push(Outcome.Branch("again"))
+    assert refused(app, saved, 2) == Option.Some(Error.Kind.Finished)
+}
+
+test "saving and restoring cannot replenish an exhausted loop" (seed: u64) {
+    let limit = seed % 16 + 1
+    let app = repeating(false)?
+    let p = app.position(limit)
+    for i in 0..limit {
+        assert app.restore(p, limit)?.remaining() == limit - i
+        p.outcomes.push(Outcome.Branch("again"))
+    }
+    let resumed = app.restore(p, limit)?
+    let exhausted = try {
+        let _ = resumed.next()?
+        false
+    } catch { Error { kind, .. } => kind == .Exhausted }
+    assert exhausted
+    p.outcomes.push(Outcome.Branch("done"))
+    assert refused(app, p, limit) == Option.Some(Error.Kind.Incompatible)
+}

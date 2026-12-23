@@ -1,0 +1,113 @@
+namespace blood_runner
+
+@derive(Copy, Eq) priv enum Shop { Charge, Ship, Refund }
+
+@derive(Eq, std.Json) priv struct Order { attempts: u64 = 0, charged: bool = false, reason: str = "", refunded: bool = false }
+
+@derive(Copy, Eq) priv enum Bank { Slow, Busy, Declined }
+
+@derive(Copy, Eq) priv struct Stopping {}
+
+priv fn shop() -> Workflow<Shop> fails { blood_graph.Error } {
+    let g = blood_graph.StateGraph {}
+    g.add_node("charge", "Charge", ["charged", "failed"])
+    g.add_node("ship", "Ship", [])
+    g.add_node("refund", "Refund", [])
+    g.add_edge(blood_graph.START, "charge")
+    g.branch("charge", "charged", "ship")
+    g.branch("charge", "failed", "refund")
+    g.add_edge("ship", blood_graph.END)
+    g.add_edge("refund", blood_graph.END)
+    let graph = g.compile()?.link<Shop>([
+        blood_graph.Handler { node: "charge", tag: Shop.Charge },
+        blood_graph.Handler { node: "ship", tag: Shop.Ship },
+        blood_graph.Handler { node: "refund", tag: Shop.Refund },
+    ])?
+    Workflow { graph, codec: codec("shop"), limit: 5 }
+}
+
+/// The key is the same for every attempt, so the bank can ignore repeats.
+priv fn charge(key: str, plan: Vec<Bank>, attempt: u64, mut keys: Vec<str>) needs { std.tasks.Tasks } fails { Bank, std.tasks.Cancelled } {
+    keys.push(key.clone())
+    if attempt >= plan.len() { return }
+    if plan[attempt] != .Slow { fail plan[attempt] }
+    try {
+        with_timeout(std.time.seconds(1)) { std.tasks.sleep(std.time.seconds(60))? }
+    } catch {
+        std.tasks.Timeout { .. } => fail Bank.Slow,
+        _ => ?
+    }
+}
+
+priv fn trade(t: Ticket<Shop>, s: Order, plan: Vec<Bank>, mut keys: Vec<str>) -> (Order, Reply) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    match t.tag {
+        .Charge => {
+            for attempt in 0..3u64 {
+                let failure = try {
+                    charge(t.key, plan, attempt, mut keys)?
+                    Option<Bank>.None
+                } catch {
+                    Bank.Slow => .Some(.Slow),
+                    Bank.Busy => .Some(.Busy),
+                    Bank.Declined => .Some(.Declined),
+                    _ => ?
+                }
+                let .Some(error) = failure else { return (Order { attempts: attempt + 1, charged: true, ..s.clone() }, .Next(.Branch("charged"))) }
+                if error == .Declined { return (Order { attempts: attempt + 1, reason: "declined", ..s.clone() }, .Next(.Branch("failed"))) }
+                std.tasks.sleep(std.time.seconds(1))?
+            }
+            (Order { attempts: 3, reason: "gave up", ..s.clone() }, .Next(.Branch("failed")))
+        }
+        .Ship => (s.clone(), .Next(.Plain)),
+        .Refund => (Order { refunded: true, ..s.clone() }, .Next(.Plain)),
+    }
+}
+
+test "timeout, retry and recovery route live in the handler" {
+    let w = shop()?
+    let cases: Vec<(Vec<Bank>, Order)> = [
+        ([], Order { attempts: 1, charged: true }),
+        ([.Slow, .Busy], Order { attempts: 3, charged: true }),
+        ([.Busy, .Declined], Order { attempts: 2, reason: "declined", refunded: true }),
+        ([.Slow, .Slow, .Slow], Order { attempts: 3, reason: "gave up", refunded: true }),
+    ]
+    for (plan, expected) in cases {
+        provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, Observer.Silent } {
+            let keys = Vec<str>.new()
+            let r = w.start_ephemeral("e", Order {})
+            assert w.run_ephemeral<Shop, Order, std.tasks.Cancelled>(mut r) { t, s => trade(t, s, plan, mut keys)? }? == Status.Finished
+            assert r.state() == expected && keys.len() == expected.attempts
+            for key in keys { assert key == keys[0] }
+        }
+    }
+}
+
+/// A signal handler can set the flag from another thread.
+priv fn drive_until(w: Workflow<Count>, mut r: Run<Counter>, stop: std.sync.Atomic<bool>, mut calls: u64) -> Status needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error, Stopping } {
+    w.run<Count, Counter, Stopping>(mut r) { t, s =>
+        if stop.load(.Acquire) { fail Stopping {} }
+        calls += 1
+        if calls == 2 { stop.store(true, .Release) }
+        count(t.tag, s)
+    }?
+}
+
+test "a graceful stop finishes the current step and another process continues" {
+    let w = counter(8)?
+    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let stop = std.sync.Atomic.new(false)
+        let calls: u64 = 0
+        let r = w.start(thread("t"), "a", Counter { target: 2 })
+        let stopped = try {
+            let _ = drive_until(w, mut r, stop, mut calls)?
+            false
+        } catch {
+            Stopping {} => true,
+            _ => ?
+        }
+        assert stopped && calls == 2
+        let next = w.resume<Count, Counter>(thread("t"), "b") { p => counted(p) }?
+        assert next.confirmed.position.outcomes.len() == 2
+        assert drive(w, mut next, mut calls)? == Status.Finished && calls == 4 && next.state().value == 2
+    }
+}

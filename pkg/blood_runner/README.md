@@ -1,0 +1,29 @@
+# blood_runner
+
+Runs the handlers of a [`blood_graph`](../blood_graph/) and saves every step with a
+[`blood_checkpoint`](../blood_checkpoint/) saver. `caps: []`.
+
+| Need | Call |
+|---|---|
+| Start, continue | `Workflow.start`, `Workflow.resume`, then `Workflow.run` |
+| Wait for a person | reply `.Pause(name)`, later `Run.answer` |
+| Parallel tasks | `Workflow.open`, `Batch.next`, `Workflow.record`, `Batch.settle`, `Workflow.join` |
+| Child graph | `Workflow.enter`. When it asks, reply `.Wait(pauses)` or return `Ticket.wait`. |
+| Next turn of a finished run | `Workflow.again` |
+| Old states and forks | `Workflow.recall`, `Workflow.fork` |
+| Move a run to a new version | `Workflow.migrate` |
+| No saves | `Workflow.start_ephemeral`, `Workflow.run_ephemeral` |
+| Watch steps | a layer for `Observer`, or `Observer.Silent` |
+
+After a crash between an effect and its save, a handler runs again with the same `Ticket.key`. Send this key to external
+services.
+
+A complete program: [examples/refund](../../examples/refund/main.blood). Timeout, retry and graceful stop:
+[recipe_tests.blood](recipe_tests.blood). More: [guide](../../docs/guide.md) and [design](../../docs/design.md).
+
+## Verification
+
+```sh
+blood test pkg/blood_runner
+make -j3 verify
+```

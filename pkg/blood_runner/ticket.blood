@@ -1,0 +1,67 @@
+namespace blood_runner
+
+pub struct Ticket<T> {
+    pub tag: T,
+    pub node: str,
+    /// The place among parallel tasks, from 0.
+    pub index: u64,
+    /// Unique within one step.
+    pub task: str,
+    /// The same after a restart of a durable run. Send it to external services as an idempotency key.
+    pub key: str,
+    step: str,
+    parent: Option<Parent>,
+}
+
+priv struct Parent {
+    key: blood_checkpoint.Key,
+    revision: blood_checkpoint.Revision,
+    identity: blood_checkpoint.Identity,
+}
+
+priv fn step_id<S>(r: Run<S>) -> str {
+    let parts: Vec<str> = [r.id.clone(), "${r.moves}"]
+    if parent_of(r) is .Some(p) { p.push_to(mut parts) }
+    std.json.encode(parts)
+}
+
+priv fn Parent.push_to(p: Parent, mut parts: Vec<str>) {
+    parts.push(p.key.thread.clone())
+    for s in p.key.scope { parts.push(s.clone()) }
+    parts.push("${p.revision.number}")
+}
+
+priv fn parent_of<S>(r: Run<S>) -> Option<Parent> {
+    if r.mode is .Durable { key, head: .At(revision), .. } { return .Some(Parent { key: key.clone(), revision, identity: r.identity.clone() }) }
+    .None
+}
+
+/// Holds the confirmed revision, so it changes exactly when the run moves on.
+priv fn new_ticket<T: std.Clone, S>(w: Workflow<T>, r: Run<S>, id: blood_graph.NodeId, index: u64) -> Ticket<T> fails { blood_graph.Error } {
+    let parent = parent_of(r)
+    let parts = Vec<str>.new()
+    match parent {
+        .Some(p) => { p.push_to(mut parts) }
+        .None => { parts.push(step_id(r)) }
+    }
+    let task = "${id.name()}/$index"
+    parts.push(task.clone())
+    Ticket { tag: w.graph.tag(id)?, node: id.name(), index, task, key: std.json.encode(parts), step: step_id(r), parent }
+}
+
+/// Start or continue a child graph of this execution. It has its own state, steps and saves. A finished
+/// child runs nothing. `name` separates several children. When the child pauses, reply with
+/// `Reply.Wait` or `Ticket.wait`, and the next try enters the same child.
+pub fn Workflow.enter<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t: Ticket<P>, name: str, state: S, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+    let .Some(p) = t.parent.clone() else { fail Error.WrongMode }
+    let key = p.key
+    // The revision keeps two visits of the same node apart.
+    key.scope.push("${t.task}@${p.revision.number}")
+    key.scope.push(name.clone())
+    // Encoded, so different names cannot give the same ID.
+    let parts: Vec<str> = [t.step.clone(), t.task.clone(), name.clone()]
+    let .Some(head) = blood_checkpoint.Checkpointer.latest(key)? else { return child.start(key, std.json.encode(parts), state) }
+    // A retry has the same step. The head keeps its write IDs apart from the first try.
+    parts.push("${head.revision.number}")
+    child.resume<T, S>(key, std.json.encode(parts), consistent)?
+}

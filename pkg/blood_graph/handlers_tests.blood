@@ -1,0 +1,132 @@
+namespace blood_graph
+
+@derive(Copy, Eq)
+priv enum Task { Draft, Review, Publish }
+
+priv struct Approval {
+    drafts: u64 = 0,
+    published: bool = false,
+    calls: Vec<str> = [],
+}
+
+priv fn approval(review_title: str) -> Compiled fails { Error } {
+    let g = StateGraph {}
+    g.add_node("draft", "Draft", [])
+    g.add_node("review", review_title, ["revise", "approve"])
+    g.add_node("publish", "Publish", [])
+    g.add_edge(START, "draft")
+    g.add_edge("draft", "review")
+    g.branch("review", "revise", "draft")
+    g.branch("review", "approve", "publish")
+    g.add_edge("publish", END)
+    g.compile()?
+}
+
+priv fn handler(node: str, tag: Task) -> Handler<Task> { Handler { node: node.clone(), tag } }
+
+priv fn complete() -> Vec<Handler<Task>> {
+    [handler("draft", .Draft), handler("review", .Review), handler("publish", .Publish)]
+}
+
+priv fn dispatch(task: Task, mut s: Approval) -> Outcome {
+    match task {
+        .Draft => {
+            s.calls.push("draft")
+            s.drafts += 1
+            .Plain
+        }
+        .Review => {
+            s.calls.push("review")
+            .Branch(if s.drafts < 2 { "revise" } else { "approve" })
+        }
+        .Publish => {
+            s.calls.push("publish")
+            s.published = true
+            .Plain
+        }
+    }
+}
+
+priv fn run(app: Compiled, move handlers: Vec<Handler<Task>>, mut s: Approval) fails { Error } {
+    let linked = app.link(move handlers)?
+    let cursor = linked.graph().start(8)
+    while true {
+        let .Some(id) = cursor.next()? else { break }
+        let outcome = dispatch(linked.handler(id)?, mut s)
+        cursor = linked.graph().transition(cursor, outcome)?
+    }
+}
+
+test "typed handlers follow a branch and a loop to the end" {
+    let s = Approval {}
+    run(approval("Review")?, complete(), mut s)?
+    assert s.published
+    assert s.calls == ["draft", "review", "draft", "review", "publish"]
+}
+
+test "registration order and display titles do not change dispatch" {
+    let expected = Approval {}
+    run(approval("Review")?, complete(), mut expected)?
+    let reversed = complete()
+    reversed.reverse()
+    // "draft" is another node's ID, so a lookup by title would pick the wrong handler.
+    let actual = Approval {}
+    run(approval("draft")?, move reversed, mut actual)?
+    assert actual.calls == expected.calls
+}
+
+priv fn refusal(move handlers: Vec<Handler<Task>>) -> (Option<Error.Kind>, u64) fails { Error } {
+    let app = approval("Review")?
+    let s = Approval {}
+    let kind: Option<Error.Kind> = try {
+        run(app, move handlers, mut s)?
+        .None
+    } catch { Error { kind, .. } => .Some(kind) }
+    (kind, s.calls.len())
+}
+
+test "a renamed display title still restores and links" {
+    let saved = approval("Review")?.position(8)
+    let _ = approval("Review")?.record(mut saved, 8, .Plain)?
+    let linked = approval("Human check")?.link(complete())?
+    let cursor = linked.graph().restore(saved, 8)?
+    let .Some(id) = cursor.next()? else { fail Error { reason: "Expected a live node" } }
+    assert linked.handler(id)? == Task.Review
+}
+
+test "invalid registrations fail before any handler runs" {
+    let empty = refusal([])?
+    assert empty.0 == Option.Some(Error.Kind.MissingHandler) && empty.1 == 0
+
+    let missing = complete()
+    let _ = missing.pop()?
+    let short = refusal(move missing)?
+    assert short.0 == Option.Some(Error.Kind.MissingHandler) && short.1 == 0
+
+    let duplicate = complete()
+    duplicate.push(handler("publish", .Draft))
+    let twice = refusal(move duplicate)?
+    assert twice.0 == Option.Some(Error.Kind.DuplicateHandler) && twice.1 == 0
+
+    let names: Vec<str> = ["reveiw", "Review", START, END, ""]
+    for name in names {
+        let unknown = complete()
+        unknown.push(handler(name, .Review))
+        let refused = refusal(move unknown)?
+        assert refused.0 == Option.Some(Error.Kind.UnknownNode) && refused.1 == 0
+    }
+}
+
+test "a node ID from another graph has no handler" {
+    let linked = approval("Review")?.link(complete())?
+    let other = StateGraph {}
+    other.add_node("elsewhere", "Elsewhere", [])
+    other.add_edge(START, "elsewhere")
+    other.add_edge("elsewhere", END)
+    let foreign = other.compile()?.node_id("elsewhere")?
+    let refused = try {
+        let _ = linked.handler(foreign)?
+        false
+    } catch { Error { kind, .. } => kind == .UnknownNode }
+    assert refused
+}

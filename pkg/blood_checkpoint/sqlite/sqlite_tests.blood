@@ -1,0 +1,172 @@
+namespace blood_checkpoint.sqlite
+
+
+priv fn key(thread: str) -> blood_checkpoint.Key { blood_checkpoint.Key { thread: thread.clone() } }
+
+priv fn text(value: str) -> blood_checkpoint.Payload { blood_checkpoint.Payload { format: "text.v1", bytes: std.bytes.of_str(value) } }
+
+test "the SQLite saver follows the saver contract" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("saves/runs.db")?, .{}) } {
+            blood_checkpoint.check_saver()?
+        }
+    }
+}
+
+test "the SQLite saver follows the journal contract" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("saves/runs.db")?, .{}) } {
+            blood_checkpoint.check_journal()?
+        }
+    }
+}
+
+test "the SQLite saver follows the history contract" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("saves/runs.db")?, .{ retention: .All }) } {
+            blood_checkpoint.check_saver()?
+            blood_checkpoint.check_history()?
+        }
+    }
+}
+
+test "whole threads can be deleted from SQLite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("saves/runs.db")?, .{ retention: .All }) } {
+            blood_checkpoint.check_delete_thread()?
+        }
+    }
+}
+
+test "one of many concurrent SQLite writers wins" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("saves/runs.db")?, .{}) } {
+            blood_checkpoint.check_saver_race()?
+            blood_checkpoint.check_journal_race()?
+        }
+    }
+}
+
+priv fn latest_error(k: blood_checkpoint.Key) -> Option<blood_checkpoint.Error> needs { blood_checkpoint.Checkpointer } {
+    let _ = blood_checkpoint.Checkpointer.latest(k) catch { e => return .Some(e) }
+    .None
+}
+
+priv fn tamper(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+test "a new layer over the same file sees everything, also the last revision after a delete" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("runs.db")?
+        let last = provide { Open(path, .{ retention: .All }) } {
+            assert latest_error(key("t")) is .None && !std.sys.Fs.exists(path)?
+            let one = blood_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("one"))?
+            let two = blood_checkpoint.Checkpointer.commit(key("t"), .At(one), "w2", text("two"))?
+            two
+        }
+        provide { Open(path, .{ retention: .All }) } {
+            assert blood_checkpoint.History.list(key("t"), .None, 9)?.len() == 2
+            blood_checkpoint.Checkpointer.remove(key("t"), last)?
+        }
+        provide { Open(path, .{}) } {
+            let next = blood_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("again"))?
+            assert next.number > last.number
+        }
+    }
+}
+
+test "changed rows, other versions, foreign files and large payloads are refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("runs.db")?
+        provide { Open(path, .{}) } {
+            let one = blood_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("one"))?
+            let _ = blood_checkpoint.Checkpointer.commit(key("t"), .At(one), "w2", text("two"))?
+            let changes: Vec<(str, str)> = [
+                ("body = x'00'", "body = x'74776f'"),
+                ("format = 'x'", "format = 'text.v1'"),
+                ("parent = 0", "parent = 1"),
+                ("write_id = 'w9'", "write_id = 'w2'"),
+                ("thread = 'u', revision = 2", "thread = 't'"),
+            ]
+            for (broken, fixed) in changes {
+                tamper(path, "UPDATE records SET $broken")?
+                let k = if broken.contains("thread") { key("u") } else { key("t") }
+                assert latest_error(k) == Option.Some(blood_checkpoint.Error.Corrupt)
+                tamper(path, "UPDATE records SET $fixed")?
+                assert latest_error(key("t")) is .None
+            }
+            tamper(path, "PRAGMA user_version = 2")?
+            assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Incompatible)
+            tamper(path, "PRAGMA user_version = 0")?
+            assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Incompatible)
+            tamper(path, "PRAGMA user_version = 1")?
+            assert latest_error(key("t")) is .None
+            // After a delete only the counter keeps old writers out.
+            let _ = blood_checkpoint.Checkpointer.commit(key("c"), .Missing, "w1", text("one"))?
+            let _ = blood_checkpoint.TaskJournal.record(key("c"), one, "a", text("result"))?
+            blood_checkpoint.Checkpointer.remove(key("c"), one)?
+            assert blood_checkpoint.TaskJournal.completed(key("c"), one)?.len() == 0
+            tamper(path, "UPDATE issued SET revision = 0 WHERE thread = 'c'")?
+            let lowered = try {
+                let _ = blood_checkpoint.Checkpointer.commit(key("c"), .Missing, "w2", text("two"))?
+                false
+            } catch { e => e == blood_checkpoint.Error.Corrupt }
+            assert lowered
+            // A lost counter could give an old number to a new record.
+            tamper(path, "DELETE FROM issued")?
+            let counted = try {
+                let _ = blood_checkpoint.Checkpointer.commit(key("t"), .At(blood_checkpoint.Revision { number: 2 }), "w3", text("three"))?
+                false
+            } catch { e => e == blood_checkpoint.Error.Corrupt }
+            assert counted
+        }
+        provide { Open(path, .{ max_bytes: 2 }) } {
+            assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.PayloadTooLarge)
+            let large = try {
+                let _ = blood_checkpoint.Checkpointer.commit(key("big"), .Missing, "w", text("123"))?
+                false
+            } catch { e => e == blood_checkpoint.Error.PayloadTooLarge }
+            let no_history = try {
+                let _ = blood_checkpoint.History.list(key("t"), .None, 1)?
+                false
+            } catch { e => e == blood_checkpoint.Error.Disabled }
+            assert large && no_history
+        }
+        let other = tmp.join("notes.txt")?
+        std.sys.Fs.write(other, std.bytes.of_str("this is not a database, it is a text file ".repeat(40)))?
+        provide { Open(other, .{}) } { assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Corrupt) }
+    }
+}
+
+test "a record saved without history leaves the older ones alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("runs.db")?
+        let made = Vec<blood_checkpoint.Revision>.new()
+        for (i, retention) in [(0u64, blood_checkpoint.Retention.All), (1, .All), (2, .Latest)] {
+            provide { Open(path, .{ retention }) } {
+                let head = if made.len() == 0 { blood_checkpoint.Head.Missing } else { blood_checkpoint.Head.At(made[made.len() - 1]) }
+                made.push(blood_checkpoint.Checkpointer.commit(key("t"), head, "w$i", text("$i"))?)
+            }
+        }
+        provide { Open(path, .{ retention: .All }) } { assert blood_checkpoint.History.list(key("t"), .None, 9)? == [made[2], made[0]] }
+    }
+}

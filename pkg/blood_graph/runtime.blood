@@ -1,0 +1,210 @@
+namespace blood_graph
+
+@derive(Copy, Eq)
+pub enum Error.Kind { Input, Topology, UnknownNode, MissingHandler, DuplicateHandler, UnknownOutcome, Exhausted, Finished, Incompatible, Parallel, UnknownField, ConflictingWrites }
+
+pub struct Error {
+    pub reason: str,
+    pub kind: Error.Kind = .Input,
+}
+
+pub struct Compiled {
+    priv graph: StateGraph,
+}
+
+pub fn Compiled.definition(c: Compiled) -> StateGraph { c.graph.clone() }
+
+priv fn contains(values: Vec<str>, key: str) -> bool {
+    for value in values { if value == key { return true } }
+    false
+}
+
+// A node must be reachable from START and must reach END.
+priv fn reachable(g: StateGraph, reverse: bool) -> Vec<str> {
+    let seen = Vec<str>.new()
+    seen.push(if reverse { END.clone() } else { START.clone() })
+    let i: u64 = 0
+    while i < seen.len() {
+        for e in g.edges {
+            let a = if reverse { e.target.clone() } else { e.source.clone() }
+            let b = if reverse { e.source.clone() } else { e.target.clone() }
+            if seen[i] == a && !contains(seen, b) { seen.push(b) }
+        }
+        i += 1
+    }
+    seen
+}
+
+/// A task can only start from its fan and only end at the join, so a cursor never stands on one task.
+priv fn StateGraph.check_fans(g: StateGraph) fails { Error } {
+    for i in 0..g.fans.len() {
+        let f = g.fans[i]
+        if f.source == START || f.tasks.len() == 0 || contains(f.tasks, f.join) || (f.kind == .Spawned && f.tasks.len() != 1) {
+            fail Error { kind: .Topology, reason: "Invalid fan-out from ${f.source}" }
+        }
+        for j in 0..i {
+            if g.fans[j].source == f.source && g.fans[j].outcome == f.outcome {
+                fail Error { kind: .Topology, reason: "Ambiguous fan-out from ${f.source}" }
+            }
+        }
+        let starts: u64 = 0
+        for e in g.edges { if e.source == f.source && e.outcome == f.outcome { starts += 1 } }
+        if starts != f.tasks.len() { fail Error { kind: .Topology, reason: "Ambiguous route from ${f.source}" } }
+        for task in f.tasks {
+            let entries: u64 = 0
+            for e in g.edges { if e.target == task { entries += 1 } }
+            for n in g.nodes {
+                if n.id == task && n.outcomes.len() > 0 { fail Error { kind: .Topology, reason: "Parallel task $task cannot branch" } }
+            }
+            if entries != 1 { fail Error { kind: .Topology, reason: "Parallel task $task has another entry" } }
+        }
+    }
+}
+
+pub fn StateGraph.compile(g: StateGraph) -> Compiled fails { Error } {
+    let ids: Vec<str> = [START, END]
+    for n in g.nodes {
+        if n.id.trim() == "" || contains(ids, n.id) { fail Error { kind: .Topology, reason: "Invalid or duplicate node ${n.id}" } }
+        ids.push(n.id.clone())
+        let labels = Vec<str>.new()
+        for label in n.outcomes {
+            if label.trim() == "" || contains(labels, label) { fail Error { kind: .Topology, reason: "Invalid outcome on ${n.id}" } }
+            labels.push(label.clone())
+            if find_target(g, n.id, label) is .None { fail Error { kind: .Topology, reason: "Missing route ${n.id} / $label" } }
+        }
+        if labels.len() == 0 && find_target(g, n.id, "") is .None { fail Error { kind: .Topology, reason: "Missing edge from ${n.id}" } }
+    }
+    if find_target(g, START, "") is .None { fail Error { kind: .Topology, reason: "Missing START edge" } }
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        if !contains(ids, e.source) || !contains(ids, e.target) || e.source == END || e.target == START {
+            fail Error { kind: .Topology, reason: "Invalid edge ${e.source} -> ${e.target}" }
+        }
+        if e.source == START && e.outcome != "" { fail Error { kind: .Topology, reason: "START requires a single entry" } }
+        for n in g.nodes {
+            if n.id == e.source && !(contains(n.outcomes, e.outcome) || (n.outcomes.len() == 0 && e.outcome == "")) {
+                fail Error { kind: .Topology, reason: "Unexpected outcome on ${e.source}" }
+            }
+        }
+        for j in 0..i {
+            if g.edges[j].source == e.source && g.edges[j].outcome == e.outcome && find_fan(g, e.source, e.outcome) is .None {
+                fail Error { kind: .Topology, reason: "Ambiguous route from ${e.source}" }
+            }
+        }
+    }
+    g.check_fans()?
+    let forward = reachable(g, false)
+    let backward = reachable(g, true)
+    for id in ids {
+        if !contains(forward, id) { fail Error { kind: .Topology, reason: "Unreachable node $id" } }
+        if !contains(backward, id) { fail Error { kind: .Topology, reason: "No exit from $id" } }
+    }
+    Compiled { graph: g.clone() }
+}
+
+@derive(Eq)
+pub struct NodeId { priv name: str }
+
+pub fn NodeId.name(id: NodeId) -> str { id.name.clone() }
+
+pub fn Compiled.node_id(c: Compiled, name: str) -> NodeId fails { Error } {
+    for n in c.graph.nodes {
+        if n.id == name { return NodeId { name: name.clone() } }
+    }
+    fail Error { kind: .UnknownNode, reason: "Unknown node $name" }
+}
+
+@derive(Eq, std.Json)
+pub enum Outcome {
+    Plain,
+    Branch(str),
+    /// Leave by this branch and run its worker `count` times. An empty branch means the plain edge.
+    /// With zero workers the graph goes straight to the join.
+    Spawn { branch: str, count: u64 },
+    /// Every task of a fan-out finished. The number is the count of tasks and also their step cost.
+    Joined(u64),
+}
+
+@derive(Eq)
+pub enum Ready {
+    End,
+    Node(NodeId),
+    /// Declared order. A spawned worker is listed once per run.
+    Tasks(Vec<NodeId>),
+}
+
+pub struct Cursor {
+    priv current: Ready,
+    priv remaining: u64,
+}
+
+priv fn destination(name: str) -> Ready {
+    if name == END { return .End }
+    .Node(NodeId { name: name.clone() })
+}
+
+pub fn Compiled.start(c: Compiled, limit: u64) -> Cursor {
+    Cursor { current: destination(find_target(c.graph, START, "") ?? END), remaining: limit }
+}
+
+/// Fails with `Exhausted` when the steps left cannot pay for everything that is ready.
+pub fn Cursor.ready(s: Cursor) -> Ready fails { Error } {
+    let cost: u64 = match s.current {
+        .End => 0,
+        .Node(_) => 1,
+        .Tasks(tasks) => tasks.len(),
+    }
+    if s.remaining < cost { fail Error { kind: .Exhausted, reason: "Graph step limit reached" } }
+    s.current.clone()
+}
+
+/// For graphs without a fan-out. Otherwise use `ready`.
+pub fn Cursor.next(s: Cursor) -> Option<NodeId> fails { Error } {
+    match s.ready()? {
+        .End => .None,
+        .Node(id) => .Some(id.clone()),
+        .Tasks(_) => fail Error { kind: .Parallel, reason: "Several nodes are ready" },
+    }
+}
+
+/// The input cursor stays valid, so save the result before you use it.
+pub fn Compiled.transition(c: Compiled, s: Cursor, outcome: Outcome) -> Cursor fails { Error } {
+    match s.ready()? {
+        .End => fail Error { kind: .Finished, reason: "Graph finished" },
+        .Node(id) => {
+            let label = match outcome {
+                .Plain => "",
+                .Branch(value) => {
+                    if value.trim() == "" { fail Error { kind: .UnknownOutcome, reason: "Empty branch label" } }
+                    value.clone()
+                }
+                .Spawn { branch, .. } => branch.clone(),
+                .Joined(_) => fail Error { kind: .UnknownOutcome, reason: "${id.name} is not a fan-out" },
+            }
+            let remaining = s.remaining - 1
+            let fan = find_fan(c.graph, id.name, label)
+            let spawned = fan is .Some(f) && f.kind == .Spawned
+            if (outcome is .Spawn { .. }) != spawned { fail Error { kind: .UnknownOutcome, reason: "Only a worker fan-out takes a count, and it always needs one" } }
+            if fan is .Some(f) {
+                let tasks = Vec<NodeId>.new()
+                if outcome is .Spawn { count, .. } {
+                    // Refuse before allocating the tasks.
+                    if count > remaining { fail Error { kind: .Exhausted, reason: "Not enough steps for $count workers" } }
+                    if count == 0 { return Cursor { current: destination(f.join), remaining } }
+                    for _ in 0..count { tasks.push(NodeId { name: f.tasks[0].clone() }) }
+                    return Cursor { current: .Tasks(tasks), remaining }
+                }
+                for name in f.tasks { tasks.push(NodeId { name: name.clone() }) }
+                return Cursor { current: .Tasks(tasks), remaining }
+            }
+            let .Some(target) = find_target(c.graph, id.name, label) else { fail Error { kind: .UnknownOutcome, reason: "No route for ${id.name} / $label" } }
+            Cursor { current: destination(target), remaining }
+        }
+        .Tasks(tasks) => {
+            if !(outcome is .Joined(count) && count == tasks.len()) { fail Error { kind: .UnknownOutcome, reason: "A fan-out ends when all its tasks join" } }
+            // Compilation gave every task the same single edge.
+            let .Some(join) = find_target(c.graph, tasks[0].name, "") else { fail Error { kind: .Topology, reason: "Missing join" } }
+            Cursor { current: destination(join), remaining: s.remaining - tasks.len() }
+        }
+    }
+}

@@ -1,0 +1,133 @@
+namespace blood_graph
+
+test "routes use names independent of node order" {
+    let g = StateGraph {}
+    g.add_node("finish", "Publish", [])
+    g.add_node("check", "Check", ["again", "ok"])
+    g.add_edge(START, "check")
+    g.branch("check", "again", "check")
+    g.branch("check", "ok", "finish")
+    g.add_edge("finish", END)
+    assert g.route(START, "") == Option.Some("check")
+    assert g.route("check", "again") == Option.Some("check")
+    assert g.route("check", "ok") == Option.Some("finish")
+    assert g.route("check", "unknown") is .None
+    assert g.route("finish", "") == Option.Some(END)
+}
+
+priv fn rejected(g: StateGraph) -> bool {
+    let _ = g.compile() catch { Error { .. } => return true }
+    false
+}
+
+test "compiler validates names, endpoints, declared outcomes and ambiguous edges" {
+    let g = StateGraph {}
+    assert rejected(g)
+    g.add_edge(START, "x")
+    assert rejected(g)
+    g.add_node("x", "Decide", ["yes", "no"])
+    g.branch("x", "yes", END)
+    assert rejected(g)
+    g.branch("x", "no", "x")
+    assert !rejected(g)
+    let duplicate = g.clone()
+    duplicate.add_node("x", "Other", [])
+    assert rejected(duplicate)
+    let unknown = g.clone()
+    unknown.branch("x", "maybe", END)
+    assert rejected(unknown)
+    g.branch("x", "yes", "x")
+    assert rejected(g)
+}
+
+test "reject disconnected nodes and trapped branches" {
+    let g = StateGraph {}
+    g.add_edge(START, END)
+    g.add_node("lost", "Lost", [])
+    g.add_edge("lost", END)
+    assert rejected(g)
+    let h = StateGraph {}
+    h.add_node("loop", "Loop", [])
+    h.add_node("choose", "Choose", ["a", "b"])
+    h.add_edge(START, "choose")
+    h.branch("choose", "a", END)
+    h.branch("choose", "b", "loop")
+    h.add_edge("loop", "loop")
+    assert rejected(h)
+}
+
+test "step budget stops loops and allows exit on final step" {
+    let g = StateGraph {}
+    g.add_edge(START, "x")
+    g.add_node("x", "Repeat", ["next", "done"])
+    g.branch("x", "next", "x")
+    g.branch("x", "done", END)
+    let app = g.compile()?
+    let run = app.start(1)
+    run = app.transition(run, .Branch("done"))?
+    assert run.next()? is .None
+    let looped = app.start(1)
+    looped = app.transition(looped, .Branch("next"))?
+    let exhausted = try {
+        let _ = looped.next()?
+        false
+    } catch { Error { .. } => true }
+    assert exhausted
+}
+
+test "SVG escapes labels and includes both boundaries" {
+    let g = StateGraph {}
+    g.add_node("a", "A & B", [])
+    g.add_edge(START, "a")
+    g.add_edge("a", END)
+    let image = svg(g.compile()?)
+    assert image.contains("A &amp; B") && image.contains(">START<") && image.contains(">END<")
+}
+
+test "Mermaid uses safe identifiers and separates routes with a common target" {
+    let g = StateGraph {}
+    g.add_node("end", "Check \"input\"", ["pass", "skip|stop"])
+    g.add_edge(START, "end")
+    g.branch("end", "pass", END)
+    g.branch("end", "skip|stop", END)
+    let text = mermaid(g.compile()?)
+    assert text.contains("Check #quot;input#quot;")
+    assert text.contains("n1 -->|\"pass\"| n2")
+    assert text.contains("n1 -->|\"skip#124;stop\"| n2")
+}
+
+test "node IDs round trip and boundaries cannot become handlers" {
+    let g = StateGraph {}
+    g.add_node("entry", "Display name", [])
+    g.add_edge(START, "entry")
+    g.add_edge("entry", END)
+    let app = g.compile()?
+    let id = app.node_id("entry")?
+    assert app.node_id(id.name())? == id
+    let invalid: Vec<str> = [START, END, "Display name", "missing"]
+    for name in invalid {
+        let refused = try {
+            let _ = app.node_id(name)?
+            false
+        } catch { Error { .. } => true }
+        assert refused
+    }
+}
+
+test "candidate steps preserve the original cursor even on invalid outcomes" {
+    let g = StateGraph {}
+    g.add_node("work", "Work", [])
+    g.add_edge(START, "work")
+    g.add_edge("work", END)
+    let app = g.compile()?
+    let original = app.start(1)
+    let rejected = try {
+        let _ = app.transition(original, .Branch(""))?
+        false
+    } catch { Error { .. } => true }
+    assert rejected
+    let done = app.transition(original, .Plain)?
+    assert done.next()? is .None
+    assert original.next()? == Option.Some(app.node_id("work")?)
+    assert app.transition(original, .Plain)?.next()? is .None
+}

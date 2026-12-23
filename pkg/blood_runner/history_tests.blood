@@ -1,0 +1,80 @@
+namespace blood_runner
+
+test "a fork continues from an old revision and leaves its source alone" {
+    let w = counter(20)?
+    provide { blood_checkpoint.History.Memory, Observer.Silent } {
+        let calls: u64 = 0
+        let r = w.start(thread("source"), "a", Counter { target: 3 })
+        assert drive(w, mut r, mut calls)? == Status.Finished
+        let all = blood_checkpoint.History.list(thread("source"), .None, 100)?
+        assert all.len() == 7
+        for i in 0..all.len() {
+            let p = w.recall<Count, Counter>(thread("source"), all[i]) { p => counted(p) }?
+            assert p.position.outcomes.len() == 6 - i
+        }
+        let from = Origin { key: thread("source"), revision: all[5] }
+        let f = w.fork<Count, Counter>(from, thread("fork"), "f", { mut s => s.target = 5 }, { p => counted(p) })?
+        calls = 0
+        assert drive(w, mut f, mut calls)? == Status.Finished && f.state().value == 5 && calls == 9
+        assert blood_checkpoint.History.list(thread("source"), .None, 100)? == all
+        let source = w.resume<Count, Counter>(thread("source"), "b") { p => counted(p) }?
+        assert source.state().value == 3
+        let clash = w.fork<Count, Counter>(from, thread("source"), "g", { mut s => s.target = 9 }, { _ => true })?
+        let refused = try {
+            let _ = drive(w, mut clash, mut calls)?
+            false
+        } catch {
+            blood_checkpoint.Error.Conflict => true,
+            _ => ?
+        }
+        assert refused && calls == 9
+    }
+}
+
+test "an answer fits the fork or its source, never both" {
+    let w = payment()?
+    let sends: u64 = 0
+    provide { blood_checkpoint.History.Memory, Observer.Silent } {
+        paused(w, mut sends)?
+        let r = open_payment(w, "b")?
+        let head = blood_checkpoint.History.list(thread("pay"), .None, 1)?[0]
+        let ids: Vec<str> = [waiting(r)?.id]
+        for name in ["one", "two"] {
+            let f = w.fork<Step, Payment>(Origin { key: thread("pay"), revision: head }, thread(name), name, { mut s => s.payee = "Bob" }, { p => authorized(p) })?
+            assert drive_payment(w, mut f, true, mut sends)? is .Paused(_)
+            let pause = waiting(f)?
+            assert pause.name == "approve-payment" && !ids.contains(pause.id)
+            ids.push(pause.id.clone())
+            assert refusal(mut f, waiting(r)?) == Option.Some(Error.WrongPause)
+            assert refusal(mut r, pause) == Option.Some(Error.WrongPause)
+            assert refusal(mut f, pause) is .None
+            assert drive_payment(w, mut f, true, mut sends)? == Status.Finished && f.state().payee == "Bob"
+        }
+        assert sends == 2 && r.state().payee == "Ada"
+    }
+}
+
+test "a missing or inconsistent revision is refused" {
+    let w = counter(8)?
+    provide { blood_checkpoint.History.Memory, Observer.Silent } {
+        let calls: u64 = 0
+        let r = w.start(thread("t"), "a", Counter { target: 1 })
+        let _ = drive(w, mut r, mut calls)?
+        let missing = try {
+            let _ = w.recall<Count, Counter>(thread("t"), blood_checkpoint.Revision { number: 99 }) { _ => true }?
+            false
+        } catch {
+            Error.Missing => true,
+            _ => ?
+        }
+        let head = blood_checkpoint.History.list(thread("t"), .None, 1)?[0]
+        let broken = try {
+            let _ = w.fork<Count, Counter>(Origin { key: thread("t"), revision: head }, thread("f"), "f", { mut s => s.value = 7 }, { p => counted(p) })?
+            false
+        } catch {
+            blood_checkpoint.Error.Corrupt => true,
+            _ => ?
+        }
+        assert missing && broken
+    }
+}

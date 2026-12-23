@@ -1,0 +1,501 @@
+namespace blood_runner
+
+priv fn thread(name: str) -> blood_checkpoint.Key { blood_checkpoint.Key { thread: name.clone() } }
+
+priv fn codec(graph: str) -> blood_checkpoint.Codec {
+    let identity = blood_checkpoint.Identity { graph: graph.clone(), graph_version: 1, state_version: 1, policy_version: 1 }
+    blood_checkpoint.Codec { identity, max_bytes: 4096 }
+}
+
+@derive(Copy, Eq) priv enum Count { Add, Check }
+
+@derive(Copy, Eq, std.Json) priv struct Counter { value: u64 = 0, target: u64 }
+
+priv fn counter(limit: u64) -> Workflow<Count> fails { blood_graph.Error } {
+    let g = blood_graph.StateGraph {}
+    g.add_node("add", "Add one", [])
+    g.add_node("check", "Check", ["again", "done"])
+    g.add_edge(blood_graph.START, "add")
+    g.add_edge("add", "check")
+    g.branch("check", "again", "add")
+    g.branch("check", "done", blood_graph.END)
+    let graph = g.compile()?.link<Count>([
+        blood_graph.Handler { node: "add", tag: Count.Add },
+        blood_graph.Handler { node: "check", tag: Count.Check },
+    ])?
+    Workflow { graph, codec: codec("counter"), limit }
+}
+
+priv fn count(task: Count, s: Counter) -> (Counter, Reply) {
+    match task {
+        .Add => (Counter { value: s.value + 1, target: s.target }, .Next(.Plain)),
+        .Check => (s, .Next(.Branch(if s.value < s.target { "again" } else { "done" }))),
+    }
+}
+
+priv fn drive(w: Workflow<Count>, mut r: Run<Counter>, mut calls: u64) -> Status needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+    w.run<Count, Counter, std.tasks.NoError>(mut r) { t, s =>
+        calls += 1
+        count(t.tag, s)
+    }?
+}
+
+priv fn counted(p: Progress<Counter>) -> bool {
+    let adds: u64 = 0
+    for outcome in p.position.outcomes { if outcome is .Plain { adds += 1 } }
+    p.state.value == adds
+}
+
+test "the counter gives the same result in memory and with saves" {
+    let w = counter(8)?
+    let quick = w.start_ephemeral("e", Counter { target: 2 })
+    provide { Observer.Silent } {
+        assert w.run_ephemeral<Count, Counter, std.tasks.NoError>(mut quick) { t, s => count(t.tag, s) }? == Status.Finished
+    }
+    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let calls: u64 = 0
+        let saved = w.start(thread("saved"), "a", Counter { target: 2 })
+        assert drive(w, mut saved, mut calls)? == Status.Finished
+        assert saved.state() == quick.state() && saved.state().value == 2 && calls == 4
+        let finished = w.resume<Count, Counter>(thread("saved"), "b") { p => counted(p) }?
+        let status = drive(w, mut finished, mut calls)?
+        assert status == Status.Finished && calls == 4 && finished.state().value == 2
+    }
+}
+
+priv fn persistent(at: u64, mut calls: u64, mut failures: u64) -> u64 needs { blood_checkpoint.Checkpointer, Observer, std.test.Asserts } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+    let w = counter(8)?
+    let r = w.start(thread("t"), "a", Counter { target: 2 })
+    for attempt in 0..3 {
+        let done = try {
+            let _ = drive(w, mut r, mut calls)?
+            true
+        } catch {
+            blood_checkpoint.Error.Unavailable | blood_checkpoint.Error.CommitUnknown => false,
+            _ => ?
+        }
+        if done { break }
+        failures += 1
+        // Commits 3 and 5 follow a check, not an add.
+        let confirmed: u64 = if at <= 2 { 0 } else if at <= 4 { 1 } else { 2 }
+        assert r.state().value == confirmed
+    }
+    r.state().value
+}
+
+test "a failed save at any step never repeats a handler" {
+    // Commit 1 is the start. Commits 2 to 5 follow the four handlers.
+    let faults = [blood_checkpoint.Fault.BeforeCommit, blood_checkpoint.Fault.LostAcknowledgement]
+    for fault in faults {
+        for at in 1..=5u64 {
+            let calls: u64 = 0
+            let failures: u64 = 0
+            let value = provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.Checkpointer.Faulty(fault, at), Observer.Silent } {
+                persistent(at, mut calls, mut failures)?
+            }
+            assert failures == 1 && calls == 4 && value == 2
+        }
+    }
+}
+
+test "a durable run without a saver stops before its first handler" {
+    let w = counter(8)?
+    let r = w.start(thread("t"), "a", Counter { target: 2 })
+    let calls: u64 = 0
+    let disabled = provide { blood_checkpoint.Checkpointer.Disabled, Observer.Silent } {
+        try {
+            let _ = drive(w, mut r, mut calls)?
+            false
+        } catch {
+            blood_checkpoint.Error.Disabled => true,
+            _ => ?
+        }
+    }
+    assert disabled && calls == 0
+}
+
+test "an exhausted run stays exhausted after a resume" {
+    let w = counter(3)?
+    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Counter { target: 5 })
+        let calls: u64 = 0
+        for id in ["b", "c"] {
+            let exhausted = try {
+                let _ = drive(w, mut r, mut calls)?
+                false
+            } catch {
+                blood_graph.Error { kind, .. } => kind == .Exhausted,
+                _ => ?
+            }
+            assert exhausted && calls == 3 && r.state().value == 2
+            r = w.resume<Count, Counter>(thread("t"), id) { p => counted(p) }?
+        }
+    }
+}
+
+@derive(Copy, Eq) priv enum Step { Prepare, Approve, Send }
+
+@derive(Copy, Eq, std.Json) priv enum Decision { Waiting, Approved, Denied }
+
+@derive(Eq, std.Json) priv struct Payment { payee: str, ready: bool = false, decision: Decision = .Waiting, sent: bool = false }
+
+@derive(Copy, Eq) priv struct Offline {}
+
+priv fn payment() -> Workflow<Step> fails { blood_graph.Error } {
+    let g = blood_graph.StateGraph {}
+    g.add_node("prepare", "Prepare", [])
+    g.add_node("approve", "Approve", ["approved", "denied"])
+    g.add_node("send", "Send", [])
+    g.add_edge(blood_graph.START, "prepare")
+    g.add_edge("prepare", "approve")
+    g.branch("approve", "approved", "send")
+    g.branch("approve", "denied", blood_graph.END)
+    g.add_edge("send", blood_graph.END)
+    let graph = g.compile()?.link<Step>([
+        blood_graph.Handler { node: "send", tag: Step.Send },
+        blood_graph.Handler { node: "approve", tag: Step.Approve },
+        blood_graph.Handler { node: "prepare", tag: Step.Prepare },
+    ])?
+    Workflow { graph, codec: codec("payment"), limit: 3 }
+}
+
+/// Fails before the effect when offline.
+priv fn pay(step: Step, s: Payment, online: bool, mut sends: u64) -> (Payment, Reply) fails { Offline } {
+    match step {
+        .Prepare => (Payment { ready: true, ..s.clone() }, .Next(.Plain)),
+        .Approve => (s.clone(), match s.decision {
+            .Waiting => .Pause("approve-payment"),
+            .Approved => .Next(.Branch("approved")),
+            .Denied => .Next(.Branch("denied")),
+        }),
+        .Send => {
+            if !online { fail Offline {} }
+            sends += 1
+            (Payment { sent: true, ..s.clone() }, .Next(.Plain))
+        }
+    }
+}
+
+priv fn drive_payment(w: Workflow<Step>, mut r: Run<Payment>, online: bool, mut sends: u64) -> Status needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error, Offline } {
+    w.run<Step, Payment, Offline>(mut r) { t, s => pay(t.tag, s, online, mut sends)? }?
+}
+
+priv fn open_payment(w: Workflow<Step>, id: str) -> Run<Payment> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
+    w.resume<Step, Payment>(thread("pay"), id) { p => authorized(p) }?
+}
+
+priv fn authorized(p: Progress<Payment>) -> bool {
+    for outcome in p.position.outcomes {
+        if outcome is .Branch(label) {
+            let expected = match p.state.decision {
+                .Waiting => return false,
+                .Approved => "approved",
+                .Denied => "denied",
+            }
+            if label != expected { return false }
+        }
+    }
+    true
+}
+
+priv fn waiting(r: Run<Payment>) -> Pause fails { Error } {
+    let .Some(pause) = r.confirmed.pause.clone() else { fail Error.NotPaused }
+    pause
+}
+
+priv fn refusal(mut r: Run<Payment>, pause: Pause) -> Option<Error> {
+    try {
+        r.answer(pause) { mut s => s.decision = .Approved }?
+        .None
+    } catch { e => .Some(e) }
+}
+
+priv fn paused(w: Workflow<Step>, mut sends: u64) needs { blood_checkpoint.Checkpointer, Observer, std.test.Asserts } fails { blood_checkpoint.Error, blood_graph.Error, Error, Offline } {
+    let r = w.start(thread("pay"), "a", Payment { payee: "Ada" })
+    assert drive_payment(w, mut r, true, mut sends)? == Status.Paused(waiting(r)?) && waiting(r)?.name == "approve-payment"
+    assert r.state().ready && sends == 0
+}
+
+test "an approval survives a restart and works once" {
+    let w = payment()?
+    let sends: u64 = 0
+    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        paused(w, mut sends)?
+        let r = open_payment(w, "b")?
+        let steps: u64 = 0
+        let status = w.run<Step, Payment, Offline>(mut r) { t, s =>
+            steps += 1
+            pay(t.tag, s, true, mut sends)?
+        }?
+        let pause = waiting(r)?
+        assert status == Status.Paused(pause.clone()) && steps == 0
+        assert refusal(mut r, Pause { name: "other-pause", id: pause.id.clone() }) == Option.Some(Error.WrongPause)
+        assert refusal(mut r, pause) is .None
+        assert refusal(mut r, pause) == Option.Some(Error.Unsettled)
+        let offline = try {
+            let _ = drive_payment(w, mut r, false, mut sends)?
+            false
+        } catch {
+            Offline {} => true,
+            _ => ?
+        }
+        assert offline && sends == 0
+
+        let again = open_payment(w, "c")?
+        assert again.state().decision == .Approved
+        assert refusal(mut again, pause) == Option.Some(Error.NotPaused)
+        assert drive_payment(w, mut again, true, mut sends)? == Status.Finished
+        assert sends == 1 && again.state().sent && again.state().payee == "Ada"
+        assert refusal(mut again, pause) == Option.Some(Error.NotPaused)
+    }
+}
+
+test "a denial never reaches the protected work" {
+    let w = payment()?
+    let sends: u64 = 0
+    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        paused(w, mut sends)?
+        let r = open_payment(w, "b")?
+        r.answer(waiting(r)?) { mut s => s.decision = .Denied }?
+        assert drive_payment(w, mut r, true, mut sends)? == Status.Finished
+        assert sends == 0 && !r.state().sent
+    }
+}
+
+test "two answers to one pause cannot both continue" {
+    let w = payment()?
+    let sends: u64 = 0
+    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        paused(w, mut sends)?
+        let first = open_payment(w, "b")?
+        let second = open_payment(w, "c")?
+        first.answer(waiting(first)?) { mut s => s.decision = .Approved }?
+        second.answer(waiting(second)?) { mut s => s.decision = .Approved }?
+        assert drive_payment(w, mut first, true, mut sends)? == Status.Finished
+        let conflict = try {
+            let _ = drive_payment(w, mut second, true, mut sends)?
+            false
+        } catch {
+            blood_checkpoint.Error.Conflict => true,
+            _ => ?
+        }
+        assert conflict && sends == 1 && second.state().decision == .Waiting
+    }
+}
+
+test "resume refuses missing runs, other workflows and inconsistent state" {
+    let w = payment()?
+    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let missing = try {
+            let _ = open_payment(w, "b")?
+            false
+        } catch {
+            Error.Missing => true,
+            _ => ?
+        }
+        assert missing
+        let c = counter(8)?
+        let other = c.start(thread("pay"), "a", Counter { target: 1 })
+        let calls: u64 = 0
+        let _ = drive(c, mut other, mut calls)?
+        let incompatible = try {
+            let _ = open_payment(w, "b")?
+            false
+        } catch {
+            blood_checkpoint.Error.Incompatible => true,
+            _ => ?
+        }
+        let corrupt = try {
+            let _ = c.resume<Count, Counter>(thread("pay"), "b") { p => p.state.value == 99 }?
+            false
+        } catch {
+            blood_checkpoint.Error.Corrupt => true,
+            _ => ?
+        }
+        assert incompatible && corrupt
+    }
+}
+
+priv fn opens_as_corrupt(w: Workflow<Step>, p: Progress<Payment>) -> bool fails { blood_checkpoint.Error, Error } {
+    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let _ = blood_checkpoint.Checkpointer.commit(thread("pay"), .Missing, "seed", w.codec.encode(p)?)?
+        try {
+            let _ = open_payment(w, "b")?
+            false
+        } catch {
+            blood_checkpoint.Error.Corrupt => true,
+            _ => ?
+        }
+    }
+}
+
+test "resume refuses a send without approval and a pause that cannot run" {
+    let w = payment()?
+    let p = Progress { state: Payment { payee: "Ada", ready: true, decision: .Approved }, position: w.graph.graph().position(3), pause: Option<Pause>.None }
+    p.position.outcomes.push(blood_graph.Outcome.Plain)
+    p.position.outcomes.push(blood_graph.Outcome.Branch("approved"))
+    assert !opens_as_corrupt(w, p)?
+    for decision in [Decision.Waiting, Decision.Denied] {
+        let forged = p.clone()
+        forged.state.decision = decision
+        assert opens_as_corrupt(w, forged)?
+    }
+    let ended = p.clone()
+    ended.position.outcomes.push(blood_graph.Outcome.Plain)
+    ended.pause = .Some(Pause { name: "approve-payment", id: "x" })
+    assert opens_as_corrupt(w, ended)?
+    let short = payment()?
+    short.limit = 2
+    let exhausted = p.clone()
+    exhausted.position.limit = 2
+    exhausted.pause = .Some(Pause { name: "approve-payment", id: "x" })
+    assert opens_as_corrupt(short, exhausted)?
+}
+
+test "a run keeps the mode it started with" {
+    let w = counter(8)?
+    let durable = w.start(thread("t"), "a", Counter { target: 1 })
+    let skipped = provide { Observer.Silent } {
+        try {
+            let _ = w.run_ephemeral<Count, Counter, std.tasks.NoError>(mut durable) { t, s => count(t.tag, s) }?
+            false
+        } catch {
+            Error.WrongMode => true,
+            _ => ?
+        }
+    }
+    let calls: u64 = 0
+    let ephemeral = w.start_ephemeral("e", Counter { target: 1 })
+    let saved = provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        try {
+            let _ = drive(w, mut ephemeral, mut calls)?
+            false
+        } catch {
+            Error.WrongMode => true,
+            _ => ?
+        }
+    }
+    assert skipped && saved && calls == 0
+}
+
+priv fn send_once(w: Workflow<Step>, mut r: Run<Payment>, mut keys: Vec<str>, mut tries: u64) -> Status needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error, Offline } {
+    w.run<Step, Payment, Offline>(mut r) { t, s =>
+        if t.tag == .Send {
+            tries += 1
+            if !keys.contains(t.key) { keys.push(t.key.clone()) }
+        }
+        let ignored: u64 = 0
+        pay(t.tag, s, true, mut ignored)?
+    }?
+}
+
+test "a process lost between an effect and its save repeats the effect with the same key" {
+    // Commits: start, prepare, pause, answer, approve, send.
+    let w = payment()?
+    let sends: u64 = 0
+    let tries: u64 = 0
+    let keys = Vec<str>.new()
+    provide { blood_checkpoint.Checkpointer.Memory, blood_checkpoint.Checkpointer.Faulty(.BeforeCommit, 6), Observer.Silent } {
+        paused(w, mut sends)?
+        let r = open_payment(w, "b")?
+        r.answer(waiting(r)?) { mut s => s.decision = .Approved }?
+        let lost = try {
+            let _ = send_once(w, mut r, mut keys, mut tries)?
+            false
+        } catch {
+            blood_checkpoint.Error.Unavailable => true,
+            _ => ?
+        }
+        assert lost && tries == 1 && !r.state().sent
+        let restarted = open_payment(w, "c")?
+        assert send_once(w, mut restarted, mut keys, mut tries)? == Status.Finished
+        assert tries == 2 && keys.len() == 1
+    }
+}
+
+test "every visit of a node in a loop has its own key" {
+    let w = counter(8)?
+    let durable = Vec<str>.new()
+    let quick = Vec<str>.new()
+    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Counter { target: 2 })
+        let _ = w.run<Count, Counter, std.tasks.NoError>(mut r) { t, s =>
+            assert !durable.contains(t.key)
+            durable.push(t.key.clone())
+            count(t.tag, s)
+        }?
+        let e = w.start_ephemeral("e", Counter { target: 2 })
+        let _ = w.run_ephemeral<Count, Counter, std.tasks.NoError>(mut e) { t, s =>
+            assert !quick.contains(t.key)
+            quick.push(t.key.clone())
+            count(t.tag, s)
+        }?
+    }
+    assert durable.len() == 4 && quick.len() == 4
+}
+
+test "an old approval does not fit a later pause with the same name" {
+    let w = payment()?
+    let sends: u64 = 0
+    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        paused(w, mut sends)?
+        let r = open_payment(w, "b")?
+        let first = waiting(r)?
+        r.answer(first) { mut s => s.decision = .Approved }?
+        assert drive_payment(w, mut r, true, mut sends)? == Status.Finished && sends == 1
+        w.again(mut r) { mut s => s = Payment { payee: "Mallory" } }?
+        let _ = drive_payment(w, mut r, true, mut sends)?
+        let second = waiting(r)?
+        assert second.name == first.name && second.id != first.id
+        assert refusal(mut r, first) == Option.Some(Error.WrongPause)
+        let later = open_payment(w, "c")?
+        assert refusal(mut later, first) == Option.Some(Error.WrongPause) && refusal(mut later, second) is .None
+        assert sends == 1
+    }
+}
+
+test "a node that pauses twice in memory gets two different pauses" {
+    let w = payment()?
+    provide { Observer.Silent } {
+        let r = w.start_ephemeral("e", Payment { payee: "Ada" })
+        let ids = Vec<str>.new()
+        for _ in 0..2 {
+            let _ = w.run_ephemeral<Step, Payment, std.tasks.NoError>(mut r) { t, s => (s.clone(), if t.tag == .Approve { .Pause("approve-payment") } else { .Next(.Plain) }) }?
+            let pause = waiting(r)?
+            assert !ids.contains(pause.id)
+            ids.push(pause.id.clone())
+            r.answer(waiting(r)?) { mut s => s.ready = true }?
+        }
+    }
+}
+
+test "another workflow cannot save or continue a run" {
+    let w = payment()?
+    let other = payment()?
+    other.codec.identity.policy_version = 2
+    let same_name = payment()?
+    same_name.limit = 9
+    let sends: u64 = 0
+    provide { blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        paused(w, mut sends)?
+        let r = open_payment(w, "b")?
+        r.answer(waiting(r)?) { mut s => s.decision = .Approved }?
+        let refused = try {
+            let _ = drive_payment(other, mut r, true, mut sends)?
+            false
+        } catch {
+            Error.WrongWorkflow => true,
+            _ => ?
+        }
+        let changed = try {
+            let _ = drive_payment(same_name, mut r, true, mut sends)?
+            false
+        } catch {
+            blood_graph.Error { kind, .. } => kind == .Incompatible,
+            _ => ?
+        }
+        assert refused && changed && sends == 0
+        assert open_payment(w, "c")?.state().decision == .Waiting
+        assert drive_payment(w, mut r, true, mut sends)? == Status.Finished && sends == 1
+    }
+}

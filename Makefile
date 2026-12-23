@@ -1,0 +1,42 @@
+BLOOD := $(if $(wildcard .blood/bin/blood),.blood/bin/blood,blood)
+
+.PHONY: test
+test:
+	$(BLOOD) check
+	$(BLOOD) test
+
+.PHONY: lint
+lint:
+	$(BLOOD) lint $(patsubst %/package.blood,%,$(wildcard pkg/*/package.blood pkg/*/*/package.blood apps/*/package.blood examples/*/package.blood))
+
+.PHONY: test-graph
+test-graph:
+	$(BLOOD) check pkg/blood_graph
+	$(BLOOD) lint pkg/blood_graph
+	$(BLOOD) test pkg/blood_graph
+
+# Kill a durable program at random moments, on the real disk.
+.PHONY: test-crash
+test-crash:
+	mkdir -p bin
+	$(BLOOD) build crash_test.main -o ./bin/crash-test
+	./bin/crash-test kill file 5
+	./bin/crash-test kill sqlite 5
+
+# Random workflows with failing saves, crashes and restarts, on every saver.
+.PHONY: soak
+soak:
+	$(BLOOD) test apps/crash-test -k 'storm in memory' --seeds 0:1000
+	$(BLOOD) test apps/crash-test -k 'storm in files' --seeds 0:150
+	$(BLOOD) test apps/crash-test -k 'storm in SQLite' --seeds 0:12
+	$(BLOOD) test pkg/blood_graph -k 'saving and restoring' --seeds 0:64
+
+# Blood stops a test run when another one starts, so all test runs share one job.
+.PHONY: tests
+tests:
+	$(MAKE) test
+	$(MAKE) soak
+
+# `make -j3 verify` runs the parts at the same time.
+.PHONY: verify
+verify: lint tests test-crash

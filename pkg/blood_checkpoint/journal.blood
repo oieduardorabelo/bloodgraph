@@ -1,0 +1,85 @@
+namespace blood_checkpoint
+
+pub struct TaskResult {
+    pub task: str,
+    pub payload: Payload,
+}
+
+/// Results of parallel tasks that wait for their join. `parent` is the revision they all started from.
+pub shareable service TaskJournal {
+    /// In no fixed order.
+    fn completed(key: Key, parent: Revision) -> Vec<TaskResult> fails { Error };
+    /// The first result of a task wins. Returns the one that stands.
+    fn record(key: Key, parent: Revision, task: str, payload: Payload) -> Payload fails { Error };
+    /// Drop the results of parents older than this one. Repeat it after a failure.
+    fn forget(key: Key, before: Revision) fails { Error };
+}
+
+pub layer TaskJournal.Disabled: TaskJournal {
+    fn completed(key: Key, parent: Revision) -> Vec<TaskResult> fails { Error } { fail Error.Disabled }
+    fn record(key: Key, parent: Revision, task: str, payload: Payload) -> Payload fails { Error } { fail Error.Disabled }
+    fn forget(key: Key, before: Revision) fails { Error } { fail Error.Disabled }
+}
+
+priv struct Entry {
+    key: Key,
+    parent: Revision,
+    result: TaskResult,
+}
+
+/// Lives as long as its `provide` block. Safe to share between tasks.
+pub layer TaskJournal.Memory: TaskJournal {
+    let entries: std.sync.Shared<std.sync.Mutex<Vec<Entry>>> = std.sync.Shared.new_mutex<Vec<Entry>>([])
+
+    fn completed(key: Key, parent: Revision) -> Vec<TaskResult> fails { Error } {
+        std.sync.Shared.with_mutex(entries, |mut all: Vec<Entry>| -> Vec<TaskResult> {
+            let out = Vec<TaskResult>.new()
+            for e in all { if e.key == key && e.parent == parent { out.push(e.result.clone()) } }
+            out
+        })
+    }
+
+    fn record(key: Key, parent: Revision, task: str, payload: Payload) -> Payload fails { Error } {
+        std.sync.Shared.with_mutex(entries) { mut all => record_in(mut all, key, parent, task, payload) }
+    }
+
+    fn forget(key: Key, before: Revision) fails { Error } {
+        std.sync.Shared.with_mutex(entries, |mut all: Vec<Entry>| -> () {
+            let kept = Vec<Entry>.new()
+            for e in all { if e.key != key || e.parent.number >= before.number { kept.push(e.clone()) } }
+            all = kept
+        })
+    }
+}
+
+priv fn record_in(mut all: Vec<Entry>, key: Key, parent: Revision, task: str, payload: Payload) -> Payload {
+    for e in all {
+        if e.key == key && e.parent == parent && e.result.task == task { return e.result.payload.clone() }
+    }
+    all.push(Entry { key: key.clone(), parent, result: TaskResult { task: task.clone(), payload: payload.clone() } })
+    payload.clone()
+}
+
+/// Record number `at`, counted from 1, hits the fault once.
+pub layer TaskJournal.Faulty(fault: Fault, at: u64): TaskJournal needs { TaskJournal } {
+    let records: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn completed(key: Key, parent: Revision) -> Vec<TaskResult> fails { Error } { TaskJournal.completed(key, parent)? }
+
+    fn record(key: Key, parent: Revision, task: str, payload: Payload) -> Payload fails { Error } {
+        let number = std.sync.Shared.with_mutex(records, |mut n: u64| -> u64 {
+            n += 1
+            n
+        })
+        if number != at { return TaskJournal.record(key, parent, task, payload)? }
+        match fault {
+            .BeforeCommit => fail Error.Unavailable,
+            .LostAcknowledgement => {
+                let _ = TaskJournal.record(key, parent, task, payload)?
+                fail Error.CommitUnknown
+            }
+        }
+    }
+
+    fn forget(key: Key, before: Revision) fails { Error } { TaskJournal.forget(key, before)? }
+}

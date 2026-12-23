@@ -1,0 +1,156 @@
+<div align="center">
+
+# BloodGraph
+
+**Durable workflows that survive a crash.**
+
+[Example](#example) · [Compared to LangGraph](#compared-to-langgraph) · [Guide](docs/guide.md) · [Design](docs/design.md) · [Roadmap](docs/roadmap.md)
+
+</div>
+
+> [!WARNING]
+> **BloodGraph is version 0.0.1 and Blood itself is early pre-alpha.** The API will change without backward compatibility.
+> Do not use it in production.
+
+BloodGraph is a low-level workflow runtime for [Blood](https://github.com/anomalyco/blood). It takes the ideas of
+[LangGraph](https://github.com/langchain-ai/langgraph) and builds them for a typed, native language: you connect plain
+functions in a graph, and the runtime saves every step.
+
+- **Durable.** With a disk saver, the next step starts only after the last one is saved. Kill the process at any moment and
+  resume the run: it continues.
+- **Safe retries.** Every step gets a stable key. Send it to a service that
+  supports idempotency keys, and a repeat after a crash does nothing.
+- **Human in the loop.** A step can pause for days. The answer can come from another process, and it works only once.
+- **Parallel work.** Fan out to many workers, limit how many run, and join in a fixed order. A worker whose result is
+  saved does not run again after a crash.
+- **Child graphs.** Each child has its own state and saves. When a child asks a question, its parent waits.
+- **Time travel.** Keep all revisions, look at an old state and fork a new run from it.
+- **Checked before it runs.** Missing routes, unreachable nodes, dead ends and steps without a handler are errors before the
+  first step.
+- **One native program.** No server and no interpreter. Save in plain files or in one SQLite file.
+
+## Example
+
+A refund that needs a manager from 50.00. This is the core of [examples/refund](examples/refund/main.blood):
+
+```rust
+let g = blood_graph.StateGraph {}
+g.add_node("check", "Check amount", ["small", "large"])
+g.add_node("approve", "Ask a manager", ["yes", "no"])
+g.add_node("pay", "Pay", [])
+g.add_edge(blood_graph.START, "check")
+g.branch("check", "small", "pay")
+g.branch("check", "large", "approve")
+g.branch("approve", "yes", "pay")
+g.branch("approve", "no", blood_graph.END)
+g.add_edge("pay", blood_graph.END)
+```
+
+`refund graph` draws the compiled graph:
+
+```mermaid
+flowchart TD
+    n0(["START"])
+    n1["Check amount"]
+    n2["Ask a manager"]
+    n3["Pay"]
+    n4(["END"])
+    n0 --> n1
+    n1 -->|"small"| n3
+    n1 -->|"large"| n2
+    n2 -->|"yes"| n3
+    n2 -->|"no"| n4
+    n3 --> n4
+```
+
+A handler gets the state and returns the next state and where to go:
+
+```rust
+match t.tag {
+    .Check => (s, .Next(.Branch(if s.cents < 5000 { "small" } else { "large" }))),
+    .Approve => match s.decision {
+        .Open => (s, .Pause("manager")),
+        .Approved => (s, .Next(.Branch("yes"))),
+        .Denied => (s, .Next(.Branch("no"))),
+    },
+    .Pay => {
+        // A bank would get `t.key`. It is the same after a crash, so the bank can ignore a repeat.
+        std.sys.Stdio.write_out("pay ${s.cents} cents, key ${t.key}\n")?
+        (s, .Next(.Plain))
+    }
+}
+```
+
+Each command below is a new process:
+
+```console
+$ refund start r2 90000
+waiting for manager
+$ refund approve r2
+pay 90000 cents, key ["r2","5","pay/0"]
+finished
+$ refund approve r2
+finished
+```
+
+The second approval does not pay again.
+
+## Get started
+
+Install [Blood 0.0.19](https://github.com/anomalyco/blood#get-started), then in a clone of
+this repository:
+
+```sh
+blood pkg fetch
+blood run refund.main -- start r1 90000
+blood run refund.main -- approve r1
+```
+
+A second example, [wordcount](examples/wordcount/main.blood), works in parallel. The [guide](docs/guide.md) explains the rest.
+
+Or give this prompt to your coding agent:
+
+```text
+Read AGENTS.md and examples/refund, then build me a BloodGraph workflow that ...
+```
+
+## Compared to LangGraph
+
+| | BloodGraph | LangGraph |
+|---|---|---|
+| When a step is saved | Always before the next step starts | You choose [`sync`, `async` or `exit`](https://docs.langchain.com/oss/python/langgraph/checkpointers#durability-modes). In JavaScript even `sync` [can lose recent steps](https://docs.langchain.com/oss/javascript/langgraph/checkpointers#durability-modes) in a crash. |
+| Key for safe retries | Every step has one | You [create it and save it](https://docs.langchain.com/oss/python/langgraph/fault-tolerance#protect-side-effects-with-an-idempotency-key) before the effect |
+| Types | Steps, state and errors are checked by the compiler. Route names are checked when the graph is built and when a step returns. | Python or JavaScript, with optional type checks |
+| Program | One native file | Python or Node.js |
+| Savers | Memory, files, SQLite | Memory, SQLite, Postgres and more |
+| Token streaming, model and tool packages | Not yet | Yes |
+| Hosting and tracing products | No | Yes, LangSmith |
+| Used in production | No | Yes, by many companies |
+
+Need Postgres, streaming or ready-made agents today? Use LangGraph.
+
+## Why trust it?
+
+`make -j3 verify` runs all of this offline:
+
+- A real program is killed up to 30 times per run, on both savers. It must continue, not start
+  over, and end with the same result and the same effect keys as a run without kills.
+- 1162 random workflows run with failing saves, crashes and two competing processes, simulated in one. An independent model says how each
+  must end.
+- One contract tests every saver. A new saver must pass the same checks.
+
+A power loss is not tested yet.
+
+## Packages
+
+| Package | Purpose |
+|---|---|
+| [`blood_graph`](pkg/blood_graph/) | Graph, checks, step limit, SVG and Mermaid. Pure, no host access. |
+| [`blood_runner`](pkg/blood_runner/) | Runs handlers and saves every step |
+| [`blood_checkpoint`](pkg/blood_checkpoint/) | Saver contract, memory layers and tests for new savers |
+| [`blood_checkpoint.file`](pkg/blood_checkpoint/file/) | Saves in files |
+| [`blood_checkpoint.sqlite`](pkg/blood_checkpoint/sqlite/) | Saves in one SQLite file |
+
+## License
+
+[MIT](LICENSE). BloodGraph is not made by the Blood or LangChain teams.

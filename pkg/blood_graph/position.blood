@@ -1,0 +1,55 @@
+namespace blood_graph
+
+/// Routing history only. The caller stores its own state.
+@derive(std.Json)
+pub struct Position {
+    pub format: u64,
+    pub topology: Vec<str>,
+    pub limit: u64,
+    pub outcomes: Vec<Outcome>,
+}
+
+priv fn topology(c: Compiled) -> Vec<str> {
+    let rows = Vec<str>.new()
+    for edge in c.graph.edges {
+        let row: Vec<str> = [edge.source.clone(), edge.outcome.clone(), edge.target.clone()]
+        rows.push(std.json.encode(row))
+    }
+    // Task order decides the order of updates, so it is part of the topology.
+    for f in c.graph.fans {
+        let row: Vec<str> = [if f.kind == .Fixed { "fan" } else { "each" }, f.source.clone(), f.outcome.clone(), f.join.clone()]
+        for task in f.tasks { row.push(task.clone()) }
+        rows.push(std.json.encode(row))
+    }
+    rows.sort()
+    rows
+}
+
+/// Format 1 holds single nodes. Format 2 can also hold joined tasks.
+priv fn format(c: Compiled) -> u64 { if c.graph.fans.len() == 0 { 1 } else { 2 } }
+
+pub fn Compiled.position(c: Compiled, limit: u64) -> Position {
+    Position { format: format(c), topology: topology(c), limit, outcomes: [] }
+}
+
+pub fn Cursor.remaining(s: Cursor) -> u64 { s.remaining }
+
+/// Replays routes only. Pass the original limit, so a saved run cannot gain steps.
+pub fn Compiled.restore(c: Compiled, saved: Position, limit: u64) -> Cursor fails { Error } {
+    if saved.format != format(c) || saved.limit != limit || saved.outcomes.len() > limit || saved.topology != topology(c) {
+        fail Error { kind: .Incompatible, reason: "Incompatible graph position" }
+    }
+    let cursor = c.start(limit)
+    for outcome in saved.outcomes {
+        cursor = c.transition(cursor, outcome)?
+    }
+    cursor
+}
+
+/// Replays the whole prefix on each call, so keep runs short.
+pub fn Compiled.record(c: Compiled, mut p: Position, limit: u64, outcome: Outcome) -> Cursor fails { Error } {
+    let current = c.restore(p, limit)?
+    let candidate = c.transition(current, outcome)?
+    p.outcomes.push(outcome.clone())
+    candidate
+}

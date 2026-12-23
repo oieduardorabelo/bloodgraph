@@ -1,0 +1,201 @@
+namespace blood_runner
+
+priv enum Work<U> { Finished(Vec<blood_graph.Write<U>>), Paused(Vec<Pause>) }
+
+pub struct Done<U> {
+    priv task: str,
+    priv batch: str,
+    priv result: Work<U>,
+    priv unsaved: Option<blood_checkpoint.Error>,
+}
+
+/// Not saved: a restart of a durable run repeats the task. Use it for cheap pure work.
+pub fn Ticket.done<T, U>(t: Ticket<T>, move writes: Vec<blood_graph.Write<U>>) -> Done<U> {
+    Done { task: t.task.clone(), batch: t.step.clone(), result: .Finished(writes), unsaved: .None }
+}
+
+/// The child graphs of this task wait for answers. Nothing is saved for this task and its siblings go on.
+pub fn Ticket.wait<T, U>(t: Ticket<T>, pauses: Vec<Pause>) -> Done<U> {
+    Done { task: t.task.clone(), batch: t.step.clone(), result: .Paused(pauses.clone()), unsaved: .None }
+}
+
+priv fn Workflow.save_task<T, U: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, writes: Vec<blood_graph.Write<U>>) -> Vec<blood_graph.Write<U>> needs { blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
+    let .Some(p) = t.parent.clone() else { fail blood_checkpoint.Error.Disabled }
+    // Another workflow would save bytes that the owner of this task cannot read or replace.
+    if p.identity != w.codec.identity { fail blood_checkpoint.Error.Incompatible }
+    // A saved mistake would come back after every restart. The join reports it.
+    blood_graph.check_writes(w.fields, writes) catch { blood_graph.Error { .. } => fail blood_checkpoint.Error.Incompatible }
+    let payload = w.codec.encode(writes)?
+    let stands = blood_checkpoint.TaskJournal.record(p.key, p.revision, t.task, payload) catch {
+        // Another process may have saved its result first.
+        blood_checkpoint.Error.CommitUnknown => blood_checkpoint.TaskJournal.record(p.key, p.revision, t.task, payload)?,
+        _ => ?
+    }
+    w.codec.decode<Vec<blood_graph.Write<U>>>(stands)?
+}
+
+/// Save the result now, on the thread that did the work. If another process was first, its result
+/// counts. If the save fails, this result still counts here and the observer gets `SaveFailed`.
+pub fn Workflow.record<T, U: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, move writes: Vec<blood_graph.Write<U>>) -> Done<U> needs { blood_checkpoint.TaskJournal } {
+    let saved = try w.save_task<T, U>(t, writes)
+    match move saved {
+        .Ok(first) => Done { task: t.task.clone(), batch: t.step.clone(), result: .Finished(first), unsaved: .None },
+        .Err(e) => Done { task: t.task.clone(), batch: t.step.clone(), result: .Finished(writes), unsaved: .Some(e) },
+    }
+}
+
+/// `Out` tasks are with the app until the next `settle`.
+priv enum Slot<U> { Waiting, Out, Back(Work<U>) }
+
+/// The parallel step of a run. The app owns threads and cancellation, for example with
+/// `std.tasks.par_map(batch.next(4)?) { t => ... }`. Keep the batch to retry failed tasks. After a
+/// cancelled wave of a durable run `open` it again, because a task may have saved its result.
+/// Use one process per run. Two processes cannot both save a join, but both run its tasks.
+pub struct Batch<T, U> {
+    priv id: str,
+    priv step: u64,
+    priv tickets: Vec<Ticket<T>>,
+    priv slots: Vec<Slot<U>>,
+}
+
+pub fn Workflow.open<T: std.Clone, S, U: std.Json>(w: Workflow<T>, r: Run<S>) -> Batch<T, U> needs { blood_checkpoint.TaskJournal, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+    let b = new_batch<T, S, U>(w, r)?
+    let .Some(p) = parent_of(r) else { fail Error.WrongMode }
+    blood_checkpoint.TaskJournal.forget(p.key, p.revision)?
+    for saved in blood_checkpoint.TaskJournal.completed(p.key, p.revision)? {
+        let place = Option<u64>.None
+        for i in 0..b.tickets.len() { if b.tickets[i].task == saved.task { place = .Some(i) } }
+        let .Some(i) = place else { fail blood_checkpoint.Error.Corrupt }
+        b.slots[i] = .Back(.Finished(w.codec.decode<Vec<blood_graph.Write<U>>>(saved.payload)?))
+    }
+    for i in 0..b.tickets.len() {
+        if b.slots[i] is .Back(_) { Observer.emit(.Recovered { node: b.tickets[i].task.clone(), step: b.step }) }
+    }
+    b
+}
+
+pub fn Workflow.open_ephemeral<T: std.Clone, S, U>(w: Workflow<T>, r: Run<S>) -> Batch<T, U> fails { blood_graph.Error, Error } {
+    if r.mode is .Durable { .. } { fail Error.WrongMode }
+    new_batch<T, S, U>(w, r)?
+}
+
+priv fn new_batch<T: std.Clone, S, U>(w: Workflow<T>, r: Run<S>) -> Batch<T, U> fails { blood_graph.Error, Error } {
+    expect_workflow<T, S>(w, r)?
+    if r.pending.is_some() { fail Error.Unsettled }
+    let ready = w.graph.graph().restore(r.confirmed.position, w.limit)?.ready()?
+    let .Tasks(nodes) = ready else { fail Error.NotParallel }
+    let b = Batch<T, U> { id: step_id(r), step: r.confirmed.position.outcomes.len(), tickets: [], slots: [] }
+    for i in 0..nodes.len() {
+        b.tickets.push(new_ticket<T, S>(w, r, nodes[i], i)?)
+        b.slots.push(.Waiting)
+    }
+    b
+}
+
+/// The next unfinished tasks in declared order, at most `active`. Settle them before you ask again.
+/// Empty means that the batch can join, unless `pauses` has open questions.
+pub fn Batch.next<T: std.Clone, U>(mut b: Batch<T, U>, active: u64) -> Vec<Ticket<T>> needs { Observer } fails { Error } {
+    if active == 0 { fail Error.NoCapacity }
+    if b.out() > 0 { fail Error.Unsettled }
+    let tickets = Vec<Ticket<T>>.new()
+    for i in 0..b.tickets.len() {
+        if tickets.len() == active { break }
+        if !(b.slots[i] is .Waiting) { continue }
+        Observer.emit(.Started { node: b.tickets[i].task.clone(), step: b.step })
+        b.slots[i] = .Out
+        tickets.push(b.tickets[i].clone())
+    }
+    tickets
+}
+
+/// Open questions of all child graphs, in declared task order. Get the answers and `wake` the batch.
+pub fn Batch.pauses<T, U>(b: Batch<T, U>) -> Vec<Pause> {
+    let open = Vec<Pause>.new()
+    for slot in b.slots { if slot is .Back(.Paused(list)) { for p in list { open.push(p.clone()) } } }
+    open
+}
+
+/// Finished tasks keep their results.
+pub fn Batch.wake<T, U>(mut b: Batch<T, U>) {
+    for i in 0..b.slots.len() { if b.slots[i] is .Back(.Paused(_)) { b.slots[i] = .Waiting } }
+}
+
+priv fn Batch.out<T, U>(b: Batch<T, U>) -> u64 {
+    let count: u64 = 0
+    for slot in b.slots { if slot is .Out { count += 1 } }
+    count
+}
+
+priv fn Batch.owner<T, U>(b: Batch<T, U>, task: str, batch: str, taken: Vec<u64>) -> Option<u64> {
+    if batch != b.id { return .None }
+    for i in 0..b.tickets.len() {
+        if b.tickets[i].task == task { return if b.slots[i] is .Out && !taken.contains(i) { .Some(i) } else { .None } }
+    }
+    .None
+}
+
+/// Keeps finished results and returns the first error. Tasks without a result can run again.
+/// A set with a wrong result is refused as a whole.
+pub fn Batch.settle<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U>, E>>) -> Option<E> needs { Observer } fails { Error } {
+    if results.len() > b.out() { fail Error.WrongBatch }
+    let taken = Vec<u64>.new()
+    for result in results {
+        if result is .Ok(done) {
+            let .Some(i) = b.owner(done.task, done.batch, taken) else { fail Error.WrongBatch }
+            if done.result is .Paused(pauses) && pauses.len() == 0 { fail Error.NotPaused }
+            taken.push(i)
+        }
+    }
+    let failure = Option<E>.None
+    let place: u64 = 0
+    for result in move results {
+        match move result {
+            .Ok(done) => {
+                let Done { result, unsaved, .. } = move done
+                if unsaved is .Some(error) { Observer.emit(.SaveFailed { step: b.step, error }) }
+                b.slots[taken[place]] = .Back(result)
+                place += 1
+            }
+            .Err(e) => { if failure is .None { failure = .Some(e) } }
+        }
+    }
+    for i in 0..b.slots.len() {
+        let node = b.tickets[i].task.clone()
+        if b.slots[i] is .Out {
+            b.slots[i] = .Waiting
+            Observer.emit(.Failed { node, step: b.step })
+        } else if taken.contains(i) {
+            match b.slots[i] {
+                .Back(.Finished(_)) => Observer.emit(.Returned { node, step: b.step }),
+                .Back(.Paused(pauses)) => { for p in pauses { Observer.emit(.Paused { pause: p.name.clone() }) } }
+                _ => (),
+            }
+        }
+    }
+    failure
+}
+
+/// `apply` gets every write in declared task order. The next `run` saves state and route together.
+pub fn Workflow.join<T, S: std.Clone, U: std.Clone>(w: Workflow<T>, mut r: Run<S>, b: Batch<T, U>, apply: |S, blood_graph.Write<U>| -> S from {}) needs { Observer } fails { blood_graph.Error, Error } {
+    expect_workflow<T, S>(w, r)?
+    if r.pending.is_some() { fail Error.Unsettled }
+    if b.id != step_id(r) { fail Error.WrongBatch }
+    let writes = Vec<blood_graph.Write<U>>.new()
+    for slot in b.slots {
+        let .Back(.Finished(list)) = slot else { fail Error.Unsettled }
+        for write in list { writes.push(blood_graph.Write { field: write.field.clone(), value: write.value.clone() }) }
+    }
+    let next = r.confirmed.clone()
+    try {
+        let _ = w.graph.graph().record(mut next.position, w.limit, .Joined(b.tickets.len()))?
+        blood_graph.check_writes(w.fields, writes)?
+    } catch {
+        e => {
+            Observer.emit(.Stopped { step: b.step, kind: e.kind })
+            fail e
+        }
+    }
+    for write in writes { next.state = apply(next.state, write) }
+    r.pending = .Some(next)
+    Observer.emit(.Joined { step: b.step, tasks: b.tickets.len() })
+}

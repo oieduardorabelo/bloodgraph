@@ -1,0 +1,14 @@
+/// Kills a durable program at random moments and runs random workflows under failures.
+Package {
+    name: "crash-test"
+    version: "0.0.1"
+    entry: "crash_test.main"
+    caps: [.Fs, .Stdio, .Scheduler, .Clock, .Env, .Process]
+    deps: [
+        Dep { name: "blood_graph", caps: [] }
+        Dep { name: "blood_checkpoint", caps: [] }
+        Dep { name: "blood_checkpoint.file", caps: [.Fs] }
+        Dep { name: "blood_checkpoint.sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "blood_runner", caps: [] }
+    ]
+}

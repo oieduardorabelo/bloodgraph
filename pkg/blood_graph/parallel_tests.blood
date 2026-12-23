@@ -1,0 +1,237 @@
+namespace blood_graph
+
+// plan -> (north, south, west) -> merge -> END
+priv fn survey(tasks: Vec<str>) -> StateGraph {
+    let g = StateGraph {}
+    g.add_node("plan", "Plan", [])
+    for t in ["north", "south", "west"] { g.add_node(t, t, []) }
+    g.add_node("merge", "Merge", [])
+    g.add_edge(START, "plan")
+    g.fan_out(.Fixed, "plan", "", tasks, "merge")
+    g.add_edge("merge", END)
+    g
+}
+
+priv fn all() -> Vec<str> { ["north", "south", "west"] }
+
+priv fn kind_of(g: StateGraph) -> Option<Error.Kind> {
+    let _ = g.compile() catch { Error { kind, .. } => return .Some(kind) }
+    .None
+}
+
+priv fn moved(c: Compiled, s: Cursor, outcome: Outcome) -> Option<Error.Kind> {
+    let _ = c.transition(s, outcome) catch { Error { kind, .. } => return .Some(kind) }
+    .None
+}
+
+priv fn names(s: Cursor) -> Vec<str> fails { Error } {
+    let out = Vec<str>.new()
+    match s.ready()? {
+        .End => {}
+        .Node(id) => { out.push(id.name()) }
+        .Tasks(ids) => { for id in ids { out.push(id.name()) } }
+    }
+    out
+}
+
+test "a fan-out makes its tasks ready in declared order and joins once" {
+    let c = survey(all()).compile()?
+    let first = c.start(5)
+    assert names(first)? == ["plan"]
+    assert c.definition().route("plan", "") is .None && c.definition().route("north", "") == Option.Some("merge")
+    let fanned = c.transition(first, .Plain)?
+    assert names(fanned)? == all() && fanned.remaining() == 4
+    for early in [Outcome.Plain, Outcome.Joined(2), Outcome.Joined(4), Outcome.Branch("north")] {
+        assert moved(c, fanned, early) == Option.Some(Error.Kind.UnknownOutcome)
+    }
+    let joined = c.transition(fanned, .Joined(3))?
+    assert names(joined)? == ["merge"] && joined.remaining() == 1
+    assert moved(c, joined, .Joined(3)) == Option.Some(Error.Kind.UnknownOutcome)
+    assert names(c.transition(joined, .Plain)?)?.len() == 0
+}
+
+test "a sequential reader refuses a fan-out instead of picking one task" {
+    let c = survey(all()).compile()?
+    let fanned = c.transition(c.start(5), .Plain)?
+    let kind = try {
+        let _ = fanned.next()?
+        Option<Error.Kind>.None
+    } catch { Error { kind, .. } => Option.Some(kind) }
+    assert kind == Option.Some(Error.Kind.Parallel)
+}
+
+test "a fan-out needs steps for all its tasks before one starts" {
+    let c = survey(all()).compile()?
+    let short = c.transition(c.start(3), .Plain)?
+    assert short.remaining() == 2
+    let kind = try {
+        let _ = short.ready()?
+        Option<Error.Kind>.None
+    } catch { Error { kind, .. } => Option.Some(kind) }
+    assert kind == Option.Some(Error.Kind.Exhausted)
+    assert moved(c, short, .Joined(3)) == Option.Some(Error.Kind.Exhausted)
+    let exact = c.transition(c.start(4), .Plain)?
+    assert c.transition(exact, .Joined(3))?.remaining() == 0
+}
+
+test "a branch can fan out and another branch can skip it" {
+    let g = StateGraph {}
+    g.add_node("choose", "Choose", ["both", "none"])
+    g.add_node("left", "Left", [])
+    g.add_node("right", "Right", [])
+    g.add_edge(START, "choose")
+    g.fan_out(.Fixed, "choose", "both", ["left", "right"], END)
+    g.branch("choose", "none", END)
+    let c = g.compile()?
+    let fanned = c.transition(c.start(3), .Branch("both"))?
+    assert names(fanned)? == ["left", "right"]
+    assert c.transition(fanned, .Joined(2))?.ready()? == Ready.End
+    assert c.transition(c.start(3), .Branch("none"))?.ready()? == Ready.End
+}
+
+test "compile rejects fan-outs a cursor could enter or leave halfway" {
+    assert kind_of(survey(all())) is .None
+    let empty = survey([])
+    let twice = survey(["north", "north", "south", "west"])
+    let itself = survey(["north", "south", "west", "merge"])
+    let entered = survey(all())
+    entered.add_node("other", "Other", [])
+    entered.add_edge("other", "north")
+    let looped = survey(["north", "south"])
+    looped.add_edge("west", "north")
+    let extra = survey(["north", "south"])
+    extra.add_edge("plan", "west")
+    extra.add_edge("west", "merge")
+    let left = survey(all())
+    left.add_edge("north", END)
+    let started = StateGraph {}
+    started.add_node("a", "A", [])
+    started.add_node("b", "B", [])
+    started.fan_out(.Fixed, START, "", ["a", "b"], END)
+    let doubled = survey(all())
+    doubled.fan_out(.Fixed, "plan", "", ["north", "south", "west"], "merge")
+    let branching = StateGraph {}
+    branching.add_node("plan", "Plan", [])
+    branching.add_node("task", "Task", ["again"])
+    branching.add_edge(START, "plan")
+    branching.fan_out(.Fixed, "plan", "", ["task"], END)
+    branching.branch("task", "again", "plan")
+    let crowd = StateGraph {}
+    crowd.add_node("plan", "Plan", [])
+    crowd.add_node("a", "A", [])
+    crowd.add_node("b", "B", [])
+    crowd.add_edge(START, "plan")
+    crowd.fan_out(.Spawned, "plan", "", ["a", "b"], END)
+    for g in [crowd, empty, twice, itself, entered, looped, extra, left, started, doubled, branching] {
+        assert kind_of(g) == Option.Some(Error.Kind.Topology)
+    }
+}
+
+test "a saved join restores and format 1 stays for graphs without a fan-out" {
+    let c = survey(all()).compile()?
+    let p = c.position(5)
+    assert p.format == 2
+    let _ = c.record(mut p, 5, .Plain)?
+    let _ = c.record(mut p, 5, .Joined(3))?
+    let saved = std.json.decode<Position>(std.json.encode(p))?
+    assert names(c.restore(saved, 5)?)? == ["merge"]
+    // Another task order can change the merged state.
+    let reordered = survey(["south", "north", "west"]).compile()?
+    let refused = try {
+        let _ = reordered.restore(saved, 5)?
+        false
+    } catch { Error { kind, .. } => kind == .Incompatible }
+    assert refused
+    let plain = StateGraph {}
+    plain.add_edge(START, END)
+    assert plain.compile()?.position(1).format == 1
+}
+
+test "both diagrams draw every edge of a fan-out" {
+    let c = survey(all()).compile()?
+    let text = mermaid(c)
+    for row in ["n1 --> n2", "n1 --> n3", "n1 --> n4", "n2 --> n5", "n3 --> n5", "n4 --> n5"] { assert text.contains(row) }
+    assert svg(c).contains("South") || svg(c).contains("south")
+}
+
+priv fn writes_kind(fields: Vec<Field>, writes: Vec<Write<u64>>) -> Option<Error.Kind> {
+    check_writes(fields, writes) catch { Error { kind, .. } => return .Some(kind) }
+    .None
+}
+
+test "shared fields need a reducer and unknown fields are refused" {
+    let fields: Vec<Field> = [Field { name: "winner", rule: .Single }, Field { name: "total", rule: .Reduced }]
+    let total = Write<u64> { field: "total", value: 1 }
+    let winner = Write<u64> { field: "winner", value: 1 }
+    assert writes_kind(fields, []) is .None
+    assert writes_kind(fields, [total.clone(), winner.clone(), total.clone()]) is .None
+    assert writes_kind(fields, [winner.clone(), total.clone(), winner.clone()]) == Option.Some(Error.Kind.ConflictingWrites)
+    let twice: Vec<Field> = [Field { name: "winner", rule: .Single }, Field { name: "winner", rule: .Reduced }]
+    assert writes_kind(twice, [winner.clone()]) == Option.Some(Error.Kind.Input)
+    assert writes_kind(fields, [Write<u64> { field: "typo", value: 1 }]) == Option.Some(Error.Kind.UnknownField)
+}
+
+// plan -> visit * n -> merge -> END, and "stop" leaves without workers.
+priv fn crawl() -> Compiled fails { Error } {
+    let g = StateGraph {}
+    g.add_node("plan", "Plan", ["go", "stop"])
+    g.add_node("visit", "Visit", [])
+    g.add_node("merge", "Merge", [])
+    g.add_edge(START, "plan")
+    g.fan_out(.Spawned, "plan", "go", ["visit"], "merge")
+    g.branch("plan", "stop", END)
+    g.add_edge("merge", END)
+    g.compile()?
+}
+
+test "a worker runs as often as the source asked" {
+    let c = crawl()?
+    let start = c.start(5)
+    for count in 1..=4u64 {
+        let spawned = c.transition(start, .Spawn { branch: "go", count })?
+        assert names(spawned)?.len() == count && names(spawned)?[0] == "visit" && spawned.remaining() == 4
+        assert c.transition(spawned, .Joined(count))?.remaining() == 4 - count
+        assert moved(c, spawned, .Joined(count + 1)) == Option.Some(Error.Kind.UnknownOutcome)
+    }
+    assert names(c.transition(start, .Spawn { branch: "go", count: 0 })?)? == ["merge"]
+    for count in [5u64, 0xffff_ffff_ffff_ffff] {
+        assert moved(c, start, .Spawn { branch: "go", count }) == Option.Some(Error.Kind.Exhausted)
+    }
+}
+
+test "only a worker fan-out takes a count" {
+    let c = crawl()?
+    let start = c.start(9)
+    for wrong in [Outcome.Branch("go"), Outcome.Spawn { branch: "stop", count: 1 }, Outcome.Spawn { branch: "nowhere", count: 1 }, Outcome.Spawn { branch: "", count: 1 }] {
+        assert moved(c, start, wrong) == Option.Some(Error.Kind.UnknownOutcome)
+    }
+    let fixed = survey(all()).compile()?
+    assert moved(fixed, fixed.start(9), .Spawn { branch: "", count: 3 }) == Option.Some(Error.Kind.UnknownOutcome)
+}
+
+test "a saved worker count restores and cannot grow" {
+    let c = crawl()?
+    let p = c.position(4)
+    let _ = c.record(mut p, 4, .Spawn { branch: "go", count: 3 })?
+    let saved = std.json.decode<Position>(std.json.encode(p))?
+    assert names(c.restore(saved, 4)?)?.len() == 3
+    saved.outcomes[0] = .Spawn { branch: "go", count: 4 }
+    let grown = try {
+        let _ = c.restore(saved, 4)?
+        false
+    } catch { Error { kind, .. } => kind == .Exhausted }
+    assert grown
+}
+
+test "an empty fan-out in a loop still uses up the steps" {
+    let g = StateGraph {}
+    g.add_node("plan", "Plan", ["go", "stop"])
+    g.add_node("visit", "Visit", [])
+    g.add_edge(START, "plan")
+    g.fan_out(.Spawned, "plan", "go", ["visit"], "plan")
+    g.branch("plan", "stop", END)
+    let c = g.compile()?
+    let s = c.start(3)
+    for _ in 0..3 { s = c.transition(s, .Spawn { branch: "go", count: 0 })? }
+    assert s.remaining() == 0 && moved(c, s, .Branch("stop")) == Option.Some(Error.Kind.Exhausted)
+}

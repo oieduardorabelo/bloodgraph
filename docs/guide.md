@@ -1,0 +1,91 @@
+# Guide
+
+Two programs show most of this: [refund](../examples/refund/main.blood) waits for a person, and
+[wordcount](../examples/wordcount/main.blood) works in parallel. Every signature: `blood map --sig 'blood_runner.*'`.
+
+## Build a workflow
+
+1. Add nodes and edges to a `StateGraph`. `compile` finds missing routes, unreachable nodes and dead ends.
+2. `link` pairs each node with a variant of your own enum.
+3. Put both in a `Workflow` with a `Codec`, a step limit, and the fields that parallel tasks write.
+
+The codec `Identity` holds the graph name and three versions. Raise one when old runs must not continue.
+
+## Start and continue
+
+```blood
+let run = w.resume<Step, Job>(key, invocation) { _ => true } catch {
+    blood_runner.Error.Missing => w.start(key, invocation, Job { files: files.clone() }),
+    _ => ?
+}
+```
+
+- `key` names the run. `invocation` must be new for each process, for example 16 random bytes.
+- The closure can compare the saved state with its route. Return false to refuse the save.
+- `run` continues until the end, a pause or a fan-out, and returns a `Status`.
+- After an error from the saver, call `run` again.
+
+A handler gets a `Ticket` and the state. It returns the next state and a reply: `.Next(outcome)`, `.Pause(name)` or
+`.Wait(pauses)`. Send `Ticket.key` with every external effect.
+
+## Wait for a person
+
+Reply `.Pause(name)` before any effect. The run stops with `Status.Paused(pause)`. Later, in any process:
+
+```blood
+if run.pause() is .Some(pause) {
+    run.answer(pause) { s => s.decision = if command == "approve" { .Approved } else { .Denied } }?
+}
+```
+
+The paused node then runs again and sees the new state. Each pause has a new ID, so an old answer never fits a later question.
+
+## Work in parallel
+
+`fan_out(.Fixed, ..)` starts different nodes. `fan_out(.Spawned, ..)` runs one worker node many times, and the source replies
+with the count: `.Next(.Spawn { branch: "", count })`. The run stops with `Status.Tasks`:
+
+```blood
+let batch = w.open<Step, Job, u64>(run)?
+while true {
+    let tickets = batch.next(4)?
+    if tickets.len() == 0 { break }
+    let results = std.tasks.par_map(tickets) { t => count(w, t, run.state().files) }
+    if batch.settle(results)? is .Some(reason) { fail Failed { reason } }
+}
+w.join(mut run, batch) { s, write => Job { words: s.words + write.value, ..s.clone() } }?
+```
+
+- `next(4)` hands out at most four tasks at a time.
+- A worker ends with `w.record(ticket, writes)`, which saves its result. `ticket.done(writes)` does not save it.
+- `join` applies the writes in task order. Two writes to one field need the rule `.Reduced`.
+- Each task costs one step of the limit.
+
+## Child graphs
+
+Inside a handler or worker, `child.enter(ticket, name, state)` starts or continues a run of another workflow. It has its own
+state, limit and saves. When the child stops with `Paused(pause)`, reply `.Wait([pause])`, or return `ticket.wait([pause])` from
+a worker. Then run the parent again with a handler that answers the child. For a batch call `wake` first.
+
+A handler can run many times before its child is done, so do no other effects in it. See
+[child_tests.blood](../pkg/blood_runner/child_tests.blood).
+
+## Long-lived runs
+
+- **New turn:** `again` starts a finished run over with new input and the full step limit. It keeps the state.
+- **New version:** `migrate` converts a run that another version saved. An unfinished parallel step starts again under new keys.
+- **History:** with `Retention.All`, `History.list` names old revisions, `recall` reads one and `prune` drops them.
+- **Fork:** `fork` starts a new run from an old revision. Its keys are new, so later effects happen again.
+- **Delete:** `blood_checkpoint.delete_thread` removes a run with its children, history and task results.
+
+Tests with full code: [turns and migration](../pkg/blood_runner/turn_tests.blood),
+[history and forks](../pkg/blood_runner/history_tests.blood).
+
+## Timeout, retry, stop
+
+These are plain code in a handler. [recipe_tests.blood](../pkg/blood_runner/recipe_tests.blood) has one recipe for each. Use the
+same `Ticket.key` for every attempt.
+
+## Watch a run
+
+Provide a layer for `Observer` to get an event for each step, or `Observer.Silent`. Events hold names but no state.

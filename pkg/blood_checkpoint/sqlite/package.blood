@@ -1,0 +1,11 @@
+/// Saves runs in one SQLite file.
+Package {
+    name: "blood_checkpoint.sqlite"
+    version: "0.0.1"
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Env, .Scheduler]
+    deps: [
+        Dep { name: "blood_checkpoint", caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

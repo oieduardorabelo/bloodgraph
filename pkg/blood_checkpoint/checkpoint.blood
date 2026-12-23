@@ -1,0 +1,70 @@
+namespace blood_checkpoint
+
+/// `scope` is the path of nested graph names. `blood_runner` adds elements like `node/0@7`, so do not use that form.
+@derive(Eq, Hash)
+pub struct Key {
+    pub thread: str,
+    pub scope: Vec<str> = [],
+}
+
+/// Only grows for a key, even after a delete.
+@derive(Copy, Eq, Hash)
+pub struct Revision { pub number: u64 }
+
+/// What a writer expects to be stored. Also the parent of a stored record.
+@derive(Copy, Eq)
+pub enum Head { Missing, At(Revision) }
+
+/// The saver never reads the bytes. `format` names the codec of the app.
+@derive(Eq)
+pub struct Payload {
+    pub format: str,
+    pub bytes: Vec<u8>,
+}
+
+pub struct Record {
+    pub revision: Revision,
+    pub parent: Head,
+    pub write_id: str,
+    pub payload: Payload,
+}
+
+/// - `Disabled`: no saver, or a saver without this feature.
+/// - `Conflict`: the head is not the expected one.
+/// - `WriteIdReused`: the head has this write ID with other content or another parent.
+/// - `Unavailable`: nothing was written.
+/// - `Incompatible`: valid data from another format, graph, state schema or policy.
+/// - `CommitUnknown`: the write may or may not be stored. Repeat the same commit to find out.
+@derive(Copy, Eq)
+pub enum Error { Disabled, Conflict, WriteIdReused, Unavailable, Corrupt, Incompatible, PayloadTooLarge, CommitUnknown }
+
+pub shareable service Checkpointer {
+    /// An absent key is `.None`. A record that cannot be read is a failure.
+    fn latest(key: Key) -> Option<Record> fails { Error };
+    /// Publish only when the head equals `expected`. Repeating the same write while it is still
+    /// the head returns its first revision. Use a write ID that is unique per run and step.
+    /// Only the head is checked, so reuse of an older ID goes unnoticed.
+    fn commit(key: Key, expected: Head, write_id: str, payload: Payload) -> Revision fails { Error };
+    /// Delete this head and all older revisions. After a failure some of those can be gone. Savers that hold
+    /// the task results of the key drop them too. For a whole thread use `delete_thread`.
+    fn remove(key: Key, expected: Revision) fails { Error };
+    /// Keys of the thread that have a head, child graphs included, in no fixed order.
+    fn keys(thread: str) -> Vec<Key> fails { Error };
+}
+
+/// Delete a thread with its child graphs, history and task results. Stop its runs first, because an active
+/// writer can save again. Repeat it after a failure.
+pub fn delete_thread(thread: str) needs { Checkpointer, TaskJournal } fails { Error } {
+    for key in Checkpointer.keys(thread)? {
+        let .Some(r) = Checkpointer.latest(key)? else { continue }
+        TaskJournal.forget(key, Revision { number: r.revision.number + 1 })?
+        Checkpointer.remove(key, r.revision)?
+    }
+}
+
+pub layer Checkpointer.Disabled: Checkpointer {
+    fn latest(key: Key) -> Option<Record> fails { Error } { fail Error.Disabled }
+    fn commit(key: Key, expected: Head, write_id: str, payload: Payload) -> Revision fails { Error } { fail Error.Disabled }
+    fn remove(key: Key, expected: Revision) fails { Error } { fail Error.Disabled }
+    fn keys(thread: str) -> Vec<Key> fails { Error } { fail Error.Disabled }
+}

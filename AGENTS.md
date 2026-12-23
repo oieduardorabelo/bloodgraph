@@ -1,0 +1,83 @@
+# BloodGraph
+
+Durable graph workflows in Blood. **Goal:** a run killed at any moment continues with the correct state, and every external
+effect has a key that makes a repeat safe.
+
+**Scope:** the graph core, the runner and the file and SQLite savers. Agents, model providers, `Store` and `Cache` come
+later. Do not start them unless the user asks.
+
+## Route
+
+| Task | Read |
+|---|---|
+| Write Blood | `blood guide`, `blood guide std`, `blood guide traps` |
+| Names and style | `blood guide naming`, `blood guide style` |
+| Use the library | `docs/guide.md`, `examples/` |
+| Change routing, joins, child graphs or forks | `docs/design.md` |
+| Change or add a saver | `pkg/blood_checkpoint/README.md`, `pkg/blood_checkpoint/contract.blood` |
+| Failure policies: timeout, retry, graceful stop | `pkg/blood_runner/recipe_tests.blood` |
+| What is done and open | `docs/roadmap.md` |
+
+Do not guess a name or signature. Ask the compiler:
+
+```sh
+blood map --sig 'blood_runner.*'          # list a package
+blood show blood_runner.Workflow.run      # source and docs of one item
+blood show --callers blood_runner.Ticket  # who uses it
+```
+
+## Workflow
+
+```sh
+export PATH="$PWD/.blood/bin:$PATH"                       # Blood 0.0.19
+blood pkg fetch                                           # once, needs network
+blood test pkg/blood_runner -k 'part of the test title'   # inner loop
+blood check && make lint                                  # after an edit
+make -j3 verify                                           # before a commit, about one minute
+```
+
+- Test and lint targets are paths, `pkg/blood_graph`, not package names.
+- Run one `blood test` at a time. A second one stops the first (`superseded`).
+- Build targets are namespaces, `crash_test.main`.
+- A new behavior needs a test. A rule for savers belongs in `contract.blood`, so that all savers must pass it.
+- After a change in the runner or a saver, break the new rule on purpose once and see a test fail. Then restore it.
+
+## Invariants
+
+- **Save before continue.** State, route and open pause are one record. No handler starts before that record is confirmed.
+- **Never run a handler to fix a save.** After a failed save repeat the same commit.
+- **`Ticket.key` is stable.** In a durable run the same execution has the same key after a restart, and no other
+  execution has it. It holds the parent revision.
+- **A waiting parent saves nothing.** A new parent revision would give its child a new key, and the child would be lost.
+- **Revisions only grow for a key,** also after a delete. A late writer must never fit.
+- **The first task result wins.** Joins apply updates in declared task order, never in completion order.
+- **Refuse, do not repair.** Damaged or foreign data fails with `Corrupt` or `Incompatible`. It is never read as missing.
+- **`blood_graph`, `blood_runner` and `blood_checkpoint` have `caps: []`.** Only `blood_runner` imports the other two.
+- **Change of a saved format:** raise its version (`FORMAT`, `VERSION`). There is no backward compatibility before 1.0, so
+  delete the old path.
+
+## Style
+
+- Follow Blood. The main error of a package is `Error`. Layers are `Service.Impl`, or `Open(path, options)` for a saver.
+  Child packages have dots and exist only at a capability or dependency boundary.
+- Write `pub` or `priv` on every item. A bare item is public today. A `priv` method is private to its file, so share a
+  helper between files as a `priv fn`.
+- One set of states is one enum. Match every case by name.
+- Write package names as code: `blood_graph`, `blood_runner`. BloodGraph is only the project name.
+- `///` only for what the name and type do not say. No comments that repeat the code.
+- Simple, short English in docs and messages.
+- Code, tests and tools are in Blood. `Makefile` only calls `blood` and the built programs.
+
+## Traps
+
+- `run<Tag, State, Failure>` needs its type arguments. Use `std.tasks.NoError` when a handler cannot fail.
+- A library cannot send a caller's closure to other threads. That is why the app calls `par_map` on a batch.
+- The `id` of `start`, `resume` and `fork` must be new for each process. A reused one can fail with `WriteIdReused`.
+- `bsqlite.Database.query` refuses a `PRAGMA`. Use `returning`.
+- `std.sys.Process.run_status` reports a timeout as `IoError` with kind `TimedOut`.
+
+## Limits
+
+- Tests run offline. Never add a test that needs a network or a key.
+- Keep keys, prompts and saved runs out of commits.
+- Commit each working step separately. Do not push, tag or publish unless the user asks.

@@ -1,0 +1,97 @@
+namespace blood_graph
+
+priv fn xml(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn rows(g: StateGraph) -> Vec<Vertex> {
+    let all = Vec<Vertex>.new()
+    all.push(Vertex { id: START, title: START, outcomes: [] })
+    for n in g.nodes { all.push(n.clone()) }
+    all.push(Vertex { id: END, title: END, outcomes: [] })
+    all
+}
+
+priv fn index(nodes: Vec<Vertex>, id: str) -> u64 {
+    for i in 0..nodes.len() { if nodes[i].id == id { return i } }
+    nodes.len()
+}
+
+pub fn svg(app: Compiled) -> str {
+    let g = app.definition()
+    let nodes = rows(g)
+    let height = nodes.len() * 112
+    let width = 520 + g.edges.len() * 22
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$width\" height=\"$height\" viewBox=\"0 0 $width $height\">"
+    out.push(r##"
+<defs>
+  <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#08766d"/></marker>
+  <style>text{font-family:system-ui,sans-serif;fill:#142f42;font-size:18px;font-weight:650}.label{font-size:14px;fill:#08766d}.edge{fill:none;stroke:#08766d;stroke-width:2;marker-end:url(#tip)}</style>
+</defs>
+<rect width="100%" height="100%" fill="#f5f8fa"/>
+"##)
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        let y = 30 + i * 112
+        let fill = if i == 0 || i + 1 == nodes.len() { "#d3f4e9" } else { "white" }
+        out.push("<rect x=\"40\" y=\"$y\" width=\"250\" height=\"52\" rx=\"18\" fill=\"$fill\" stroke=\"#bad1db\"/>")
+        out.push("<text x=\"165\" y=\"${y+32}\" text-anchor=\"middle\">${xml(n.title)}</text>\n")
+    }
+    for i in 0..g.edges.len() {
+        let e = g.edges[i]
+        let source = index(nodes, e.source)
+        let target = index(nodes, e.target)
+        let label = e.outcome.clone()
+        let grouped = false
+        for j in 0..g.edges.len() {
+            let other = g.edges[j]
+            if e.source == other.source && e.target == other.target {
+                if j < i { grouped = true }
+                if j > i { label.push(" / ${other.outcome}") }
+            }
+        }
+        if grouped { continue }
+        let y = source * 112 + 82
+        if target == source + 1 {
+            out.push("<path class=\"edge\" d=\"M165 $y v59\"/>")
+            if label != "" {
+                out.push("<text class=\"label\" x=\"181\" y=\"${y+34}\">${xml(label)}</text>")
+            }
+        } else {
+            let x = 310 + i * 22
+            let dest = target * 112 + 44
+            out.push("<path class=\"edge\" d=\"M290 ${y-14}H$x V$dest H292\"/>")
+            out.push("<text class=\"label\" x=\"${width-175}\" y=\"${y-10}\">${xml(label)}</text>")
+        }
+        out.push("\n")
+    }
+    out.push("</svg>\n")
+    out
+}
+
+// Numeric IDs keep application identifiers out of Mermaid syntax.
+priv fn mermaid_text(value: str) -> str {
+    value.replace("#", "#35;").replace("\"", "#quot;").replace("|", "#124;").replace("<", "#60;").replace(">", "#62;").replace("\n", " ").replace("\r", " ")
+}
+
+pub fn mermaid(app: Compiled) -> str {
+    let g = app.definition()
+    let nodes = rows(g)
+    let out = "flowchart TD\n"
+    for i in 0..nodes.len() {
+        let title = mermaid_text(nodes[i].title)
+        if i == 0 || i + 1 == nodes.len() {
+            out.push("    n$i([\"$title\"])\n")
+        } else {
+            out.push("    n$i[\"$title\"]\n")
+        }
+    }
+    for e in g.edges {
+        let a = index(nodes, e.source)
+        let b = index(nodes, e.target)
+        out.push("    n$a -->")
+        if e.outcome != "" { out.push("|\"${mermaid_text(e.outcome)}\"|") }
+        out.push(" n$b\n")
+    }
+    out
+}

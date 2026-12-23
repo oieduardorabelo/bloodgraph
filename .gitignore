@@ -1,0 +1,11 @@
+.blood/
+/bin/
+.env
+.env.*
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj

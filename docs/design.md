@@ -1,0 +1,67 @@
+# Design
+
+How BloodGraph works and what it promises. To use it, start with the [guide](guide.md).
+
+`blood_graph` decides which node runs next and never runs one. `blood_runner` runs the handlers and saves.
+`blood_checkpoint` is the contract between the runner and a [saver](../pkg/blood_checkpoint/README.md).
+
+## Promises
+
+1. The next step starts only after the state, the route and any open pause are saved together.
+2. A failed save is repeated. The handler is not.
+3. In a durable run each execution has one key, `Ticket.key`. It is the same after a restart, and no other execution has it.
+4. Two processes cannot both save the next step of a run. The second one gets `Conflict`.
+5. Damaged data, or data of another graph or version, is refused. It is never read as missing.
+
+An effect can still run twice: when the process dies after the effect and before the save. The service that gets the effect
+must use the key to ignore the repeat.
+
+## Why there are no durability modes
+
+LangGraph lets you save while the next step runs, or only at the end. Here that would break promise 3. The key holds the last
+saved revision. If a step is lost and runs again with another result, the next effect would have an old key and new content,
+and the service would ignore it.
+
+For less saving, put cheap pure work in one handler, or run a small graph with `run_ephemeral` inside a handler.
+
+## Saved route
+
+A save holds every outcome of the run. `resume` replays them without handlers, which proves that the route is legal for this
+graph. The cost is that each step replays the route and each save contains it. On one laptop a step took 6.0 ms in a run of 100
+steps and 7.4 ms in a run of 3000. A new turn starts with an empty route.
+
+- Node IDs and branch labels are part of a save. Titles are not.
+- A changed handler is not visible in a save. Raise a version in the codec `Identity` when old runs must not continue.
+
+## Parallel tasks and crashes
+
+A worker calls `record` right after its work. That saves the result in the
+[TaskJournal](../pkg/blood_checkpoint/journal.blood) under the revision all siblings started from.
+After a restart `open` loads those results and only the rest runs. The join saves state and route in one
+commit, and the next `open` drops results of older revisions.
+
+| Crash point | After the restart |
+|---|---|
+| Before the effect | The task runs once. |
+| After the effect, before `record` | The task runs again with the same `Ticket.key`. The external service must use the key to ignore the repeat. |
+| After `record`, before the join commit | A task with a saved result does not run. The other tasks run. A failed save counts as not saved: the observer hears of it and `Done.unsaved` holds the error. |
+| After the join commit | The run continues at the join node. |
+
+## Child graphs
+
+The key of a child is the key of its parent plus node, index, parent revision and name. So equal names under other parents,
+workers or visits never meet.
+
+A parent that waits for a child saves nothing. A new parent revision would give the child a new key, and the parent could not
+find it again.
+
+## Tests
+
+| Command | What it checks |
+|---|---|
+| `make test-graph` | `blood_graph` only |
+| `make test-crash` | Kills a real program at random moments, on both savers |
+| `make soak` | Random workflows with failing saves, crashes and two simulated processes. An independent model predicts the end. |
+| `make verify` | Lint, all tests and everything above |
+
+A power loss is not tested.

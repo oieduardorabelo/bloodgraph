@@ -1,0 +1,212 @@
+namespace blood_checkpoint.file
+
+
+priv fn key(thread: str) -> blood_checkpoint.Key { blood_checkpoint.Key { thread: thread.clone() } }
+
+priv fn text(value: str) -> blood_checkpoint.Payload { blood_checkpoint.Payload { format: "text.v1", bytes: std.bytes.of_str(value) } }
+
+test "the file saver follows the saver and journal contracts" {
+    provide { std.sys.MemFs, Open("/saves", .{}) } {
+        blood_checkpoint.check_saver()?
+        blood_checkpoint.check_journal()?
+    }
+}
+
+test "the contracts hold on a real disk with concurrent writers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("saves")?, .{}) } {
+            blood_checkpoint.check_saver()?
+            blood_checkpoint.check_journal()?
+            blood_checkpoint.check_saver_race()?
+            blood_checkpoint.check_journal_race()?
+            blood_checkpoint.check_delete_thread()?
+        }
+    }
+}
+
+test "a new layer over the same folder sees everything, also the last revision after a delete" {
+    provide { std.sys.MemFs } {
+        let parent = provide { Open("/saves", .{}) } {
+            let first = blood_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("one"))?
+            let _ = blood_checkpoint.TaskJournal.record(key("t"), first, "a", text("result"))?
+            let gone = blood_checkpoint.Checkpointer.commit(key("gone"), .Missing, "w1", text("one"))?
+            blood_checkpoint.Checkpointer.remove(key("gone"), gone)?
+            first
+        }
+        provide { Open("/saves", .{}) } {
+            let .Some(r) = blood_checkpoint.Checkpointer.latest(key("t"))? else { fail blood_checkpoint.Error.Unavailable }
+            assert r.revision == parent && r.payload == text("one")
+            let results = blood_checkpoint.TaskJournal.completed(key("t"), parent)?
+            assert results.len() == 1 && results[0].task == "a" && results[0].payload == text("result")
+            assert blood_checkpoint.Checkpointer.latest(key("gone"))? is .None
+            assert blood_checkpoint.Checkpointer.commit(key("gone"), .Missing, "w1", text("new"))?.number == 2
+        }
+    }
+}
+
+priv fn latest_error(k: blood_checkpoint.Key) -> Option<blood_checkpoint.Error> needs { blood_checkpoint.Checkpointer } {
+    let _ = blood_checkpoint.Checkpointer.latest(k) catch { e => return .Some(e) }
+    .None
+}
+
+test "names cannot leave the folder" {
+    provide { std.sys.MemFs, Open("/saves", .{}) } {
+        for name in ["../../etc/passwd", "/etc", "", "a/b", ".", "é\n"] {
+            let _ = blood_checkpoint.Checkpointer.commit(key(name), .Missing, "w1", text(name))?
+        }
+        assert std.sys.Fs.list("/")?.len() == 1
+        for e in std.sys.Fs.list("/saves")? { assert e.name.len() == 64 }
+        assert std.sys.Fs.list("/saves")?.len() == 6
+    }
+}
+
+test "damaged, foreign and oversized files are refused" {
+    provide { std.sys.MemFs, Open("/saves", .{ max_bytes: 4096 }) } {
+        let _ = blood_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("hello world"))?
+        let path = "${folder("/saves", key("t"))}/head"
+        let good = std.sys.Fs.read(path)?
+        for cut in [0u64, 1, 40, good.len() - 1] {
+            std.sys.Fs.write(path, good[0..cut].to_vec())?
+            assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Corrupt)
+        }
+        let flipped = good.clone()
+        flipped[good.len() - 1] = 0
+        std.sys.Fs.write(path, flipped)?
+        assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Corrupt)
+        let _ = blood_checkpoint.Checkpointer.commit(key("other"), .Missing, "w1", text("other"))?
+        std.sys.Fs.write(path, std.sys.Fs.read("${folder("/saves", key("other"))}/head")?)?
+        assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Corrupt)
+        std.sys.Fs.write(path, std.bytes.of_str(std.bytes.to_str(good)?.replace("\"revision\":1", "\"revision\":7")))?
+        assert std.sys.Fs.read(path)? != good && latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Corrupt)
+        let later = std.bytes.to_str(good)?.replace("blood_checkpoint.file.v1", "blood_checkpoint.file.v2")
+        std.sys.Fs.write(path, std.bytes.of_str(later))?
+        assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.Incompatible)
+        let blocked = try {
+            let _ = blood_checkpoint.Checkpointer.commit(key("t"), .Missing, "w2", text("new"))?
+            false
+        } catch { e => e == blood_checkpoint.Error.Incompatible }
+        assert blocked
+        std.sys.Fs.write(path, good)?
+        assert latest_error(key("t")) is .None
+        let _ = blood_checkpoint.Checkpointer.commit(key("t"), .At(blood_checkpoint.Revision { number: 1 }), "w2", text("hello again"))?
+        provide { Open("/saves", .{ max_bytes: 100_000 }) } {
+            let _ = blood_checkpoint.Checkpointer.commit(key("large"), .Missing, "w1", text("x".repeat(90_000)))?
+        }
+        assert latest_error(key("large")) == Option.Some(blood_checkpoint.Error.PayloadTooLarge)
+        provide { Open("/saves", .{ max_bytes: 5 }) } {
+            assert latest_error(key("t")) == Option.Some(blood_checkpoint.Error.PayloadTooLarge)
+            let large = try {
+                let _ = blood_checkpoint.Checkpointer.commit(key("big"), .Missing, "w1", text("123456"))?
+                false
+            } catch { e => e == blood_checkpoint.Error.PayloadTooLarge }
+            assert large
+        }
+    }
+}
+
+test "leftovers of a stopped write are not results" {
+    provide { std.sys.MemFs, Open("/saves", .{}) } {
+        let one = blood_checkpoint.Revision { number: 1 }
+        let _ = blood_checkpoint.TaskJournal.record(key("t"), one, "a", text("x"))?
+        let dir = folder("/saves", key("t"))
+        std.sys.Fs.write("$dir/task-1-half.tmp", std.bytes.of_str("{"))?
+        std.sys.Fs.write("$dir/.head.tmp", std.bytes.of_str("{"))?
+        assert blood_checkpoint.TaskJournal.completed(key("t"), one)?.len() == 1
+        assert blood_checkpoint.Checkpointer.latest(key("t"))? is .None
+    }
+}
+
+test "a copied task file cannot stand for another task or parent" {
+    provide { std.sys.MemFs, Open("/saves", .{}) } {
+        let one = blood_checkpoint.Revision { number: 1 }
+        let two = blood_checkpoint.Revision { number: 2 }
+        let _ = blood_checkpoint.TaskJournal.record(key("t"), one, "a", text("x"))?
+        let dir = folder("/saves", key("t"))
+        let bytes = std.sys.Fs.read("$dir/${task_file(1, "a")}")?
+        for (parent, task) in [(two, "a"), (one, "b")] {
+            std.sys.Fs.write("$dir/${task_file(parent.number, task)}", bytes)?
+            let read = try {
+                let _ = blood_checkpoint.TaskJournal.completed(key("t"), parent)?
+                false
+            } catch { e => e == blood_checkpoint.Error.Corrupt }
+            let recorded = try {
+                let _ = blood_checkpoint.TaskJournal.record(key("t"), parent, task, text("y"))?
+                false
+            } catch { e => e == blood_checkpoint.Error.Corrupt }
+            assert read && recorded
+        }
+    }
+}
+
+test "all records are kept and follow the history contract" {
+    provide { std.sys.MemFs, Open("/saves", .{ retention: .All }) } {
+        blood_checkpoint.check_saver()?
+        blood_checkpoint.check_journal()?
+        blood_checkpoint.check_history()?
+    }
+}
+
+test "history holds on a real disk with concurrent writers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("saves")?, .{ retention: .All }) } {
+            blood_checkpoint.check_history()?
+            blood_checkpoint.check_saver_race()?
+            assert blood_checkpoint.History.list(key("race"), .None, 10)?.len() == 2
+        }
+    }
+}
+
+test "a saver that keeps the latest record has no history" {
+    provide { std.sys.MemFs, Open("/saves", .{}) } {
+        let _ = blood_checkpoint.Checkpointer.commit(key("t"), .Missing, "w", text("one"))?
+        let refused = try {
+            let _ = blood_checkpoint.History.list(key("t"), .None, 1)?
+            false
+        } catch { e => e == blood_checkpoint.Error.Disabled }
+        assert refused
+    }
+}
+
+test "copies that a stopped commit left are not history" {
+    provide { std.sys.MemFs, Open("/saves", .{ retention: .All }) } {
+        let k = key("t")
+        let one = blood_checkpoint.Checkpointer.commit(k, .Missing, "w1", text("one"))?
+        let two = blood_checkpoint.Checkpointer.commit(k, .At(one), "w2", text("two"))?
+        let dir = folder("/saves", k)
+        // The commit stopped after it copied the head and before it replaced it.
+        std.sys.Fs.write("$dir/rev-2", std.sys.Fs.read("$dir/head")?)?
+        assert blood_checkpoint.History.list(k, .None, 9)? == [two, one]
+        std.sys.Fs.write("$dir/rev-1", std.sys.Fs.read("$dir/head")?)?
+        let corrupt = try {
+            let _ = blood_checkpoint.History.read(k, one)?
+            false
+        } catch {
+            blood_checkpoint.Error.Corrupt => true,
+            _ => ?
+        }
+        assert corrupt
+        let _ = blood_checkpoint.TaskJournal.record(k, two, "a", text("result"))?
+        std.sys.Fs.write("$dir/.head.half", std.bytes.of_str("secret"))?
+        blood_checkpoint.Checkpointer.remove(k, two)?
+        assert names_in(dir)?.len() == 2
+        let _ = blood_checkpoint.Checkpointer.commit(k, .Missing, "w3", text("three"))?
+        assert blood_checkpoint.History.read(k, two)? is .None && blood_checkpoint.History.read(k, one)? is .None
+    }
+}
+
+test "a record saved without history leaves the older ones alone" {
+    provide { std.sys.MemFs } {
+        let made = Vec<blood_checkpoint.Revision>.new()
+        for (i, retention) in [(0u64, blood_checkpoint.Retention.All), (1, .All), (2, .Latest)] {
+            provide { Open("/saves", .{ retention }) } {
+                let head = if made.len() == 0 { blood_checkpoint.Head.Missing } else { blood_checkpoint.Head.At(made[made.len() - 1]) }
+                made.push(blood_checkpoint.Checkpointer.commit(key("t"), head, "w$i", text("$i"))?)
+            }
+        }
+        provide { Open("/saves", .{ retention: .All }) } { assert blood_checkpoint.History.list(key("t"), .None, 9)? == [made[2], made[0]] }
+    }
+}

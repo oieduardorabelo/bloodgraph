@@ -1,0 +1,124 @@
+namespace blood_checkpoint
+
+// `issued` never goes back, so a recreated key cannot match a revision from before its delete.
+priv struct Heads {
+    issued: u64 = 0,
+    retention: Retention,
+    /// Oldest first. The last one is the head.
+    records: Map<Key, Vec<Record>>,
+}
+
+priv fn heads(retention: Retention) -> std.sync.Shared<std.sync.Mutex<Heads>> {
+    std.sync.Shared.new_mutex<Heads>(Heads { retention, records: Map.new<Key, Vec<Record>>() })
+}
+
+priv fn Heads.latest(h: Heads, key: Key) -> Option<Record> {
+    if h.records.get_view(key) is .Some(all) { return .Some(all[all.len() - 1].clone()) }
+    .None
+}
+
+priv fn Heads.head(h: Heads, key: Key) -> Head {
+    if h.latest(key) is .Some(r) { return .At(r.revision) }
+    .Missing
+}
+
+priv fn Heads.commit(mut h: Heads, key: Key, expected: Head, write_id: str, payload: Payload) -> Revision fails { Error } {
+    if h.latest(key) is .Some(r) {
+        if r.write_id == write_id {
+            if r.parent == expected && r.payload == payload { return r.revision }
+            fail Error.WriteIdReused
+        }
+    }
+    if h.head(key) != expected { fail Error.Conflict }
+    h.issued += 1
+    let revision = Revision { number: h.issued }
+    let all = if h.retention == .All { h.records.get_cloned(key) ?? [] } else { [] }
+    all.push(Record { revision, parent: expected, write_id: write_id.clone(), payload: payload.clone() })
+    h.records.insert(key.clone(), all)
+    revision
+}
+
+priv fn Heads.remove(mut h: Heads, key: Key, expected: Revision) fails { Error } {
+    if h.head(key) != Head.At(expected) { fail Error.Conflict }
+    let _ = h.records.remove(key)
+}
+
+priv fn Heads.read(h: Heads, key: Key, revision: Revision) -> Option<Record> {
+    if h.records.get_view(key) is .Some(all) {
+        for i in 0..all.len() { if all[i].revision == revision { return .Some(all[i].clone()) } }
+    }
+    .None
+}
+
+priv fn Heads.list(h: Heads, key: Key, before: Option<Revision>, limit: u64) -> Vec<Revision> {
+    let out = Vec<Revision>.new()
+    let all = h.records.get_cloned(key) ?? []
+    for i in 0..all.len() {
+        let revision = all[all.len() - 1 - i].revision
+        if out.len() == limit { break }
+        if before is .Some(b) && revision.number >= b.number { continue }
+        out.push(revision)
+    }
+    out
+}
+
+priv fn Heads.keys(h: Heads, thread: str) -> Vec<Key> { [k.clone() for k in h.records.keys() if k.thread == thread] }
+
+priv fn Heads.prune(mut h: Heads, key: Key, before: Revision) {
+    let .Some(all) = h.records.get_cloned(key) else { return }
+    let last = all[all.len() - 1].revision
+    h.records.insert(key.clone(), [r.clone() for r in all if r.revision.number >= before.number || r.revision == last])
+}
+
+/// Lives as long as its `provide` block. Safe to share between tasks.
+pub layer Checkpointer.Memory: Checkpointer {
+    let store: std.sync.Shared<std.sync.Mutex<Heads>> = heads(.Latest)
+
+    fn latest(key: Key) -> Option<Record> fails { Error } {
+        std.sync.Shared.with_mutex(store, |mut h: Heads| -> Option<Record> { h.latest(key) })
+    }
+
+    fn commit(key: Key, expected: Head, write_id: str, payload: Payload) -> Revision fails { Error } {
+        std.sync.Shared.with_mutex(store) { mut h => h.commit(key, expected, write_id, payload)? }
+    }
+
+    fn remove(key: Key, expected: Revision) fails { Error } {
+        std.sync.Shared.with_mutex(store) { mut h => h.remove(key, expected)? }
+    }
+
+    fn keys(thread: str) -> Vec<Key> fails { Error } {
+        std.sync.Shared.with_mutex(store, |mut h: Heads| -> Vec<Key> { h.keys(thread) })
+    }
+}
+
+pub layer History.Memory: Checkpointer, History {
+    let store: std.sync.Shared<std.sync.Mutex<Heads>> = heads(.All)
+
+    fn latest(key: Key) -> Option<Record> fails { Error } {
+        std.sync.Shared.with_mutex(store, |mut h: Heads| -> Option<Record> { h.latest(key) })
+    }
+
+    fn commit(key: Key, expected: Head, write_id: str, payload: Payload) -> Revision fails { Error } {
+        std.sync.Shared.with_mutex(store) { mut h => h.commit(key, expected, write_id, payload)? }
+    }
+
+    fn remove(key: Key, expected: Revision) fails { Error } {
+        std.sync.Shared.with_mutex(store) { mut h => h.remove(key, expected)? }
+    }
+
+    fn keys(thread: str) -> Vec<Key> fails { Error } {
+        std.sync.Shared.with_mutex(store, |mut h: Heads| -> Vec<Key> { h.keys(thread) })
+    }
+
+    fn read(key: Key, revision: Revision) -> Option<Record> fails { Error } {
+        std.sync.Shared.with_mutex(store, |mut h: Heads| -> Option<Record> { h.read(key, revision) })
+    }
+
+    fn list(key: Key, before: Option<Revision>, limit: u64) -> Vec<Revision> fails { Error } {
+        std.sync.Shared.with_mutex(store, |mut h: Heads| -> Vec<Revision> { h.list(key, before, limit) })
+    }
+
+    fn prune(key: Key, before: Revision) fails { Error } {
+        std.sync.Shared.with_mutex(store, |mut h: Heads| -> () { h.prune(key, before) })
+    }
+}

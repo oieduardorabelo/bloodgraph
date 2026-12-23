@@ -1,0 +1,41 @@
+namespace blood_graph
+
+priv fn single() -> Compiled fails { Error } {
+    let g = StateGraph {}
+    g.add_edge(START, "task")
+    g.add_node("task", "Task", [])
+    g.add_edge("task", END)
+    g.compile()?
+}
+
+test "callers distinguish invalid topology, node, outcome, exhaustion and completion" {
+    let g = StateGraph {}
+    let topology = try {
+        let _ = g.compile()?
+        false
+    } catch { Error { kind, .. } => kind == .Topology }
+    assert topology
+    let app = single()?
+    let unknown = try {
+        let _ = app.node_id("absent")?
+        false
+    } catch { Error { kind, .. } => kind == .UnknownNode }
+    assert unknown
+    let limited = try {
+        let _ = app.start(0).next()?
+        false
+    } catch { Error { kind, .. } => kind == .Exhausted }
+    assert limited
+    let start = app.start(1)
+    let wrong = try {
+        let _ = app.transition(start, .Branch("again"))?
+        false
+    } catch { Error { kind, .. } => kind == .UnknownOutcome }
+    assert wrong
+    let end = app.transition(start, .Plain)?
+    let finished = try {
+        let _ = app.transition(end, .Plain)?
+        false
+    } catch { Error { kind, .. } => kind == .Finished }
+    assert finished
+}

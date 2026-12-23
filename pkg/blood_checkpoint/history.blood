@@ -1,0 +1,22 @@
+namespace blood_checkpoint
+
+@derive(Copy, Eq)
+pub enum Retention { Latest, All }
+
+/// `max_bytes` limits one payload.
+@derive(Copy)
+pub struct Options {
+    pub max_bytes: u64 = 16_777_216,
+    pub retention: Retention = .Latest,
+}
+
+/// Only a saver with `Retention.All` keeps old revisions. Others fail with `Disabled`.
+pub shareable service History {
+    /// `.None` when the revision never existed, or was pruned or removed.
+    fn read(key: Key, revision: Revision) -> Option<Record> fails { Error };
+    /// Revisions older than `before`, newest first. `.None` starts at the head. Pass the last revision of a
+    /// page to get the next one. `before` itself does not have to exist.
+    fn list(key: Key, before: Option<Revision>, limit: u64) -> Vec<Revision> fails { Error };
+    /// Drop everything older than `before`, but never the head. Repeat it after a failure.
+    fn prune(key: Key, before: Revision) fails { Error };
+}

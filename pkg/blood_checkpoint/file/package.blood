@@ -1,0 +1,8 @@
+/// Saves runs in files.
+Package {
+    name: "blood_checkpoint.file"
+    version: "0.0.1"
+    caps: [.Fs]
+    test_caps: [.Env, .Scheduler]
+    deps: [Dep { name: "blood_checkpoint", caps: [] }]
+}
