@@ -1,0 +1,329 @@
+namespace bloodgraph_runner
+
+/// A bank that ignores `Ticket.key`. Each payment counts.
+@derive(Copy, Eq) priv enum Crash { Never, AfterClaim, AfterPayment }
+
+/// What a person says about a payment in doubt.
+@derive(Copy, Eq, std.Json) priv enum Verdict { ItHappened, Repeat }
+
+priv fn pay_step(w: Workflow<Clerk>, t: Ticket<Clerk>, n: Notes, crash: Crash, mut payments: u64) -> (Notes, Reply) needs { bloodgraph_checkpoint.Checkpointer } fails { Trouble } {
+    if t.tag == .Sum { return (n.clone(), .Next(.Plain)) }
+    let claim = w.claim(t, "pay") catch { _ => fail Trouble.Waiting }
+    if claim is .Unsure { number, .. } {
+        let asked = w.ask<Clerk, u64, Verdict>(t, "pay again $number", number) catch { _ => fail Trouble.Waiting }
+        match asked {
+            .Open(pause) => return (n.clone(), .Wait([pause.clone()])),
+            .Answered(.ItHappened) => return (Notes { heard: ["by hand"] }, .Next(.Plain)),
+            .Answered(.Repeat) => { claim = w.claim_after_check(t, "pay", number) catch { _ => fail Trouble.Waiting } }
+        }
+    }
+    if claim is .Unsure { .. } { return (n.clone(), .Stop) }
+    if crash == .AfterClaim { fail Trouble.Crashed }
+    payments += 1
+    if crash == .AfterPayment { fail Trouble.Crashed }
+    (Notes { heard: ["paid"] }, .Next(.Plain))
+}
+
+/// A new process each time. `.None` when it died.
+priv fn pay_run(w: Workflow<Clerk>, id: str, crash: Crash, mut payments: u64) -> Option<Status> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+    let r = w.resume<Clerk, Notes>(thread("t"), id) { _ => true } catch {
+        Error.Missing => w.start(thread("t"), id, Notes {}),
+        _ => ?
+    }
+    try {
+        Option.Some(w.run<Clerk, Notes, Trouble>(mut r) { t, n => pay_step(w, t, n, crash, mut payments)? }?)
+    } catch {
+        Trouble.Crashed => .None,
+        Trouble.Waiting => .None,
+        Trouble.Cancelled => .None,
+        _ => ?
+    }
+}
+
+priv fn say(w: Workflow<Clerk>, verdict: Verdict) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_checkpoint.Error, Error } {
+    for q in open_questions(thread("t"))? { w.reply<Clerk, u64, Verdict>(q, verdict)? }
+}
+
+priv fn end_notes(w: Workflow<Clerk>) -> Vec<str> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+    w.look<Clerk, Notes>(thread("t")) { _ => true }?.progress.state.heard.clone()
+}
+
+/// The ticket of the current node. The step does not end.
+priv fn ticket_of(w: Workflow<Clerk>, mut r: Run<Notes>) -> Ticket<Clerk> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+    let seen = Vec<Ticket<Clerk>>.new()
+    let _ = w.run<Clerk, Notes, std.tasks.NoError>(mut r) { t, n =>
+        seen.push(t.clone())
+        (n.clone(), .Stop)
+    }?
+    seen[0].clone()
+}
+
+test "no payment repeats without an answer, wherever the process dies" {
+    let w = clerk()?
+    for crash in [Crash.Never, Crash.AfterClaim, Crash.AfterPayment] {
+        for verdict in [Verdict.ItHappened, Verdict.Repeat] {
+            provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+                let payments: u64 = 0
+                let first = pay_run(w, "a", crash, mut payments)?
+                if crash == .Never {
+                    assert first == Option.Some(Status.Finished) && payments == 1
+                    continue
+                }
+                let paid: u64 = if crash == .AfterPayment { 1 } else { 0 }
+                assert first is .None && payments == paid && open_claims(thread("t"))?.len() == 1
+                for id in ["b", "c"] { assert pay_run(w, id, .Never, mut payments)? is .Some(.Waiting(_)) && payments == paid }
+                say(w, verdict)?
+                assert pay_run(w, "d", .Never, mut payments)? == Option.Some(Status.Finished)
+                assert payments == paid + (if verdict == .Repeat { 1 } else { 0 })
+                assert end_notes(w)? == [if verdict == .Repeat { "paid" } else { "by hand" }] && open_claims(thread("t"))?.len() == 0
+            }
+        }
+    }
+}
+
+test "an answer allows one more try and not two" {
+    let w = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let payments: u64 = 0
+        assert pay_run(w, "a", .AfterPayment, mut payments)? is .None && pay_run(w, "b", .Never, mut payments)? is .Some(.Waiting(_))
+        say(w, .Repeat)?
+        assert pay_run(w, "c", .AfterPayment, mut payments)? is .None && payments == 2
+        for id in ["d", "e"] { assert pay_run(w, id, .Never, mut payments)? is .Some(.Waiting(_)) && payments == 2 }
+        say(w, .ItHappened)?
+        assert pay_run(w, "f", .Never, mut payments)? == Option.Some(Status.Finished) && payments == 2
+    }
+}
+
+test "a failed save of the claim stops the payment, and a lost acknowledgement does not" {
+    let w = clerk()?
+    // Commit 1 is the input, 2 the claim, 3 and 4 the steps.
+    for at in 1..=4u64 {
+        for fault in [bloodgraph_checkpoint.Fault.BeforeCommit, bloodgraph_checkpoint.Fault.LostAcknowledgement] {
+            provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.Checkpointer.Faulty(fault, at), bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+                let payments: u64 = 0
+                let died: Option<Option<Status>> = try pay_run(w, "a", .Never, mut payments)
+                let lost_claim = at == 2 && fault == .BeforeCommit
+                if at == 2 { assert (died == Option.Some(Option<Status>.None)) == lost_claim && payments == (if lost_claim { 0 } else { 1 }) }
+                let status = pay_run(w, "b", .Never, mut payments)?
+                // Only the save of the step proves the payment.
+                let doubt = at == 3 && fault == .BeforeCommit
+                assert (if doubt { status is .Some(.Waiting(_)) } else { status == Option.Some(Status.Finished) }) && payments == 1
+            }
+        }
+    }
+}
+
+/// Another process takes the claim after this one looked and before it saves.
+priv layer Checkpointer.Rivalled: bloodgraph_checkpoint.Checkpointer needs { bloodgraph_checkpoint.Checkpointer } {
+    let rivals: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn latest(key: bloodgraph_checkpoint.Key) -> Option<bloodgraph_checkpoint.Record> fails { bloodgraph_checkpoint.Error } { bloodgraph_checkpoint.Checkpointer.latest(key)? }
+    fn commit(key: bloodgraph_checkpoint.Key, expected: bloodgraph_checkpoint.Head, write_id: str, payload: bloodgraph_checkpoint.Payload) -> bloodgraph_checkpoint.Revision fails { bloodgraph_checkpoint.Error } {
+        if key.scope.contains(CLAIM) && rivals.fetch_add(1, .SeqCst) % 2 == 0 {
+            let _ = bloodgraph_checkpoint.Checkpointer.commit(key, expected, "rival ${rivals.load(.SeqCst)}", payload)?
+        }
+        bloodgraph_checkpoint.Checkpointer.commit(key, expected, write_id, payload)?
+    }
+    fn remove(key: bloodgraph_checkpoint.Key, expected: bloodgraph_checkpoint.Revision) fails { bloodgraph_checkpoint.Error } { bloodgraph_checkpoint.Checkpointer.remove(key, expected)? }
+    fn keys(thread: str) -> Vec<bloodgraph_checkpoint.Key> fails { bloodgraph_checkpoint.Error } { bloodgraph_checkpoint.Checkpointer.keys(thread)? }
+    fn threads() -> Vec<bloodgraph_checkpoint.Thread> fails { bloodgraph_checkpoint.Error } { bloodgraph_checkpoint.Checkpointer.threads()? }
+}
+
+test "a process that saves its claim second does not get it" {
+    let w = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, Checkpointer.Rivalled, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Notes {})
+        let t = ticket_of(w, mut r)?
+        let .Unsure { number, .. } = w.claim(t, "pay")? else { fail Error.WrongPause }
+        // The next commit has no rival, and the one after it has.
+        assert w.claim_after_check(t, "pay", number)? is .Mine
+        // An old number is worth nothing.
+        let .Unsure { number: second, .. } = w.claim_after_check(t, "pay", number)? else { fail Error.WrongPause }
+        assert second > number && w.claim_after_check(t, "pay", second)? is .Unsure { number: third, .. } && third > second
+        let missing = try { w.claim_after_check(t, "other", 1)? is .Mine } catch { Error.Missing => false, _ => ? }
+        assert !missing
+    }
+}
+
+priv fn grab(w: Workflow<Clerk>, t: Ticket<Clerk>, number: Option<u64>) -> Option<Claim> needs { bloodgraph_checkpoint.Checkpointer } {
+    let got: Option<Claim> = try { if number is .Some(n) { w.claim_after_check(t, "pay", n)? } else { w.claim(t, "pay")? } }
+    got
+}
+
+test "of many callers at once only one gets the claim" {
+    let w = clerk()?
+    provide { std.sys.Clock.Live, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent, std.tasks.PoolTasks } {
+        let r = w.start(thread("t"), "a", Notes {})
+        let t = ticket_of(w, mut r)?
+        let callers = [i for i in 0..16u64]
+        let number: Option<u64> = .None
+        for _ in 0..20 {
+            let got = std.tasks.par_map(callers) { _ => grab(w, t, number) }
+            let mine: u64 = 0
+            for g in got {
+                assert g.is_some()
+                if g is .Some(.Mine) { mine += 1 }
+            }
+            assert mine == 1
+            number = .Some(open_claims(thread("t"))?[0].number)
+        }
+    }
+}
+
+test "a claim, a question and a child of one name live side by side" {
+    let w = clerk()?
+    let desk = booking()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Notes {})
+        let t = ticket_of(w, mut r)?
+        assert w.claim(t, "x")? is .Mine && w.claim(t, "y")? is .Mine
+        assert open_questions(thread("t"))?.len() == 0
+        assert w.look<Clerk, Notes>(thread("t")) { _ => true }?.tasks<Notes>(thread("t"))?[0].state == TaskState.Open
+        assert w.ask<Clerk, u64, u64>(t, "x", 1)? is .Open(_)
+        let child = desk.enter<Clerk, Desk, Booking>(t, "y", Booking { stop: "Oslo" }) { _ => true }?
+        let inner = Vec<bool>.new()
+        let _ = desk.run<Desk, Booking, Trouble>(mut child) { d, b =>
+            inner.push((desk.claim(d, "x") catch { _ => fail Trouble.Crashed }) is .Mine)
+            (b.clone(), .Stop)
+        }?
+        assert inner == [true] && open_questions(thread("t"))?.len() == 1
+        let open = open_claims(thread("t"))?
+        assert open.len() == 3
+        for c in open { assert c.task == (if c.key == thread("t") { "book/0" } else { "reserve/0" }) && (c.key != thread("t") || c.name == "x" || c.name == "y") }
+
+        // The step ends, so all of it is over.
+        let _ = w.run<Clerk, Notes, std.tasks.NoError>(mut r) { c, n => (n.clone(), if c.tag == .Book { .Next(.Plain) } else { .Stop }) }?
+        assert open_claims(thread("t"))?.len() == 0
+        // An old ticket never gets the claim again.
+        assert w.claim(t, "x")? is .Unsure { .. }
+        assert prune_children(thread("t"))? == 5 && bloodgraph_checkpoint.Checkpointer.keys("t")? == [thread("t")]
+    }
+}
+
+test "a child that remembers shows its claims" {
+    let w = solo()?
+    let child = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Trip { stops: [] })
+        let _ = w.run<Solo, Trip, Trouble>(mut r) { t, s =>
+            try {
+                let kid = child.enter_again<Solo, Clerk, Notes>(t, "clerk", Notes {}, { mut _ => () }) { _ => true }?
+                let c = ticket_of(child, mut kid)?
+                let _ = child.claim(c, "pay")?
+            } catch { _ => fail Trouble.Crashed }
+            (s.clone(), .Stop)
+        }?
+        let open = open_claims(thread("t"))?
+        assert open.len() == 1 && open[0].name == "pay" && open[0].key.scope == ["memory@", "clerk"]
+        assert prune_children(thread("t"))? == 0
+    }
+}
+
+test "the saved result of a worker ends its claim" {
+    let w = trip(20)?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Trip { stops: ["Bonn", "Oslo"] })
+        assert drive_trip(w, mut r)? == Status.Tasks
+        let b = w.open<Leg, Trip, str>(r)?
+        let tickets = b.next(9)?
+        for t in tickets { assert w.claim(t, "pay")? is .Mine }
+        let _ = w.record<Leg, str>(tickets[0], [bloodgraph.Write { field: "booked", value: "ok" }])
+        let open = open_claims(thread("t"))?
+        assert open.len() == 1 && open[0].task == "book/1"
+    }
+}
+
+test "a step with a claim cannot pause, and its handler runs again" {
+    let w = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Notes {})
+        let calls: u64 = 0
+        for _ in 0..2 {
+            let refused = try {
+                let _ = w.run<Clerk, Notes, Trouble>(mut r) { t, _ =>
+                    calls += 1
+                    let _ = w.claim(t, "pay") catch { _ => fail Trouble.Crashed }
+                    (Notes { heard: ["lost"] }, .Pause("ask"))
+                }?
+                false
+            } catch { Error.Claimed => true, _ => ? }
+            assert refused
+        }
+        assert calls == 2 && r.pause() is .None && r.state() == Notes {}
+    }
+}
+
+test "a parent cannot pause over a claim of its child" {
+    let w = clerk()?
+    let desk = booking()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Notes {})
+        let refused = try {
+            let _ = w.run<Clerk, Notes, Trouble>(mut r) { t, n =>
+                try {
+                    let child = desk.enter<Clerk, Desk, Booking>(t, "desk", Booking { stop: "Oslo" }) { _ => true }?
+                    let _ = desk.run<Desk, Booking, Trouble>(mut child) { d, _ =>
+                        let _ = desk.claim(d, "pay") catch { _ => fail Trouble.Waiting }
+                        fail Trouble.Crashed
+                    }?
+                } catch {
+                    Trouble.Crashed => return (n.clone(), .Pause("ask")),
+                    _ => fail Trouble.Cancelled,
+                }
+                (n.clone(), .Next(.Plain))
+            }?
+            false
+        } catch { Error.Claimed => true, _ => ? }
+        assert refused && open_claims(thread("t"))?.len() == 1
+    }
+}
+
+test "only the owner of a durable step can claim" {
+    let w = clerk()?
+    let other = clerk()?
+    other.codec.identity.graph_version = 2
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Notes {})
+        let t = ticket_of(w, mut r)?
+        let foreign = try { other.claim(t, "pay")? is .Mine } catch { Error.WrongWorkflow => false, _ => ? }
+        let free = w.start_ephemeral("e", Notes {})
+        let seen = Vec<Ticket<Clerk>>.new()
+        let _ = w.run_ephemeral<Clerk, Notes, std.tasks.NoError>(mut free) { t, n =>
+            seen.push(t.clone())
+            (n.clone(), .Stop)
+        }?
+        let loose = try { w.claim(seen[0], "pay")? is .Mine } catch { Error.WrongMode => false, _ => ? }
+        assert !foreign && !loose && bloodgraph_checkpoint.Checkpointer.keys("t")?.len() == 1
+    }
+}
+
+/// Every delete after the first `count` fails.
+priv layer Checkpointer.HalfDelete(count: u64): bloodgraph_checkpoint.Checkpointer needs { bloodgraph_checkpoint.Checkpointer } {
+    let removed: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn latest(key: bloodgraph_checkpoint.Key) -> Option<bloodgraph_checkpoint.Record> fails { bloodgraph_checkpoint.Error } { bloodgraph_checkpoint.Checkpointer.latest(key)? }
+    fn commit(key: bloodgraph_checkpoint.Key, expected: bloodgraph_checkpoint.Head, write_id: str, payload: bloodgraph_checkpoint.Payload) -> bloodgraph_checkpoint.Revision fails { bloodgraph_checkpoint.Error } { bloodgraph_checkpoint.Checkpointer.commit(key, expected, write_id, payload)? }
+    fn remove(key: bloodgraph_checkpoint.Key, expected: bloodgraph_checkpoint.Revision) fails { bloodgraph_checkpoint.Error } {
+        if removed.fetch_add(1, .SeqCst) >= count { fail bloodgraph_checkpoint.Error.Unavailable }
+        bloodgraph_checkpoint.Checkpointer.remove(key, expected)?
+    }
+    fn keys(thread: str) -> Vec<bloodgraph_checkpoint.Key> fails { bloodgraph_checkpoint.Error } { bloodgraph_checkpoint.Checkpointer.keys(thread)? }
+    fn threads() -> Vec<bloodgraph_checkpoint.Thread> fails { bloodgraph_checkpoint.Error } { bloodgraph_checkpoint.Checkpointer.threads()? }
+}
+
+test "a delete that stops halfway never leaves a run without its claims" {
+    let w = clerk()?
+    for count in 0..4u64 {
+        provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+            let r = w.start(thread("t"), "a", Notes {})
+            let t = ticket_of(w, mut r)?
+            for name in ["a", "b", "c"] { assert w.claim(t, name)? is .Mine }
+            let done = try {
+                provide { Checkpointer.HalfDelete(count) } { bloodgraph_checkpoint.delete_thread("t")? }
+                true
+            } catch { bloodgraph_checkpoint.Error.Unavailable => false, _ => ? }
+            assert !done
+            if bloodgraph_checkpoint.Checkpointer.latest(thread("t"))? is .Some(_) { assert open_claims(thread("t"))?.len() == 3 }
+            bloodgraph_checkpoint.delete_thread("t")?
+            assert bloodgraph_checkpoint.Checkpointer.keys("t")?.len() == 0
+        }
+    }
+}

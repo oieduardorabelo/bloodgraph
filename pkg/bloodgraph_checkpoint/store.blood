@@ -1,0 +1,182 @@
+namespace bloodgraph_checkpoint
+
+/// Something that many threads share, like what a user told the program last month.
+@derive(Eq)
+pub struct Item {
+    pub space: Vec<str>,
+    pub name: str,
+    /// JSON. `read` makes your type from it.
+    pub value: str,
+    pub revision: Revision,
+    /// From the clock of the machine that saved it, so it can jump. Order items by revision.
+    pub saved_at: std.time.Timestamp,
+}
+
+pub fn Item.read<T: std.Json>(i: Item) -> T fails { Error } { std.json.decode<T>(i.value) catch { std.json.Bad { .. } => fail Error.Incompatible } }
+
+/// What must be stored for a change to happen. Else it fails with `Conflict`.
+@derive(Copy, Eq)
+pub enum Expect { Any, Missing, At(Revision) }
+
+pub struct Search {
+    /// Items of this space and of all spaces below it.
+    pub space: Vec<str> = [],
+    /// A JSON object. An item must have all of its fields with the same values.
+    pub like: str = "{}",
+    /// For the next page: the revision of the last item you got.
+    pub before: Option<Revision> = .None,
+    pub limit: u64 = 100,
+}
+
+/// Data shared by threads. A space is a path like `["users", "42"]`. Put the user or tenant into it, outside of the workflow.
+pub shareable service Store {
+    fn get(space: Vec<str>, name: str) -> Option<Item> fails { Error };
+    /// The last 16 write IDs of an item are remembered, also after other changes and a delete. A known one changes nothing
+    /// and returns its first revision. So a step that repeats after a crash writes once, even when it now has another value.
+    /// Use `Ticket.key`, with a suffix when one step changes the same item twice.
+    fn put(space: Vec<str>, name: str, value: str, expected: Expect, write_id: str) -> Revision fails { Error };
+    /// An item that does not exist is fine, unless `expected` says otherwise.
+    fn delete(space: Vec<str>, name: str, expected: Expect, write_id: str) fails { Error };
+    /// The last changed items first.
+    fn search(what: Search) -> Vec<Item> fails { Error };
+    /// The spaces with items at or below this one, in no fixed order.
+    fn spaces(below: Vec<str>) -> Vec<Vec<str>> fails { Error };
+}
+
+/// `put` for your own type. `Item.read` gives it back.
+pub fn Store.write<T: std.Json>(space: Vec<str>, name: str, value: T, expected: Expect, write_id: str) -> Revision needs { Store } fails { Error } { Store.put(space, name, std.json.encode(value), expected, write_id)? }
+
+/// Reads an item, changes it and writes it once for each `write_id`, also after a crash. `first` stands for an item that does not
+/// exist. When another writer was faster, `change` runs again with the new value, so it must have no other effect.
+pub fn Store.update<T: std.Json + std.Clone>(space: Vec<str>, name: str, first: T, write_id: str, change: |T| -> T from { change }) needs { Store } fails { Error } {
+    while true {
+        let (value, expected) = if Store.get(space, name)? is .Some(i) { (i.read<T>()?, Expect.At(i.revision)) } else { (first.clone(), Expect.Missing) }
+        let _ = Store.write<T>(space, name, change(value), expected, write_id) catch {
+            Error.Conflict => continue,
+            _ => ?
+        }
+        return
+    }
+}
+
+@derive(Eq, std.Json)
+priv struct Write { id: str, revision: Revision }
+
+/// For stores: what they keep for one item. A deleted item has no value but still its last writes.
+@derive(Eq, std.Json)
+pub struct Kept { pub value: Option<str>, pub revision: Revision, pub saved_ns: i64, priv writes: Vec<Write> }
+
+pub fn Kept.item(k: Kept, space: Vec<str>, name: str) -> Option<Item> {
+    let .Some(value) = k.value else { return .None }
+    .Some(Item { space: space.clone(), name: name.clone(), value: value.clone(), revision: k.revision, saved_at: std.time.Timestamp { ns: k.saved_ns } })
+}
+
+priv const REMEMBERED: u64 = 16
+
+/// For stores: the result of a change.
+/// - `Known`: this write ID was here before, so store nothing.
+/// - `Next`: store this.
+pub enum Change { Known(Revision), Next(Kept) }
+
+/// For stores: all rules of `put` and `delete`. `newest` is the last revision in the whole store. No `value` means delete.
+pub fn next_kept(last: Option<Kept>, value: Option<str>, expected: Expect, write_id: str, newest: u64, now: std.time.Timestamp) -> Change fails { Error } {
+    let writes = if last is .Some(k) { k.writes.clone() } else { [] }
+    for w in writes { if w.id == write_id { return .Known(w.revision) } }
+    let found = if last is .Some(Kept { value: .Some(_), revision, .. }) { Expect.At(revision) } else { Expect.Missing }
+    if expected != .Any && expected != found { fail Error.Conflict }
+    if value is .Some(text) { if !is_json(text) { fail Error.Incompatible } }
+    let revision = Revision { number: newest + 1 }
+    writes.push(Write { id: write_id.clone(), revision })
+    if writes.len() > REMEMBERED { writes = writes.slice(writes.len() - REMEMBERED, writes.len()) }
+    .Next(Kept { value: value.clone(), revision, saved_ns: now.ns, writes })
+}
+
+priv fn is_json(text: str) -> bool {
+    let _ = std.json.decode<std.json.Value>(text) catch { std.json.Bad { .. } => return false }
+    true
+}
+
+/// For stores: if `value` has all fields of `like`.
+pub fn is_like(value: str, like: str) -> bool fails { Error } {
+    let wanted = std.json.decode<std.json.Value>(like) catch { std.json.Bad { .. } => fail Error.Incompatible }
+    let std.json.Value.Object { keys, values } = wanted else { fail Error.Incompatible }
+    if keys.len() == 0 { return true }
+    let has = std.json.decode<std.json.Value>(value) catch { std.json.Bad { .. } => fail Error.Corrupt }
+    let std.json.Value.Object { keys: names, values: held } = has else { return false }
+    for i in 0..keys.len() {
+        let same = [true for j in 0..names.len() if names.get(j) == keys.get(i) && std.json.encode(held.get(j)) == std.json.encode(values.get(i))]
+        if same.len() == 0 { return false }
+    }
+    true
+}
+
+pub fn is_below(space: Vec<str>, above: Vec<str>) -> bool { space.len() >= above.len() && space.slice(0, above.len()) == above }
+
+@derive(Eq, Hash)
+priv struct Place { space: Vec<str>, name: str }
+
+priv struct Shelf { newest: u64 = 0, all: Map<Place, Kept> }
+
+priv fn Shelf.change(mut s: Shelf, space: Vec<str>, name: str, value: Option<str>, expected: Expect, write_id: str, now: std.time.Timestamp) -> Revision fails { Error } {
+    let place = Place { space: space.clone(), name: name.clone() }
+    match next_kept(s.all.get_cloned(place), value, expected, write_id, s.newest, now)? {
+        .Known(revision) => revision,
+        .Next(kept) => {
+            s.newest = kept.revision.number
+            s.all.insert(place, kept.clone())
+            kept.revision
+        }
+    }
+}
+
+priv fn Shelf.items(s: Shelf, below: Vec<str>) -> Vec<Item> {
+    let out = Vec<Item>.new()
+    for p in s.all.keys() {
+        if !is_below(p.space, below) { continue }
+        if s.all.get_cloned(p) is .Some(kept) { if kept.item(p.space, p.name) is .Some(i) { out.push(i.clone()) } }
+    }
+    out.sort_by_key(|i| std.u64.MAX - i.revision.number)
+    out
+}
+
+priv fn Shelf.search(s: Shelf, what: Search) -> Vec<Item> fails { Error } {
+    let out = Vec<Item>.new()
+    for i in s.items(what.space) {
+        if out.len() == what.limit { break }
+        if what.before is .Some(b) && i.revision.number >= b.number { continue }
+        if is_like(i.value, what.like)? { out.push(i.clone()) }
+    }
+    out
+}
+
+/// Lives as long as its `provide` block. Safe to share between tasks.
+pub layer Store.Memory: Store needs { std.sys.Clock } {
+    let shelf: std.sync.Shared<std.sync.Mutex<Shelf>> = std.sync.Shared.new_mutex<Shelf>(Shelf { all: Map.new<Place, Kept>() })
+
+    fn get(space: Vec<str>, name: str) -> Option<Item> fails { Error } {
+        std.sync.Shared.with_mutex(shelf, |mut s: Shelf| -> Option<Item> {
+            let .Some(kept) = s.all.get_cloned(Place { space: space.clone(), name: name.clone() }) else { return .None }
+            kept.item(space, name)
+        })
+    }
+
+    fn put(space: Vec<str>, name: str, value: str, expected: Expect, write_id: str) -> Revision fails { Error } {
+        let now = wall_time()
+        std.sync.Shared.with_mutex(shelf) { mut s => s.change(space, name, .Some(value.clone()), expected, write_id, now)? }
+    }
+
+    fn delete(space: Vec<str>, name: str, expected: Expect, write_id: str) fails { Error } {
+        let now = wall_time()
+        let _ = std.sync.Shared.with_mutex(shelf) { mut s => s.change(space, name, .None, expected, write_id, now)? }
+    }
+
+    fn search(what: Search) -> Vec<Item> fails { Error } { std.sync.Shared.with_mutex(shelf) { mut s => s.search(what)? } }
+
+    fn spaces(below: Vec<str>) -> Vec<Vec<str>> fails { Error } {
+        std.sync.Shared.with_mutex(shelf, |mut s: Shelf| -> Vec<Vec<str>> {
+            let out = Vec<Vec<str>>.new()
+            for i in s.items(below) { if !out.contains(i.space) { out.push(i.space.clone()) } }
+            out
+        })
+    }
+}

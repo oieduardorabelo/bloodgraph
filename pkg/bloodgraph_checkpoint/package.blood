@@ -1,0 +1,6 @@
+/// Saver contract, state codec, and memory and fault layers.
+Package {
+    name: "bloodgraph_checkpoint"
+    version: "0.0.1"
+    caps: [.Clock]
+}

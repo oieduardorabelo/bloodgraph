@@ -1,0 +1,211 @@
+namespace bloodgraph_checkpoint.contract
+
+@derive(Eq)
+priv enum Step { Commit(str), Record(str), Fail(str), Forget(u64), Prune(u64), Remove(u64) }
+
+/// `head` is 0 when nothing is saved.
+@derive(Eq)
+priv struct State {
+    head: u64 = 0,
+    text: str = "",
+    history: Vec<u64> = [],
+    tasks: Vec<str> = [],
+    failures: Vec<str> = [],
+}
+
+@derive(Copy, Eq)
+pub enum PowerScript { Save, Delete }
+
+/// Each step with the state after it.
+priv fn steps_of(script: PowerScript, retention: bloodgraph_checkpoint.Retention) -> Vec<(Step, State)> {
+    let all: Vec<(Step, State)> = match script {
+        .Save => [
+            (.Commit("one"), State { head: 1, text: "one", history: [1] }),
+            (.Record("a"), State { head: 1, text: "one", history: [1], tasks: ["a=a"] }),
+            (.Record("b"), State { head: 1, text: "one", history: [1], tasks: ["a=a", "b=b"] }),
+            (.Fail("c"), State { head: 1, text: "one", history: [1], tasks: ["a=a", "b=b"], failures: ["c=1 -"] }),
+            (.Commit("two"), State { head: 2, text: "two", history: [2, 1] }),
+            (.Forget(2), State { head: 2, text: "two", history: [2, 1] }),
+        ],
+        .Delete => [
+            (.Commit("one"), State { head: 1, text: "one", history: [1] }),
+            (.Commit("two"), State { head: 2, text: "two", history: [2, 1] }),
+            (.Prune(2), State { head: 2, text: "two", history: [2] }),
+            (.Record("a"), State { head: 2, text: "two", history: [2], tasks: ["a=a"] }),
+            (.Fail("b"), State { head: 2, text: "two", history: [2], tasks: ["a=a"], failures: ["b=1 -"] }),
+            (.Remove(2), State {}),
+            (.Commit("three"), State { head: 3, text: "three", history: [3] }),
+        ],
+    }
+    if retention == .All { return all }
+    let out = Vec<(Step, State)>.new()
+    for (step, state) in all {
+        if step is .Prune(_) { continue }
+        let short = state.clone()
+        short.history = []
+        out.push((step.clone(), short))
+    }
+    out
+}
+
+priv fn state_after(steps: Vec<(Step, State)>, done: u64) -> State { if done == 0 { State {} } else { steps[done - 1].1.clone() } }
+
+/// The text of revision N is the same in both scripts.
+priv fn readable(revision: u64) -> bool needs { bloodgraph_checkpoint.History } fails { bloodgraph_checkpoint.Error } {
+    let .Some(r) = bloodgraph_checkpoint.History.read(key("power"), bloodgraph_checkpoint.Revision { number: revision })? else { return false }
+    r.payload == payload(["one", "two", "three"][revision - 1])
+}
+
+priv fn history_of(retention: bloodgraph_checkpoint.Retention) -> Vec<u64> needs { bloodgraph_checkpoint.History } fails { bloodgraph_checkpoint.Error } {
+    if retention != .All { return [] }
+    let out = Vec<u64>.new()
+    for r in bloodgraph_checkpoint.History.list(key("power"), .None, 10)? {
+        if !readable(r.number)? { fail bloodgraph_checkpoint.Error.Corrupt }
+        out.push(r.number)
+    }
+    out
+}
+
+/// Results for the parent `head`. After `Remove` those of revision 2 must be gone.
+priv fn step_of(head: u64) -> bloodgraph_checkpoint.Revision { bloodgraph_checkpoint.Revision { number: if head == 0 { 2 } else { head } } }
+
+priv fn tasks_of(head: u64) -> Vec<str> needs { bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_checkpoint.Error } {
+    results(key("power"), step_of(head)) catch { std.Malformed { .. } => fail bloodgraph_checkpoint.Error.Corrupt, _ => ? }
+}
+
+priv fn head_of() -> (u64, str) needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error } {
+    let .Some(r) = bloodgraph_checkpoint.Checkpointer.latest(key("power"))? else { return (0, "") }
+    let text = std.bytes.to_str(r.payload.bytes) catch { std.Malformed { .. } => fail bloodgraph_checkpoint.Error.Corrupt }
+    (r.revision.number, text.clone())
+}
+
+priv fn observe(retention: bloodgraph_checkpoint.Retention) -> State needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_checkpoint.History } fails { bloodgraph_checkpoint.Error } {
+    let (head, text) = head_of()?
+    State { head, text, history: history_of(retention)?, tasks: tasks_of(head)?, failures: failed(key("power"), step_of(head))? }
+}
+
+@derive(Copy)
+priv enum Look { Latest, Keys, Threads, Tasks, Failures, List, ReadNew, ReadOld }
+
+priv const LOOKS: Vec<Look> = [.Latest, .Keys, .Threads, .Tasks, .Failures, .List, .ReadNew, .ReadOld]
+
+/// One kind of read alone, because the flush of one read would hide a missing flush in another.
+priv fn look(at: Look, retention: bloodgraph_checkpoint.Retention, head: u64) -> str needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_checkpoint.History } fails { bloodgraph_checkpoint.Error } {
+    match at {
+        .Latest => {
+            let (revision, text) = head_of()?
+            "$revision=$text"
+        }
+        .Keys => "${bloodgraph_checkpoint.Checkpointer.keys("power")?.len()}",
+        .Threads => std.json.encode(thread_times()?),
+        .Tasks => std.json.encode(tasks_of(head)?),
+        .Failures => std.json.encode(failed(key("power"), step_of(head))?),
+        .List => if retention == .All { "${bloodgraph_checkpoint.History.list(key("power"), .None, 10)?.len()}" } else { "" },
+        .ReadNew => if retention == .All { "${readable(head + 1)?}" } else { "" },
+        // The one that `Prune` drops.
+        .ReadOld => if retention == .All { "${readable(1)?}" } else { "" },
+    }
+}
+
+priv fn perform(step: Step, before: State) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_checkpoint.History } fails { bloodgraph_checkpoint.Error } {
+    let k = key("power")
+    let head = bloodgraph_checkpoint.Revision { number: before.head }
+    match step {
+        .Commit(text) => { let _ = bloodgraph_checkpoint.Checkpointer.commit(k, if before.head == 0 { bloodgraph_checkpoint.Head.Missing } else { bloodgraph_checkpoint.Head.At(head) }, text, payload(text))? }
+        .Record(task) => { let _ = bloodgraph_checkpoint.TaskJournal.record(k, head, task, payload(task))? }
+        .Fail(task) => bloodgraph_checkpoint.TaskJournal.note_failure(k, head, task, "try 1", .None)?,
+        .Forget(number) => bloodgraph_checkpoint.TaskJournal.forget(k, bloodgraph_checkpoint.Revision { number })?,
+        .Prune(number) => bloodgraph_checkpoint.History.prune(k, bloodgraph_checkpoint.Revision { number })?,
+        .Remove(number) => bloodgraph_checkpoint.Checkpointer.remove(k, bloodgraph_checkpoint.Revision { number })?,
+    }
+}
+
+/// The steps that returned before the power went.
+priv fn confirmed(steps: Vec<(Step, State)>) -> u64 needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_checkpoint.History } {
+    for i in 0..steps.len() {
+        let result = try perform(steps[i].0, state_after(steps, i))
+        if result is .Err(_) { return i }
+    }
+    steps.len()
+}
+
+/// `remove` drops several things and the head last.
+priv fn half_removed(seen: State, old: State) -> bool {
+    for r in seen.history { if !old.history.contains(r) { return false } }
+    for t in seen.tasks { if !old.tasks.contains(t) { return false } }
+    for f in seen.failures { if !old.failures.contains(f) { return false } }
+    seen.head == old.head && seen.text == old.text && (old.history.len() == 0 || seen.history.contains(old.head))
+}
+
+priv fn recovered(retention: bloodgraph_checkpoint.Retention, steps: Vec<(Step, State)>, done: u64) -> bool needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_checkpoint.History } fails { bloodgraph_checkpoint.Error } {
+    let old = state_after(steps, done)
+    let seen = observe(retention)?
+    if done == steps.len() { return seen == old }
+    let (step, new) = steps[done]
+    let removing = step is .Remove(_)
+    if seen != old && seen != new && !(removing && half_removed(seen, old)) { return false }
+    if !removing || seen != new { perform(step, old)? }
+    if observe(retention)? != new { return false }
+    // One step more, because only the next commit shows a lost revision counter.
+    if done + 1 == steps.len() { return true }
+    perform(steps[done + 1].0, new)?
+    observe(retention)? == steps[done + 1].1
+}
+
+/// What one read saw must survive the next power loss.
+priv fn read_stays(at: Look, retention: bloodgraph_checkpoint.Retention, head: u64, seed: u64) -> bool needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_checkpoint.History, std.sim.Disk } fails { bloodgraph_checkpoint.Error } {
+    let seen = look(at, retention, head)?
+    std.sim.Disk.crash(seed)
+    look(at, retention, head)? == seen
+}
+
+/// A repeat that succeeds confirms the step, also when the first try had already written it.
+priv fn repeat_stays(retention: bloodgraph_checkpoint.Retention, steps: Vec<(Step, State)>, done: u64, seed: u64) -> bool needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_checkpoint.History, std.sim.Disk } fails { bloodgraph_checkpoint.Error } {
+    // `remove` cannot be repeated once it is done.
+    if done == steps.len() || steps[done].0 is .Remove(_) { return true }
+    perform(steps[done].0, state_after(steps, done))?
+    std.sim.Disk.crash(seed)
+    observe(retention)? == steps[done].1
+}
+
+/// What happens after the cut. `Read` and `Repeat`: only the process dies. Another one reads or repeats the open step,
+/// and then the power goes.
+@derive(Copy)
+pub enum Loss { Power, Read, Repeat }
+
+priv fn survives(loss: Loss, at: u64, retention: bloodgraph_checkpoint.Retention, steps: Vec<(Step, State)>, done: u64, seed: u64) -> bool needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_checkpoint.History, std.sim.Disk } fails { bloodgraph_checkpoint.Error } {
+    match loss {
+        .Power => recovered(retention, steps, done)?,
+        .Read => read_stays(LOOKS[(at + seed) % LOOKS.len()], retention, state_after(steps, done).head, seed)? && recovered(retention, steps, done)?,
+        .Repeat => repeat_stays(retention, steps, done, seed)?,
+    }
+}
+
+/// For savers on a disk. Run it over `std.sim.SimDisk` and `std.sys.SimFs`. It stops the script before every write, flush
+/// and rename. A confirmed step must stay. An open one is there or not, only `remove` can be half done. Each seed decides
+/// which unflushed names and bytes survive. Test all of `Loss`, in one test or in several that run at the same time.
+pub fn check_power_loss(script: PowerScript, retention: bloodgraph_checkpoint.Retention, losses: Vec<Loss>, seeds: u64) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_checkpoint.History, std.sim.Disk, std.test.Asserts } fails { std.sys.IoError } {
+    let steps = steps_of(script, retention)
+    let _ = std.sim.Disk.run(.Cut { at: 0, before: true })?
+    std.r#test.assert_msg(confirmed(steps) == steps.len(), "the script runs without a power loss")
+    let .Cut { edges, .. } = std.sim.Disk.run(.CutState)? else { return std.r#test.fail_msg("no cut state") }
+    // The last round stops after the script.
+    for at in 1..=edges + 1 {
+        for seed in 0..seeds {
+            for loss in losses {
+                let _ = std.sim.Disk.run(.Reset)?
+                let _ = std.sim.Disk.run(.Cut { at, before: true })?
+                let done = confirmed(steps)
+                let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { return std.r#test.fail_msg("no cut state") }
+                std.r#test.assert_msg(hit == (at <= edges), "the power goes before write $at of $edges")
+                let _ = std.sim.Disk.run(match loss {
+                    .Power => .CutCrash { seed },
+                    .Read | .Repeat => .Cut { at: 0, before: true },
+                })?
+                let result = try survives(loss, at, retention, steps, done, seed)
+                let story = match loss { .Power => "power loss", .Read => "kill, read, power loss", .Repeat => "kill, repeat, power loss" }
+                std.r#test.assert_msg(result == Result.Ok(true), "$story before write $at of $edges, seed $seed, after step $done")
+            }
+        }
+    }
+}

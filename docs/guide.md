@@ -2,7 +2,7 @@
 
 Three programs show most of this: [refund](../examples/refund/main.blood) waits for a person,
 [wordcount](../examples/wordcount/main.blood) works in parallel, and [agent](../examples/agent/main.blood) streams a fake model.
-Every signature: `blood map --sig 'blood_runner.*'`.
+Every signature: `blood map --sig 'bloodgraph_runner.*'`.
 
 ## Build a workflow
 
@@ -21,7 +21,7 @@ The codec `Identity` holds the graph name and three versions. Raise one when old
 
 ```blood
 let run = w.resume<Step, Job>(key, invocation) { _ => true } catch {
-    blood_runner.Error.Missing => w.start(key, invocation, Job { files: files.clone() }),
+    bloodgraph_runner.Error.Missing => w.start(key, invocation, Job { files: files.clone() }),
     _ => ?
 }
 ```
@@ -55,7 +55,7 @@ approve the next question. [agent](../examples/agent/main.blood) does this.
 - **Breakpoints:** a wrapper around your handler replies `.Stop` before or after the nodes you choose. Look at the state, then
   run on.
 
-[question_recipe_tests.blood](../pkg/blood_runner/question_recipe_tests.blood) has the code for the first and the last.
+[question_recipe_tests.blood](../pkg/bloodgraph_runner/question_recipe_tests.blood) has the code for the first and the last.
 
 ### Ask with data
 
@@ -64,7 +64,7 @@ approve the next question. [agent](../examples/agent/main.blood) does this.
 ```blood
 match w.ask<Step, Purchase, Approval>(ticket, "approve", Purchase { item, cents })? {
     .Open(pause) => ticket.wait([pause]),   // in a single node: (s, .Wait([pause]))
-    .Answered(a) => w.record(ticket, [blood_graph.Write { field: "approvals", value: a }]),
+    .Answered(a) => w.record(ticket, [bloodgraph.Write { field: "approvals", value: a }]),
 }
 ```
 
@@ -78,7 +78,7 @@ workflow again. In a batch that still runs, call `wake` first.
 - The first answer counts. After a failed save repeat `reply`: the same answer again changes nothing.
 - Use `.Pause` when a name is enough and the answer belongs in the state.
 
-See [question_tests.blood](../pkg/blood_runner/question_tests.blood).
+See [question_tests.blood](../pkg/bloodgraph_runner/question_tests.blood).
 
 ## Effects that must not repeat
 
@@ -102,11 +102,11 @@ pay(s)?
 - `open_claims(key)` lists what is in doubt. Look at it before `migrate` or `fork`.
 - It costs one more save, so use it only where a repeat hurts. Use one name for each effect.
 
-See [claim_tests.blood](../pkg/blood_runner/claim_tests.blood) and [design](design.md#claims).
+See [claim_tests.blood](../pkg/bloodgraph_runner/claim_tests.blood) and [design](design.md#claims).
 
 ## Data for all threads
 
-The state belongs to one thread. `Store` holds what many threads share, for example what a person likes. `blood_checkpoint.sqlite.Open`
+The state belongs to one thread. `Store` holds what many threads share, for example what a person likes. `bloodgraph_checkpoint.sqlite.Open`
 serves it from the same file as the saves, and `Store.Memory` is for tests.
 
 ```blood
@@ -123,7 +123,7 @@ for item in Store.search(.{ space: ["users"], like: r#"{"kind":"food"}"#, limit:
 - A space is a path. Take the user from your own login and never from the text of a model.
 - There is no search by meaning, and no item expires.
 
-See [store_recipe_tests.blood](../pkg/blood_runner/store_recipe_tests.blood).
+See [store_recipe_tests.blood](../pkg/bloodgraph_runner/store_recipe_tests.blood).
 
 ## Work in parallel
 
@@ -148,7 +148,7 @@ w.join(mut run, batch) { s, write => Job { words: s.words + write.value, ..s.clo
 - An ephemeral batch uses `settle_ephemeral`.
 - **Different work for each item:** put the kind of work into the item, for example an enum, and let the worker `match` it.
 - **A branch with many steps:** let the worker `enter` a child graph. Each branch has its own length and saves, and the join waits
-  for all of them. [branch_recipe_tests.blood](../pkg/blood_runner/branch_recipe_tests.blood) has both.
+  for all of them. [branch_recipe_tests.blood](../pkg/bloodgraph_runner/branch_recipe_tests.blood) has both.
 - `next(4)` hands out at most four tasks at a time.
 - A worker ends with `w.record(ticket, writes)`, which saves its result. `ticket.done(writes)` does not save it.
 - `join` applies the writes in task order. Two writes to one field need the rule `.Reduced`.
@@ -166,13 +166,13 @@ a worker. Then run the parent again with a handler that answers the child. For a
 - **A child that remembers:** `enter` starts a new child for each step. `child.enter_again(ticket, name, first, update, consistent)`
   keeps one child per name for the whole life of the parent run, so it knows its earlier visits. Each step that enters it is a
   new turn, and `update` adds the input. After a crash the step continues the same turn, so nothing is added twice. Tasks of one
-  parallel step need a name each, or you get `Shared`. See [memory_tests.blood](../pkg/blood_runner/memory_tests.blood).
-- To use a whole graph as one node, see `as_node` in [child_tests.blood](../pkg/blood_runner/child_tests.blood).
+  parallel step need a name each, or you get `Shared`. See [memory_tests.blood](../pkg/bloodgraph_runner/memory_tests.blood).
+- To use a whole graph as one node, see `as_node` in [child_tests.blood](../pkg/bloodgraph_runner/child_tests.blood).
 - Children stay on disk when their step is over. `prune_children` deletes those, but not a child that remembers. Stop all processes of the thread first.
 
 ## Long-lived runs
 
-- **List:** `blood_checkpoint.Checkpointer.threads()` names every thread with the newest save time of it and its children.
+- **List:** `bloodgraph_checkpoint.Checkpointer.threads()` names every thread with the newest save time of it and its children.
   It reads every head, so use it for a list or a cleanup, not in each step. One damaged head fails the whole list.
 - **Look:** `look` returns the state, the save time and what comes next: a pause, a node, tasks, the end, or no steps left.
   It runs nothing. `refund list` and `refund clean` use both.
@@ -195,25 +195,25 @@ a worker. Then run the parent again with a handler that answers the child. For a
 - **Start at a node:** `start_at` begins a new run at a node, to skip steps or to test a part of a graph. With the state from
   `recall` you can go on from an old save at another node.
 - **Go back to a step:** walk over `History.list`, `recall` each revision, stop where `next` is your node, and `fork` there.
-  See `before_node` in [history_tests.blood](../pkg/blood_runner/history_tests.blood). The snapshot also has the state and the
+  See `before_node` in [history_tests.blood](../pkg/bloodgraph_runner/history_tests.blood). The snapshot also has the state and the
   save time. `recall` fails on a revision with a route or a codec that does not fit this workflow.
 - **Ask a question again:** fork where `next` is `Paused`, or from an older save. The newest save before the node can
   already hold the answer. A fork from there does not ask, so an old approval would count for whatever you change in `update`.
 - **Long chats:** each save holds the whole state, and above `max_bytes` it fails with `PayloadTooLarge`. Let a node replace old
-  messages with a summary. See `chat` in [turn_tests.blood](../pkg/blood_runner/turn_tests.blood).
-- **Delete:** `blood_checkpoint.delete_thread` removes a run with its children, history and task results.
+  messages with a summary. See `chat` in [turn_tests.blood](../pkg/bloodgraph_runner/turn_tests.blood).
+- **Delete:** `bloodgraph_checkpoint.delete_thread` removes a run with its children, history and task results.
 
 To delete old runs, compare `saved_at` with your own limit, and check with `look` that the run is `Finished`. Make sure that
 nobody starts a new turn meanwhile, because `delete_thread` also deletes a run that just continued.
 
 `saved_at` comes from the clock of the machine that saved, so it can jump. The order of saves is the revision, never the time.
 
-Tests with full code: [turns and migration](../pkg/blood_runner/turn_tests.blood),
-[history and forks](../pkg/blood_runner/history_tests.blood).
+Tests with full code: [turns and migration](../pkg/bloodgraph_runner/turn_tests.blood),
+[history and forks](../pkg/bloodgraph_runner/history_tests.blood).
 
 ## Timeout, retry, stop
 
-These are plain code in your app. [recipe_tests.blood](../pkg/blood_runner/recipe_tests.blood) has a tested recipe for each.
+These are plain code in your app. [recipe_tests.blood](../pkg/bloodgraph_runner/recipe_tests.blood) has a tested recipe for each.
 
 - **Retry:** use the same `Ticket.key` for every attempt, and wait longer each time. Add a random part to the wait when many
   runs call the same service.
@@ -234,7 +234,7 @@ These are plain code in your app. [recipe_tests.blood](../pkg/blood_runner/recip
 ## Stream text to a screen
 
 A handler can show its work before it returns, for example the words of a model. Send chunks through a service of your app into
-a `std.sync.Channel`. [recipe_tests.blood](../pkg/blood_runner/recipe_tests.blood) has the full code.
+a `std.sync.Channel`. [recipe_tests.blood](../pkg/bloodgraph_runner/recipe_tests.blood) has the full code.
 
 - Chunks are only a preview. They are not saved. At the end show `run.state()`.
 - Give each chunk `Ticket.key`, an attempt and its place. After a crash the key is the same and the attempt is new, so the
@@ -254,7 +254,7 @@ Events hold names but no state. The name of a pause is one of them, so keep secr
 To show the state after each step, let the observer send a tick on `Committed`, and let the screen call `look`. A slow screen
 can skip steps, but the waiting tick brings it to the newest save. The screen must also call `look` once when it starts, because
 a crash can lose a tick, and repeat a `look` that failed. See `Follow` in
-[recipe_tests.blood](../pkg/blood_runner/recipe_tests.blood).
+[recipe_tests.blood](../pkg/bloodgraph_runner/recipe_tests.blood).
 
 For one stream with events and text in the right order, let one layer provide both services and send to one channel. See
 `Combined` there.

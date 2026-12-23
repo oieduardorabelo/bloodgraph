@@ -1,0 +1,43 @@
+namespace bloodgraph_checkpoint.contract
+
+test "the memory journal follows the journal contract" {
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.TaskJournal.Memory } { check_journal()? }
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks, bloodgraph_checkpoint.TaskJournal.Memory } { check_journal_race()? }
+    provide { std.sys.Clock.Test, bloodgraph_checkpoint.TaskJournal.Memory } { check_failures()? }
+}
+
+test "a disabled journal rejects every operation" {
+    provide { bloodgraph_checkpoint.TaskJournal.Disabled } {
+        let parent = bloodgraph_checkpoint.Revision { number: 1 }
+        assert recorded(key("t"), parent, "a", "x") == Option.Some(bloodgraph_checkpoint.Error.Disabled)
+        let read = try {
+            let _ = bloodgraph_checkpoint.TaskJournal.completed(key("t"), parent)?
+            false
+        } catch { e => e == bloodgraph_checkpoint.Error.Disabled }
+        let forgot = try {
+            bloodgraph_checkpoint.TaskJournal.forget(key("t"), parent)?
+            false
+        } catch { e => e == bloodgraph_checkpoint.Error.Disabled }
+        let noted = try {
+            bloodgraph_checkpoint.TaskJournal.note_failure(key("t"), parent, "a", "try 1", .None)?
+            false
+        } catch { e => e == bloodgraph_checkpoint.Error.Disabled }
+        let listed = try {
+            let _ = bloodgraph_checkpoint.TaskJournal.failures(key("t"), parent)?
+            false
+        } catch { e => e == bloodgraph_checkpoint.Error.Disabled }
+        assert read && forgot && noted && listed
+    }
+}
+
+test "a journal fault happens before or after the write" {
+    let parent = bloodgraph_checkpoint.Revision { number: 1 }
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.TaskJournal.Memory, bloodgraph_checkpoint.TaskJournal.Faulty(.BeforeCommit, 1) } {
+        assert recorded(key("t"), parent, "a", "x") == Option.Some(bloodgraph_checkpoint.Error.Unavailable)
+        assert results(key("t"), parent)?.len() == 0 && recorded(key("t"), parent, "a", "x") is .None
+    }
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.TaskJournal.Memory, bloodgraph_checkpoint.TaskJournal.Faulty(.LostAcknowledgement, 1) } {
+        assert recorded(key("t"), parent, "a", "x") == Option.Some(bloodgraph_checkpoint.Error.CommitUnknown)
+        assert results(key("t"), parent)? == ["a=x"] && recorded(key("t"), parent, "a", "x") is .None
+    }
+}

@@ -1,0 +1,104 @@
+namespace bloodgraph_runner
+
+/// Task 0 fails, with a text or without. Task 1 works.
+priv fn half_fails(w: Workflow<Leg>, mut b: Batch<Leg, str>, reason: str) -> Vec<Trouble> needs { bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
+    let results = Vec<Result<Done<str>, Trouble>>.new()
+    for t in b.next(9)? {
+        if t.index == 0 {
+            if reason != "" { t.explain(reason) }
+            results.push(.Err(.Crashed))
+        } else { results.push(.Ok(w.record(t, [bloodgraph.Write { field: "booked", value: "ok" }]))) }
+    }
+    b.settle(move results)?
+}
+
+priv fn trip_states(w: Workflow<Leg>) -> Vec<TaskState> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_checkpoint.Error, Error } {
+    states(w.look<Leg, Trip>(thread("trip")) { _ => true }?.tasks<Trip>(thread("trip"))?)
+}
+
+priv fn failed_with(state: TaskState, count: u64, reason: Option<str>) -> bool { state is .Failed { count: n, reason: r, .. } && n == count && r == reason }
+
+test "a failed task shows its tries and reason, and its siblings do not" {
+    let w = trip(20)?
+    let desk = booking()?
+    provide { std.sys.Clock.Test, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("trip"), "a", Trip { stops: ["Bonn", "Oslo"] })
+        assert drive_trip(w, mut r)? == Status.Tasks
+        let b = w.open<Leg, Trip, str>(r)?
+        std.sys.Clock.sleep(std.time.Duration { ns: 5 })
+        assert half_fails(w, mut b, "hotel is full")? == [Trouble.Crashed]
+        let seen = trip_states(w)?
+        assert failed_with(seen[0], 1, .Some("hotel is full")) && seen[1] == TaskState.Saved
+        assert seen[0] is .Failed { at, .. } && at.ns == std.sys.Clock.wall().ns
+        // An old text does not stay for a new failure.
+        assert half_fails(w, mut b, "")?.len() == 1 && failed_with(trip_states(w)?[0], 2, .None)
+
+        // The same process opens the batch again, and then another process.
+        let again = w.open<Leg, Trip, str>(r)?
+        assert half_fails(w, mut again, "")?.len() == 1 && failed_with(trip_states(w)?[0], 3, .None)
+        let other = w.resume<Leg, Trip>(thread("trip"), "b") { _ => true }?
+        let last = w.open<Leg, Trip, str>(other)?
+        let t = last.next(1)?[0].clone()
+        // Counts also when the process dies right after the text.
+        t.explain("no net")
+        assert failed_with(trip_states(w)?[0], 4, .Some("no net"))
+        let waits = book_or_wait(w, desk, t, other.state(), office("", false), [])?
+        let results = Vec<Result<Done<str>, Trouble>>.new()
+        results.push(.Ok(waits))
+        assert last.settle(move results)?.len() == 0 && trip_states(w)?[0] is .Waiting(_)
+        let _ = w.record<Leg, str>(t, [bloodgraph.Write { field: "booked", value: "ok" }])
+        assert trip_states(w)?[0] == TaskState.Saved
+    }
+}
+
+test "a failed node shows its tries until the run moves on" {
+    let w = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        for i in 1..=3u64 {
+            let r = if i == 1 { w.start(thread("t"), "p1", Notes {}) } else { w.resume<Clerk, Notes>(thread("t"), "p$i") { _ => true }? }
+            for k in 1..=2u64 {
+                let crashed = try {
+                    let _ = w.run<Clerk, Notes, Trouble>(mut r) { t, _ =>
+                        if k == 2 { t.explain("try $i") }
+                        fail Trouble.Crashed
+                    }?
+                    false
+                } catch { Trouble.Crashed => true, _ => ? }
+                let tasks = w.look<Clerk, Notes>(thread("t")) { _ => true }?.tasks<Notes>(thread("t"))?
+                assert crashed && failed_with(tasks[0].state, 2 * i + k - 2, if k == 2 { .Some("try $i") } else { .None })
+            }
+        }
+        let r = w.resume<Clerk, Notes>(thread("t"), "p4") { _ => true }?
+        let _ = w.run<Clerk, Notes, std.tasks.NoError>(mut r) { t, n => (n.clone(), if t.tag == .Book { .Next(.Plain) } else { .Stop }) }?
+        let tasks = w.look<Clerk, Notes>(thread("t")) { _ => true }?.tasks<Notes>(thread("t"))?
+        assert tasks == [Task { name: "sum/0", state: .Open }]
+    }
+}
+
+test "a stop, a question or an unsaved result is no failure" {
+    let w = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Notes {})
+        assert w.run<Clerk, Notes, std.tasks.NoError>(mut r) { _, n => (n.clone(), .Stop) }? == Status.Stopped
+        assert w.run<Clerk, Notes, std.tasks.NoError>(mut r) { t, n => (n.clone(), .Wait([Pause { name: "ask", id: t.key.clone() }])) }? is .Waiting(_)
+        let s = w.look<Clerk, Notes>(thread("t")) { _ => true }?
+        assert s.tasks<Notes>(thread("t"))?[0].state == TaskState.Open
+        assert bloodgraph_checkpoint.TaskJournal.failures(thread("t"), s.revision)?.len() == 0
+    }
+}
+
+test "a journal that cannot save the failure does not hide the real error" {
+    let w = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Disabled, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Notes {})
+        let crashed = try {
+            let _ = w.run<Clerk, Notes, Trouble>(mut r) { t, _ =>
+                t.explain("lost")
+                fail Trouble.Crashed
+            }?
+            false
+        } catch { Trouble.Crashed => true, _ => ? }
+        assert crashed
+        assert w.run<Clerk, Notes, std.tasks.NoError>(mut r) { _, n => (n.clone(), .Next(.Plain)) }? == Status.Finished
+    }
+}

@@ -1,0 +1,45 @@
+namespace bloodgraph_runner
+
+/// Reads, changes and writes. The key of the step makes a repeat harmless, although it sees another count.
+priv fn count_visit(t: Ticket<Count>) needs { bloodgraph_checkpoint.Store } fails { bloodgraph_checkpoint.Error } {
+    while true {
+        let now = bloodgraph_checkpoint.Store.get(["users", "42"], "visits")?
+        let (visits, expected) = if now is .Some(i) { (i.read<u64>()?, bloodgraph_checkpoint.Expect.At(i.revision)) } else { (0u64, bloodgraph_checkpoint.Expect.Missing) }
+        let _ = bloodgraph_checkpoint.Store.put(["users", "42"], "visits", "${visits + 1}", expected, t.key) catch {
+            // Another run was faster, so read again.
+            bloodgraph_checkpoint.Error.Conflict => continue,
+            _ => ?
+        }
+        return
+    }
+}
+
+test "recipe: a step changes data of all threads once, although it runs again after a crash" {
+    let w = counter(8)?
+    for fault in [bloodgraph_checkpoint.Fault.BeforeCommit, .LostAcknowledgement] {
+        provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Store.Memory, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+            for name in ["monday", "tuesday"] {
+                let runs: u64 = 0
+                let died = try {
+                    provide { bloodgraph_checkpoint.Checkpointer.Faulty(fault, 2) } {
+                        let r = w.start(thread(name), "a", Counter { target: 1 })
+                        let _ = w.run<Count, Counter, bloodgraph_checkpoint.Error>(mut r) { t, s =>
+                            if t.tag == .Add { runs += 1; count_visit(t)? }
+                            count(t.tag, s)
+                        }?
+                    }
+                    false
+                } catch { bloodgraph_checkpoint.Error.Unavailable | bloodgraph_checkpoint.Error.CommitUnknown => true, _ => ? }
+                assert died
+                let r = w.resume<Count, Counter>(thread(name), "b") { _ => true }?
+                let status = w.run<Count, Counter, bloodgraph_checkpoint.Error>(mut r) { t, s =>
+                    if t.tag == .Add { runs += 1; count_visit(t)? }
+                    count(t.tag, s)
+                }?
+                assert status == .Finished && runs == if fault == .BeforeCommit { 2 } else { 1 }
+            }
+            let .Some(i) = bloodgraph_checkpoint.Store.get(["users", "42"], "visits")? else { fail Error.Missing }
+            assert i.read<u64>()? == 2
+        }
+    }
+}

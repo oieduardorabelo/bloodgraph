@@ -5,9 +5,9 @@ Package {
     entry: "wordcount.main"
     caps: [.Clock, .Env, .Fs, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "blood_graph", caps: [] }
-        Dep { name: "blood_checkpoint", caps: [.Clock] }
-        Dep { name: "blood_checkpoint.file", caps: [.Clock, .Fs] }
-        Dep { name: "blood_runner", caps: [.Clock] }
+        Dep { name: "bloodgraph", caps: [] }
+        Dep { name: "bloodgraph_checkpoint", caps: [.Clock] }
+        Dep { name: "bloodgraph_checkpoint.file", caps: [.Clock, .Fs] }
+        Dep { name: "bloodgraph_runner", caps: [.Clock] }
     ]
 }

@@ -1,0 +1,158 @@
+namespace bloodgraph_runner
+
+priv fn states(tasks: Vec<Task>) -> Vec<TaskState> { [t.state.clone() for t in tasks] }
+
+priv fn child_key(parent: bloodgraph_checkpoint.Key, visit: str, name: str) -> bloodgraph_checkpoint.Key {
+    let key = parent.clone()
+    key.scope.push(visit.clone())
+    key.scope.push(name.clone())
+    key
+}
+
+priv fn tasks_error(s: Snapshot<Trip>, key: bloodgraph_checkpoint.Key) -> Option<bloodgraph_checkpoint.Error> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } {
+    let read = try s.tasks<Trip>(key)
+    if read is .Err(e) { .Some(e) } else { .None }
+}
+
+test "a parallel step tells saved, waiting and open tasks apart" {
+    let w = trip(20)?
+    let desk = booking()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("trip"), "a", Trip { stops: ["Bonn", "Oslo", "Rome"] })
+        let _ = drive_trip(w, mut r)?
+        let before = w.look<Leg, Trip>(thread("trip")) { _ => true }?
+        let tasks = before.tasks<Trip>(thread("trip"))?
+        assert [t.name.clone() for t in tasks] == ["book/0", "book/1", "book/2"]
+        assert states(tasks) == [TaskState.Open, TaskState.Open, TaskState.Open]
+        let o = office("", false)
+        let b = w.open<Leg, Trip, str>(r)?
+        let results = Vec<Result<Done<str>, Trouble>>.new()
+        // The third task is not started yet.
+        for t in b.next(2)? { results.push(.Ok(book_or_wait(w, desk, t, r.state(), o, [])?)) }
+        assert b.settle(move results)?.len() == 0
+        let key = child_key(thread("trip"), "book/0@${before.revision.number}", "booking")
+        let question = Question { key, pause: b.pauses()[0].clone() }
+        assert states(before.tasks<Trip>(thread("trip"))?) == [TaskState.Waiting([question.clone()]), TaskState.Saved, TaskState.Open]
+        assert open_questions(thread("trip"))? == [question.clone()] && open_questions(question.key)? == [question.clone()]
+        // The key opens the child itself.
+        assert desk.look<Desk, Booking>(question.key) { _ => true }?.progress.state.stop == "Bonn"
+        while true {
+            let open = b.pauses()
+            b.wake()
+            let tickets = b.next(3)?
+            if tickets.len() == 0 { break }
+            let more = Vec<Result<Done<str>, Trouble>>.new()
+            for t in tickets { more.push(.Ok(book_or_wait(w, desk, t, r.state(), o, open)?)) }
+            assert b.settle(move more)?.len() == 0
+        }
+        assert states(before.tasks<Trip>(thread("trip"))?) == [TaskState.Saved, TaskState.Saved, TaskState.Saved]
+        w.join(mut r, b) { s, write => add(s, write.value) }?
+        assert drive_trip(w, mut r)? == Status.Finished && open_questions(thread("trip"))?.len() == 0
+        assert tasks_error(before, thread("trip")) == Option.Some(bloodgraph_checkpoint.Error.Conflict)
+        assert w.look<Leg, Trip>(thread("trip")) { _ => true }?.tasks<Trip>(thread("trip"))?.len() == 0
+    }
+}
+
+test "a saved result of an unknown task is refused" {
+    let w = trip(20)?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("trip"), "a", Trip { stops: ["Bonn"] })
+        let _ = drive_trip(w, mut r)?
+        let s = w.look<Leg, Trip>(thread("trip")) { _ => true }?
+        let _ = bloodgraph_checkpoint.TaskJournal.record(thread("trip"), s.revision, "book/7", w.codec.encode("x")?)?
+        assert tasks_error(s, thread("trip")) == Option.Some(bloodgraph_checkpoint.Error.Corrupt)
+    }
+}
+
+/// `outer` waits for `middle`, which waits for the desk.
+priv fn relay(middle: Workflow<Solo>, desk: Workflow<Desk>, t: Ticket<Solo>, s: Trip, o: Office) -> (Trip, Reply) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+    let r = middle.enter<Solo, Solo, Trip>(t, "middle", Trip { stops: [] }) { _ => true }?
+    match drive_solo(middle, desk, mut r, o, .None)? {
+        .Waiting(pauses) => (s.clone(), .Wait(pauses.clone())),
+        _ => (s.clone(), .Next(.Plain)),
+    }
+}
+
+test "a single node shows the question of a child of its child" {
+    let w = solo()?
+    let desk = booking()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let o = office("", false)
+        let r = w.start(thread("solo"), "a", Trip { stops: [] })
+        let status = w.run<Solo, Trip, Error>(mut r) { t, s => relay(w, desk, t, s, o) catch { _ => fail Error.Missing } }?
+        let .Waiting(asked) = status else { fail Error.Missing }
+        let s = w.look<Solo, Trip>(thread("solo")) { _ => true }?
+        assert s.next == Next.Node("only")
+        let middle = child_key(thread("solo"), "only/0@${s.revision.number}", "middle")
+        let inner = w.look<Solo, Trip>(middle) { _ => true }?
+        let key = child_key(middle, "only/0@${inner.revision.number}", "booking")
+        let expected = [Task { name: "only/0", state: .Waiting([Question { key: key.clone(), pause: asked[0].clone() }]) }]
+        assert s.tasks<Trip>(thread("solo"))? == expected
+        assert open_questions(thread("solo"))? == [Question { key, pause: asked[0].clone() }]
+        assert prune_children(thread("solo"))? == 0
+        // The runner does not use a saved result here, so it must not hide the question.
+        let _ = bloodgraph_checkpoint.TaskJournal.record(thread("solo"), s.revision, "only/0", w.codec.encode("x")?)?
+        assert s.tasks<Trip>(thread("solo"))? == expected
+    }
+}
+
+test "a question from an earlier visit of the node does not count" {
+    let w = solo()?
+    let desk = booking()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let o = office("", false)
+        let r = w.start(thread("solo"), "a", Trip { stops: [] })
+        assert w.run<Solo, Trip, std.tasks.NoError>(mut r) { _, s => (s.clone(), .Stop) }? == Status.Stopped
+        let old = desk.start(child_key(thread("solo"), "only/0@99", "booking"), "b", Booking { stop: "Rome", asks: true })
+        assert desk.run<Desk, Booking, Trouble>(mut old) { d, b => serve(d, b, o)? }? is .Paused(_)
+        let s = w.look<Solo, Trip>(thread("solo")) { _ => true }?
+        assert states(s.tasks<Trip>(thread("solo"))?) == [TaskState.Open] && open_questions(thread("solo"))?.len() == 0
+    }
+}
+
+/// The first worker gives up on the question of its child and records a result. The others wait.
+priv fn half(w: Workflow<Leg>, desk: Workflow<Desk>, t: Ticket<Solo>, s: Trip, o: Office) -> (Trip, Reply) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error, Trouble } {
+    let r = w.enter<Solo, Leg, Trip>(t, "trip", Trip { stops: ["Bonn", "Rome"] }) { _ => true }?
+    let _ = drive_trip(w, mut r)?
+    let b = w.open<Leg, Trip, str>(r)?
+    let results = Vec<Result<Done<str>, Trouble>>.new()
+    for task in b.next(2)? {
+        let done = book_or_wait(w, desk, task, r.state(), o, [])?
+        results.push(.Ok(if task.index == 0 { w.record(task, [bloodgraph.Write { field: "booked", value: "none" }]) } else { done }))
+    }
+    let _ = b.settle(move results)?
+    (s.clone(), .Wait(b.pauses()))
+}
+
+test "a parallel child shows only the questions of its unfinished tasks" {
+    let w = solo()?
+    let many = trip(20)?
+    let desk = booking()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let o = office("", false)
+        let r = w.start(thread("solo"), "a", Trip { stops: [] })
+        let status = w.run<Solo, Trip, Error>(mut r) { t, s => half(many, desk, t, s, o) catch { _ => fail Error.Missing } }?
+        let .Waiting(asked) = status else { fail Error.Missing }
+        let tasks = w.look<Solo, Trip>(thread("solo")) { _ => true }?.tasks<Trip>(thread("solo"))?
+        let .Waiting(open) = tasks[0].state else { fail Error.Missing }
+        assert tasks.len() == 1 && open.len() == 1 && asked == [open[0].pause.clone()]
+        assert open_questions(thread("solo"))? == open
+        assert desk.look<Desk, Booking>(open[0].key) { _ => true }?.progress.state.stop == "Rome"
+    }
+}
+
+test "a paused run has no tasks and needs no journal" {
+    let w = payment()?
+    let sends: u64 = 0
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Disabled, Observer.Silent } {
+        paused(w, mut sends)?
+        let s = w.look<Step, Payment>(thread("pay")) { p => authorized(p) }?
+        let .Paused(pause) = s.next else { fail Error.NotPaused }
+        assert s.tasks<Payment>(thread("pay"))?.len() == 0
+        provide { bloodgraph_checkpoint.TaskJournal.Memory } {
+            assert open_questions(thread("pay"))? == [Question { key: thread("pay"), pause: pause.clone() }]
+            let nobody = try { open_questions(thread("nobody"))?.len() > 9 } catch { Error.Missing => true, _ => ? }
+            assert nobody
+        }
+    }
+}

@@ -1,0 +1,258 @@
+namespace bloodgraph_runner
+
+@derive(Copy, Eq) priv enum Clerk { Book, Sum }
+
+/// `heard` is the memory. `asks` makes it wait for a person in each turn.
+@derive(Eq, std.Json) priv struct Notes { heard: Vec<str> = [], asks: bool = false, open: bool = false }
+
+priv fn clerk() -> Workflow<Clerk> fails { bloodgraph.Error } {
+    let g = bloodgraph.StateGraph {}
+    g.add_node("book", "Book", [])
+    g.add_node("sum", "Sum", [])
+    g.add_edge(bloodgraph.START, "book")
+    g.add_edge("book", "sum")
+    g.add_edge("sum", bloodgraph.END)
+    let graph = g.compile()?.link<Clerk>([
+        bloodgraph.Handler { node: "book", tag: Clerk.Book },
+        bloodgraph.Handler { node: "sum", tag: Clerk.Sum },
+    ])?
+    Workflow { graph, codec: codec("clerk"), limit: 2 }
+}
+
+/// Tells the child `word` and returns all that it heard so far.
+priv fn tell(child: Workflow<Clerk>, t: Ticket<Solo>, word: str, asks: bool, answer: bool, mut effects: Vec<str>) -> Result<Vec<str>, Pause> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+    let r = child.enter_again<Solo, Clerk, Notes>(t, "clerk", Notes { asks }, { mut n =>
+        n.heard.push(word.clone())
+        n.open = asks
+    }) { _ => true }?
+    if answer && r.pause() is .Some(p) { r.answer(p) { mut n => n.open = false }? }
+    let status = child.run<Clerk, Notes, std.tasks.NoError>(mut r) { c, n =>
+        if c.tag == .Sum && n.open { return (n.clone(), .Pause("clerk")) }
+        if !effects.contains(c.key) { effects.push(c.key.clone()) }
+        (n.clone(), .Next(.Plain))
+    }?
+    if status is .Paused(p) { return .Err(p.clone()) }
+    .Ok(r.state().heard.clone())
+}
+
+/// One turn of the parent: it tells the number of its turn.
+priv fn drive_teller(w: Workflow<Solo>, child: Workflow<Clerk>, mut r: Run<Trip>, asks: bool, answer: bool, mut effects: Vec<str>) -> Status needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error, Stop } {
+    w.run<Solo, Trip, Stop>(mut r) { t, s =>
+        let heard = tell(child, t, "turn ${s.rounds}", asks, answer, mut effects) catch {
+            bloodgraph_checkpoint.Error.Unavailable | bloodgraph_checkpoint.Error.CommitUnknown => fail Stop.Save,
+            Error.Shared => fail Stop.Shared,
+            Error.NotFinished => fail Stop.NotFinished,
+            bloodgraph_checkpoint.Error.Conflict => fail Stop.Late,
+            _ => fail Stop.Other,
+        }
+        match heard {
+            .Ok(all) => (Trip { booked: all.clone(), ..s.clone() }, .Next(.Plain)),
+            .Err(p) => (s.clone(), .Wait([p.clone()])),
+        }
+    }?
+}
+
+@derive(Copy, Eq) priv enum Stop { Save, Shared, NotFinished, Late, Other }
+
+test "a child remembers earlier turns, and no failed save tells it something twice" {
+    let w = solo()?
+    let child = clerk()?
+    // Per turn: input, child input, two child steps, result. Two turns.
+    for fault in [bloodgraph_checkpoint.Fault.BeforeCommit, bloodgraph_checkpoint.Fault.LostAcknowledgement] {
+        for at in 1..=10u64 {
+            provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.Checkpointer.Faulty(fault, at), bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+                let effects = Vec<str>.new()
+                let failures: u64 = 0
+                let ended = false
+                for id in 0..5u64 {
+                    ended = try {
+                        let r = w.resume<Solo, Trip>(thread("t"), "p$id") { _ => true } catch {
+                            Error.Missing => w.start(thread("t"), "p$id", Trip { stops: [] }),
+                            _ => ?
+                        }
+                        let _ = drive_teller(w, child, mut r, false, false, mut effects)?
+                        if r.state().rounds == 1 {
+                            w.again(mut r) { mut s => s.rounds = 2 }?
+                            let _ = drive_teller(w, child, mut r, false, false, mut effects)?
+                        }
+                        r.state().booked == ["turn 1", "turn 2"]
+                    } catch {
+                        Stop.Save | bloodgraph_checkpoint.Error.Unavailable | bloodgraph_checkpoint.Error.CommitUnknown => false,
+                        _ => ?
+                    }
+                    if ended { break }
+                    failures += 1
+                }
+                assert ended && failures == 1 && effects.len() == 4
+            }
+        }
+    }
+}
+
+test "a question of a child that remembers reaches its parent" {
+    let w = solo()?
+    let child = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let effects = Vec<str>.new()
+        let r = w.start(thread("t"), "a", Trip { stops: [] })
+        for round in 1..=2u64 {
+            let .Waiting(asked) = drive_teller(w, child, mut r, true, false, mut effects)? else { fail Error.NotPaused }
+            let open = open_questions(thread("t"))?
+            assert open.len() == 1 && open[0].pause == asked[0] && open[0].key == memory_key(thread("t"), "clerk")
+            let tasks = w.look<Solo, Trip>(thread("t")) { _ => true }?.tasks<Trip>(thread("t"))?
+            assert tasks[0].state == TaskState.Waiting(open)
+            let next = w.resume<Solo, Trip>(thread("t"), "b$round") { _ => true }?
+            assert drive_teller(w, child, mut next, true, true, mut effects)? == Status.Finished
+            assert next.state().booked.len() == round && open_questions(thread("t"))?.len() == 0
+            w.again(mut next) { mut s => s.rounds += 1 }?
+            r = next
+        }
+    }
+}
+
+test "late processes, open turns and shared children are refused" {
+    let w = solo()?
+    let child = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let effects = Vec<str>.new()
+        let r = w.start(thread("t"), "a", Trip { stops: [] })
+        // This process stops at the first turn.
+        assert w.run<Solo, Trip, std.tasks.NoError>(mut r) { _, s => (s.clone(), .Stop) }? == Status.Stopped
+        let next = w.resume<Solo, Trip>(thread("t"), "b") { _ => true }?
+        assert drive_teller(w, child, mut next, false, false, mut effects)? == Status.Finished
+        w.again(mut next) { mut s => s.rounds = 2 }?
+        assert drive_teller(w, child, mut next, true, false, mut effects)? is .Waiting(_)
+        assert drive_error(w, child, mut r)? == Option.Some(Stop.Late)
+
+        // The parent gives up on the open question and goes on.
+        let _ = w.run<Solo, Trip, std.tasks.NoError>(mut next) { _, s => (s.clone(), .Next(.Plain)) }?
+        w.again(mut next) { mut s => s.rounds = 3 }?
+        assert drive_error(w, child, mut next)? == Option.Some(Stop.NotFinished)
+        assert open_questions(thread("t"))?.len() == 0
+    }
+}
+
+priv fn drive_error(w: Workflow<Solo>, child: Workflow<Clerk>, mut r: Run<Trip>) -> Option<Stop> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+    let effects = Vec<str>.new()
+    try {
+        let _ = drive_teller(w, child, mut r, false, false, mut effects)?
+        .None
+    } catch {
+        Stop.Late => .Some(.Late),
+        Stop.NotFinished => .Some(.NotFinished),
+        Stop.Shared => .Some(.Shared),
+        Stop.Save | Stop.Other => .Some(.Other),
+        _ => ?
+    }
+}
+
+/// Every worker tells a child. Returns how many were refused because another one has it.
+priv fn tell_all(w: Workflow<Leg>, child: Workflow<Clerk>, r: Run<Trip>, own: bool) -> u64 needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, Error } {
+    let shared: u64 = 0
+    let b = w.open<Leg, Trip, str>(r)?
+    for t in b.next(9)? {
+        let refused = try {
+            let c = child.enter_again<Leg, Clerk, Notes>(t, if own { r.state().stops[t.index].clone() } else { "clerk" }, Notes {}, { mut n => n.heard.push(t.task.clone()) }) { _ => true }?
+            let _ = child.run<Clerk, Notes, std.tasks.NoError>(mut c) { _, n => (n.clone(), .Next(.Plain)) }?
+            false
+        } catch {
+            Error.Shared => true,
+            _ => ?
+        }
+        if refused { shared += 1 }
+    }
+    shared
+}
+
+test "parallel tasks need their own children, and cleanup keeps what they remember" {
+    let w = trip(20)?
+    let child = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.History.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("trip"), "a", Trip { stops: ["Bonn", "Rome"] })
+        assert drive_trip(w, mut r)? == Status.Tasks
+        assert tell_all(w, child, r, false)? == 1 && tell_all(w, child, r, false)? == 1 && tell_all(w, child, r, true)? == 0
+        let key = memory_key(thread("trip"), "Rome")
+        // A child of its old step can go. The memory stays.
+        let old = child.start(child_key(key, "book/0@1", "deep"), "x", Notes {})
+        let _ = child.run<Clerk, Notes, std.tasks.NoError>(mut old) { _, n => (n.clone(), .Next(.Plain)) }?
+        assert prune_children(thread("trip"))? == 1
+        assert child.look<Clerk, Notes>(key) { _ => true }?.progress.state.heard == ["book/1"]
+
+        // A child can be forked alone. Then it works for nobody.
+        let head = bloodgraph_checkpoint.History.list(key, .None, 1)?[0]
+        let f = child.fork<Clerk, Notes>(Origin { key, revision: head }, thread("copy"), "f", { mut _ => () }, { _ => true })?
+        assert child.run<Clerk, Notes, std.tasks.NoError>(mut f) { _, n => (n.clone(), .Stop) }? == Status.Finished
+        assert child.look<Clerk, Notes>(thread("copy")) { _ => true }?.progress.caller is .None
+    }
+}
+
+test "forks start with an empty memory, and new turns and migrations keep the caller" {
+    let w = solo()?
+    let child = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.History.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let effects = Vec<str>.new()
+        let r = w.start(thread("t"), "a", Trip { stops: [] })
+        let _ = drive_teller(w, child, mut r, false, false, mut effects)?
+        w.again(mut r) { mut s => s.rounds = 2 }?
+        let _ = drive_teller(w, child, mut r, false, false, mut effects)?
+        assert r.state().booked == ["turn 1", "turn 2"]
+        let first = bloodgraph_checkpoint.History.list(thread("t"), .None, 9)?
+        let f = w.fork<Solo, Trip>(Origin { key: thread("t"), revision: first[first.len() - 1] }, thread("f"), "f", { mut _ => () }, { _ => true })?
+        let _ = drive_teller(w, child, mut f, false, false, mut effects)?
+        assert f.state().booked == ["turn 1"]
+
+        let key = memory_key(thread("t"), "clerk")
+        let caller = child.look<Clerk, Notes>(key) { _ => true }?.progress.caller
+        assert caller is .Some(_)
+        let c = child.resume<Clerk, Notes>(key, "c") { _ => true }?
+        child.again(mut c) { mut _ => () }?
+        let _ = child.run<Clerk, Notes, std.tasks.NoError>(mut c) { _, n => (n.clone(), .Next(.Plain)) }?
+        assert child.look<Clerk, Notes>(key) { _ => true }?.progress.caller == caller
+        let m = child.migrate<Clerk, Notes, Notes>(key, "m", codec("clerk"), { p => child.progress(p.state, bloodgraph.START, [], .None) }) { _ => true }?
+        let _ = child.run<Clerk, Notes, std.tasks.NoError>(mut m) { _, n => (n.clone(), .Next(.Plain)) }?
+        assert child.look<Clerk, Notes>(key) { _ => true }?.progress.caller == caller
+    }
+}
+
+test "a child cannot remember for an ephemeral parent" {
+    let w = solo()?
+    let child = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let r = w.start_ephemeral("e", Trip { stops: [] })
+        let wrong = false
+        let _ = w.run_ephemeral<Solo, Trip, Stop>(mut r) { t, s =>
+            wrong = try {
+                let _ = child.enter_again<Solo, Clerk, Notes>(t, "clerk", Notes {}, { mut _ => () }) { _ => true }?
+                false
+            } catch {
+                Error.WrongMode => true,
+                _ => fail Stop.Other,
+            }
+            (s.clone(), .Next(.Plain))
+        }?
+        assert wrong
+    }
+}
+
+test "each parallel task shows only the question of its own child" {
+    let w = trip(20)?
+    let child = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("trip"), "a", Trip { stops: ["Bonn", "Rome"] })
+        assert drive_trip(w, mut r)? == Status.Tasks
+        let b = w.open<Leg, Trip, str>(r)?
+        let asked = Vec<Pause>.new()
+        for t in b.next(9)? {
+            let c = child.enter_again<Leg, Clerk, Notes>(t, "clerk ${t.index}", Notes {}, { mut _ => () }) { _ => true }?
+            let .Paused(p) = child.run<Clerk, Notes, std.tasks.NoError>(mut c) { _, n => (n.clone(), .Pause("clerk")) }? else { fail Error.NotPaused }
+            asked.push(p.clone())
+        }
+        let tasks = w.look<Leg, Trip>(thread("trip")) { _ => true }?.tasks<Trip>(thread("trip"))?
+        assert tasks.len() == 2 && asked.len() == 2
+        for i in 0..2u64 {
+            let .Waiting(open) = tasks[i].state else { fail Error.NotPaused }
+            assert open.len() == 1 && open[0].pause == asked[i]
+        }
+        assert open_questions(thread("trip"))?.len() == 2
+    }
+}

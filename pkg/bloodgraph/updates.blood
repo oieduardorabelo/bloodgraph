@@ -1,0 +1,34 @@
+namespace bloodgraph
+
+/// - `Single`: a second write in one join is a conflict.
+/// - `Reduced`: the app combines all writes, in task order.
+@derive(Copy, Eq)
+pub enum Rule { Single, Reduced }
+
+@derive(Eq)
+pub struct Field {
+    pub name: str,
+    pub rule: Rule,
+}
+
+@derive(std.Json)
+pub struct Write<U> {
+    pub field: str,
+    pub value: U,
+}
+
+pub fn check_writes<U>(fields: [Field], writes: [Write<U>]) fails { Error } {
+    for i in 0..fields.len() {
+        for j in 0..i { if fields[i].name == fields[j].name { fail Error { reason: "Duplicate field ${fields[i].name}" } } }
+    }
+    for i in 0..writes.len() {
+        let name = writes[i].field.clone()
+        let rule = Option<Rule>.None
+        for f in fields { if f.name == name { rule = .Some(f.rule) } }
+        let .Some(known) = rule else { fail Error { kind: .UnknownField, reason: "Unknown field $name" } }
+        if known == .Reduced { continue }
+        for j in 0..i {
+            if writes[j].field == name { fail Error { kind: .ConflictingWrites, reason: "Field $name needs a reducer" } }
+        }
+    }
+}

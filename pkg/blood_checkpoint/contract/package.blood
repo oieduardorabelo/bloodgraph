@@ -1,7 +1,0 @@
-/// Tests that every saver must pass. Only the tests of a saver need this package.
-Package {
-    name: "blood_checkpoint.contract"
-    version: "0.0.1"
-    caps: [.Clock, .Scheduler]
-    deps: [Dep { name: "blood_checkpoint", caps: [.Clock] }]
-}

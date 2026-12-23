@@ -1,0 +1,208 @@
+namespace bloodgraph_runner
+
+priv service Log {
+    fn events() -> Vec<Event>;
+    /// Of each event, in the same order.
+    fn sources() -> Vec<Source>;
+}
+
+priv struct Seen { events: Vec<Event> = [], sources: Vec<Source> = [] }
+
+priv layer Recording: Observer, Log {
+    let log: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex<Seen>(Seen {})
+
+    fn emit(source: Source, event: Event) {
+        std.sync.Shared.with_mutex<Seen, ()>(log, |mut l: Seen| -> () {
+            l.events.push(event.clone())
+            l.sources.push(source.clone())
+        })
+    }
+
+    fn events() -> Vec<Event> {
+        std.sync.Shared.with_mutex<Seen, Vec<Event>>(log, |mut l: Seen| -> Vec<Event> { l.events.clone() })
+    }
+
+    fn sources() -> Vec<Source> {
+        std.sync.Shared.with_mutex<Seen, Vec<Source>>(log, |mut l: Seen| -> Vec<Source> { l.sources.clone() })
+    }
+}
+
+priv fn once() -> Vec<Event> {
+    [
+        .Committed { step: 0 },
+        .Started { node: "add", step: 0 }, .Proposed { node: "add", step: 0, reply: .Next(.Plain) }, .Committed { step: 1 },
+        .Started { node: "check", step: 1 }, .Proposed { node: "check", step: 1, reply: .Next(.Branch("done")) }, .Committed { step: 2 },
+        .Finished,
+    ]
+}
+
+test "a recording observer sees the same events with and without saves" {
+    let w = counter(8)?
+    let silent = w.start_ephemeral("e", Counter { target: 1 })
+    provide { Observer.Silent } {
+        let _ = w.run_ephemeral<Count, Counter, std.tasks.NoError>(mut silent) { t, s => count(t.tag, s) }?
+    }
+    provide { Recording } {
+        let r = w.start_ephemeral("e", Counter { target: 1 })
+        let _ = w.run_ephemeral<Count, Counter, std.tasks.NoError>(mut r) { t, s => count(t.tag, s) }?
+        assert Log.events() == once() && r.state() == silent.state()
+    }
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Recording } {
+        let calls: u64 = 0
+        let r = w.start(thread("t"), "a", Counter { target: 1 })
+        let _ = drive(w, mut r, mut calls)?
+        assert Log.events() == once() && r.state() == silent.state()
+    }
+}
+
+test "a failed save reports no commit until the save is repeated" {
+    let w = counter(8)?
+    let faults = [(bloodgraph_checkpoint.Fault.BeforeCommit, bloodgraph_checkpoint.Error.Unavailable), (bloodgraph_checkpoint.Fault.LostAcknowledgement, bloodgraph_checkpoint.Error.CommitUnknown)]
+    for (fault, error) in faults {
+        provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, bloodgraph_checkpoint.Checkpointer.Faulty(fault, 2), Recording } {
+            let calls: u64 = 0
+            let r = w.start(thread("t"), "a", Counter { target: 1 })
+            let failed = try {
+                let _ = drive(w, mut r, mut calls)?
+                false
+            } catch {
+                bloodgraph_checkpoint.Error.Unavailable | bloodgraph_checkpoint.Error.CommitUnknown => true,
+                _ => ?
+            }
+            let expected = Vec<Event>.new()
+            for i in 0..3u64 { expected.push(once()[i].clone()) }
+            expected.push(.SaveFailed { step: 1, error })
+            assert failed && Log.events() == expected
+            let _ = drive(w, mut r, mut calls)?
+            for i in 3..once().len() { expected.push(once()[i].clone()) }
+            assert Log.events() == expected && calls == 2
+        }
+    }
+}
+
+test "a failing handler and a wrong route report a failure and no proposal" {
+    let w = payment()?
+    provide { Recording } {
+        let r = w.start_ephemeral("e", Payment { payee: "Ada" })
+        let offline = try {
+            let _ = w.run_ephemeral<Step, Payment, Offline>(mut r) { _, _ => fail Offline {} }?
+            false
+        } catch {
+            Offline {} => true,
+            _ => ?
+        }
+        let lost = try {
+            let _ = w.run_ephemeral<Step, Payment, Offline>(mut r) { _, s => (s.clone(), .Next(.Branch("nowhere"))) }?
+            false
+        } catch {
+            bloodgraph.Error { kind, .. } => kind == .UnknownOutcome,
+            _ => ?
+        }
+        assert offline && lost
+        let started = Event.Started { node: "prepare", step: 0 }
+        let failed = Event.Failed { node: "prepare", step: 0 }
+        assert Log.events() == [Event.Committed { step: 0 }, started.clone(), failed.clone(), started, failed]
+    }
+}
+
+test "a pause is reported by name and the steps continue after a resume" {
+    let w = payment()?
+    let sends: u64 = 0
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory } {
+        provide { Recording } {
+            paused(w, mut sends)?
+            assert Log.events() == [
+                Event.Committed { step: 0 },
+                Event.Started { node: "prepare", step: 0 },
+                Event.Proposed { node: "prepare", step: 0, reply: .Next(.Plain) },
+                Event.Committed { step: 1 },
+                Event.Started { node: "approve", step: 1 },
+                Event.Proposed { node: "approve", step: 1, reply: .Pause("approve-payment") },
+                Event.Committed { step: 1 },
+                Event.Paused { pause: "approve-payment" },
+            ]
+        }
+        provide { Recording } {
+            let r = open_payment(w, "b")?
+            r.answer(waiting(r)?) { mut s => s.decision = .Denied }?
+            let _ = drive_payment(w, mut r, true, mut sends)?
+            assert Log.events() == [
+                Event.Committed { step: 1 },
+                Event.Started { node: "approve", step: 1 },
+                Event.Proposed { node: "approve", step: 1, reply: .Next(.Branch("denied")) },
+                Event.Committed { step: 2 },
+                Event.Finished,
+            ]
+        }
+    }
+}
+
+test "a stale writer and a used up step limit end the trace with their reason" {
+    let w = counter(1)?
+    let calls: u64 = 0
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Recording } {
+        let _ = bloodgraph_checkpoint.Checkpointer.commit(thread("t"), .Missing, "other", w.codec.encode(0u64)?)?
+        let stale = w.start(thread("t"), "a", Counter { target: 1 })
+        let conflict = try {
+            let _ = drive(w, mut stale, mut calls)?
+            false
+        } catch {
+            bloodgraph_checkpoint.Error.Conflict => true,
+            _ => ?
+        }
+        assert conflict && calls == 0
+        assert Log.events() == [Event.SaveFailed { step: 0, error: .Conflict }]
+    }
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Recording } {
+        let r = w.start(thread("t"), "a", Counter { target: 1 })
+        let exhausted = try {
+            let _ = drive(w, mut r, mut calls)?
+            false
+        } catch {
+            bloodgraph.Error { kind, .. } => kind == .Exhausted,
+            _ => ?
+        }
+        let events = Log.events()
+        assert exhausted && calls == 1 && events[events.len() - 1] == Event.Blocked { step: 1, kind: .Exhausted }
+    }
+}
+
+test "events name their run, also for a child graph and its parent" {
+    let w = trip(20)?
+    let desk = booking()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory } {
+        let r = w.start(thread("trip"), "a", Trip { stops: ["Rome"] })
+        let parent = Source.Durable(thread("trip"))
+        provide { Recording } {
+            let _ = drive_trip(w, mut r)?
+            let sources = Log.sources()
+            assert sources.len() == 4
+            for s in sources { assert s == parent }
+        }
+        provide { Recording } {
+            let b = w.open<Leg, Trip, str>(r)?
+            let t = b.next(1)?[0].clone()
+            let done = book_or_wait(w, desk, t, r.state(), office("", false), [])?
+            let results: Vec<Result<Done<str>, Trouble>> = [.Ok(done)]
+            assert b.settle(move results)?.len() == 0
+            let below = bloodgraph_checkpoint.Checkpointer.keys("trip")?
+            let child = Option<Source>.None
+            for key in below { if key.scope.len() == 2 { child = .Some(.Durable(key.clone())) } }
+            let (events, sources) = (Log.events(), Log.sources())
+            // The parent starts the task and later reports the question of its child. All between is the child.
+            assert events.len() == 10 && events[0] == Event.Started { node: "book/0", step: 1 }
+            assert events[8] == Event.Paused { pause: "confirm" } && events[9] == events[8]
+            assert sources[0] == parent && sources[9] == parent
+            for i in 1..9u64 { assert Option.Some(sources[i].clone()) == child }
+        }
+    }
+    let e = counter(8)?
+    provide { Recording } {
+        for id in ["one", "two"] {
+            let r = e.start_ephemeral(id, Counter { target: 0 })
+            let _ = e.run_ephemeral<Count, Counter, std.tasks.NoError>(mut r) { t, s => count(t.tag, s) }?
+        }
+        let sources = Log.sources()
+        assert sources[0] == Source.Ephemeral("one") && sources[sources.len() - 1] == Source.Ephemeral("two")
+    }
+}

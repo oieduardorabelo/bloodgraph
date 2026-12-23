@@ -1,9 +1,0 @@
-/// Saves runs in files.
-Package {
-    name: "blood_checkpoint.file"
-    version: "0.0.1"
-    caps: [.Clock, .Fs]
-    test_caps: [.Env, .Scheduler]
-    test_deps: [Dep { name: "blood_checkpoint.contract", caps: [.Clock, .Scheduler] }]
-    deps: [Dep { name: "blood_checkpoint", caps: [.Clock] }]
-}

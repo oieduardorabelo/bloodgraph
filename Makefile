@@ -11,9 +11,9 @@ lint:
 
 .PHONY: test-graph
 test-graph:
-	$(BLOOD) check pkg/blood_graph
-	$(BLOOD) lint pkg/blood_graph
-	$(BLOOD) test pkg/blood_graph
+	$(BLOOD) check pkg/bloodgraph
+	$(BLOOD) lint pkg/bloodgraph
+	$(BLOOD) test pkg/bloodgraph
 
 EXAMPLES := agent refund wordcount
 
@@ -56,7 +56,7 @@ soak:
 	$(BLOOD) test apps/crash-test -k 'storm in memory' --seeds 0:1000
 	$(BLOOD) test apps/crash-test -k 'storm in files' --seeds 0:150
 	$(BLOOD) test apps/crash-test -k 'storm in SQLite' --seeds 0:12
-	$(BLOOD) test pkg/blood_graph -k 'saving and restoring' --seeds 0:64
+	$(BLOOD) test pkg/bloodgraph -k 'saving and restoring' --seeds 0:64
 
 # Blood stops a test run when another one starts, so all test runs share one job.
 .PHONY: tests

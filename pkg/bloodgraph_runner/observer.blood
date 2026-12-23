@@ -1,0 +1,44 @@
+namespace bloodgraph_runner
+
+/// `step` counts saved outcomes, so a restart continues the numbering. Parallel tasks appear as
+/// `node/index`. Events hold node, branch and pause names, so keep private data out of those.
+/// - `Proposed`: the handler decided, but nothing is saved yet.
+/// - `Failed`: a handler failed, chose an unknown route, or a parallel task came back without a result.
+/// - `Returned`: a parallel task finished and waits for the join.
+/// - `Recovered`: the journal has the result of this task, so it will not run.
+/// - `Joined`: updates are merged, but not saved yet.
+/// - `Committed`: progress is confirmed. An ephemeral run confirms in memory.
+/// - `SaveFailed`: a step or a task result is not saved.
+/// - `Stopped`: the handler replied `Stop`, so its step did not happen.
+/// - `Blocked`: the run cannot go on, because no steps are left or the writes of a join conflict.
+/// - `Paused`: also sent by each parent of a waiting child, on every try. Take questions from
+///   `Status` and `Batch.pauses` instead.
+@derive(Eq)
+pub enum Event {
+    Started { node: str, step: u64 },
+    Proposed { node: str, step: u64, reply: Reply },
+    Failed { node: str, step: u64 },
+    Returned { node: str, step: u64 },
+    Recovered { node: str, step: u64 },
+    Joined { step: u64, tasks: u64 },
+    Committed { step: u64 },
+    SaveFailed { step: u64, error: bloodgraph_checkpoint.Error },
+    Stopped { node: str, step: u64 },
+    Blocked { step: u64, kind: bloodgraph.Error.Kind },
+    Paused { pause: str },
+    Finished,
+}
+
+/// The run that an event belongs to. A child graph has its own key: the key of its parent plus two parts of scope.
+/// `Ephemeral` holds the ID from `start_ephemeral`.
+@derive(Eq)
+pub enum Source { Durable(bloodgraph_checkpoint.Key), Ephemeral(str) }
+
+/// Best effort. An observer cannot fail a run. Put a required audit trail in the saved state.
+pub shareable service Observer {
+    fn emit(source: Source, event: Event);
+}
+
+pub layer Observer.Silent: Observer {
+    fn emit(source: Source, event: Event) {}
+}

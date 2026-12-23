@@ -2,8 +2,8 @@
 
 How BloodGraph works and what it promises. To use it, start with the [guide](guide.md).
 
-`blood_graph` decides which node runs next and never runs one. `blood_runner` runs the handlers and saves.
-`blood_checkpoint` is the contract between the runner and a [saver](../pkg/blood_checkpoint/README.md).
+`bloodgraph` decides which node runs next and never runs one. `bloodgraph_runner` runs the handlers and saves.
+`bloodgraph_checkpoint` is the contract between the runner and a [saver](../pkg/bloodgraph_checkpoint/README.md).
 
 ## Promises
 
@@ -46,7 +46,7 @@ so saves of a very long run grow. A new turn starts with an empty route.
 ## Parallel tasks and crashes
 
 A worker calls `record` right after its work. That saves the result in the
-[TaskJournal](../pkg/blood_checkpoint/journal.blood) under the revision all siblings started from.
+[TaskJournal](../pkg/bloodgraph_checkpoint/journal.blood) under the revision all siblings started from.
 After a restart `open` loads those results and only the rest runs. The join saves state and route in one
 commit, and the next `open` drops results of older revisions.
 
@@ -127,7 +127,7 @@ Limits:
 
 | Command | What it checks |
 |---|---|
-| `make test-graph` | `blood_graph` only |
+| `make test-graph` | `bloodgraph` only |
 | `make test-crash` | Kills a real program at random moments, and lets three processes race on one run, on both savers |
 | `make test-watch` | A watchdog restarts a real program that hangs, and gives up on a step that always hangs, on both savers |
 | `make soak` | Random workflows with failing saves, crashes and two simulated processes. An independent model predicts the end. |

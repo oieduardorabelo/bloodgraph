@@ -1,0 +1,8 @@
+/// Runs graph handlers and saves every step.
+Package {
+    name: "bloodgraph_runner"
+    version: "0.0.1"
+    caps: [.Clock]
+    test_caps: [.Clock, .Scheduler]
+    deps: [Dep { name: "bloodgraph", caps: [] }, Dep { name: "bloodgraph_checkpoint", caps: [.Clock] }]
+}

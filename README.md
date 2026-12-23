@@ -35,16 +35,16 @@ functions in a graph, and the runtime saves every step.
 A refund that needs a manager from 50.00. This is the core of [examples/refund](examples/refund/main.blood):
 
 ```rust
-let g = blood_graph.StateGraph {}
+let g = bloodgraph.StateGraph {}
 g.add_node("check", "Check amount", ["small", "large"])
 g.add_node("approve", "Ask a manager", ["yes", "no"])
 g.add_node("pay", "Pay", [])
-g.add_edge(blood_graph.START, "check")
+g.add_edge(bloodgraph.START, "check")
 g.branch("check", "small", "pay")
 g.branch("check", "large", "approve")
 g.branch("approve", "yes", "pay")
-g.branch("approve", "no", blood_graph.END)
-g.add_edge("pay", blood_graph.END)
+g.branch("approve", "no", bloodgraph.END)
+g.add_edge("pay", bloodgraph.END)
 ```
 
 `refund graph` draws the compiled graph:
@@ -115,12 +115,12 @@ There is no release yet, so pin a commit. In your `package.blood`, with the same
 
 ```blood
 deps: [
-    Dep { name: "blood_graph", source: .Git { url: "https://github.com/oieduardorabelo/bloodgraph.git", rev: "COMMIT", path: "pkg/blood_graph" }, caps: [] }
-    Dep { name: "blood_checkpoint", source: .Git { url: "https://github.com/oieduardorabelo/bloodgraph.git", rev: "COMMIT", path: "pkg/blood_checkpoint" }, caps: [.Clock] }
-    Dep { name: "blood_checkpoint.sqlite", source: .Git { url: "https://github.com/oieduardorabelo/bloodgraph.git", rev: "COMMIT", path: "pkg/blood_checkpoint/sqlite" }, caps: [.Clock, .Fs, .Stdio] }
-    Dep { name: "blood_runner", source: .Git { url: "https://github.com/oieduardorabelo/bloodgraph.git", rev: "COMMIT", path: "pkg/blood_runner" }, caps: [.Clock] }
+    Dep { name: "bloodgraph", source: .Git { url: "https://github.com/oieduardorabelo/bloodgraph.git", rev: "COMMIT", path: "pkg/bloodgraph" }, caps: [] }
+    Dep { name: "bloodgraph_checkpoint", source: .Git { url: "https://github.com/oieduardorabelo/bloodgraph.git", rev: "COMMIT", path: "pkg/bloodgraph_checkpoint" }, caps: [.Clock] }
+    Dep { name: "bloodgraph_checkpoint.sqlite", source: .Git { url: "https://github.com/oieduardorabelo/bloodgraph.git", rev: "COMMIT", path: "pkg/bloodgraph_checkpoint/sqlite" }, caps: [.Clock, .Fs, .Stdio] }
+    Dep { name: "bloodgraph_runner", source: .Git { url: "https://github.com/oieduardorabelo/bloodgraph.git", rev: "COMMIT", path: "pkg/bloodgraph_runner" }, caps: [.Clock] }
 ]
-grants: [Grant { via: ["blood_checkpoint.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }]
+grants: [Grant { via: ["bloodgraph_checkpoint.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }]
 ```
 
 Then run `blood pkg lock`.
@@ -161,12 +161,12 @@ A power loss is tested on a simulated disk, not on real hardware.
 
 | Package | Purpose |
 |---|---|
-| [`blood_graph`](pkg/blood_graph/) | Graph, checks, step limit, SVG and Mermaid. Pure, no host access. |
-| [`blood_runner`](pkg/blood_runner/) | Runs handlers and saves every step |
-| [`blood_checkpoint`](pkg/blood_checkpoint/) | Saver contract and memory layers |
-| [`blood_checkpoint.file`](pkg/blood_checkpoint/file/) | Saves in files |
-| [`blood_checkpoint.sqlite`](pkg/blood_checkpoint/sqlite/) | Saves in one SQLite file |
-| [`blood_checkpoint.contract`](pkg/blood_checkpoint/contract/) | Tests that every saver must pass |
+| [`bloodgraph`](pkg/bloodgraph/) | Graph, checks, step limit, SVG and Mermaid. Pure, no host access. |
+| [`bloodgraph_runner`](pkg/bloodgraph_runner/) | Runs handlers and saves every step |
+| [`bloodgraph_checkpoint`](pkg/bloodgraph_checkpoint/) | Saver contract and memory layers |
+| [`bloodgraph_checkpoint.file`](pkg/bloodgraph_checkpoint/file/) | Saves in files |
+| [`bloodgraph_checkpoint.sqlite`](pkg/bloodgraph_checkpoint/sqlite/) | Saves in one SQLite file |
+| [`bloodgraph_checkpoint.contract`](pkg/bloodgraph_checkpoint/contract/) | Tests that every saver must pass |
 
 ## License
 

@@ -1,0 +1,54 @@
+namespace bloodgraph_checkpoint
+
+/// Everything that must match before saved state is trusted. Raise a version when old runs must not continue.
+@derive(Eq, std.Json)
+pub struct Identity {
+    pub graph: str,
+    pub graph_version: u64,
+    pub state_version: u64,
+    pub policy_version: u64,
+}
+
+pub struct Codec {
+    pub identity: Identity,
+    pub max_bytes: u64,
+}
+
+pub const FORMAT: str = "bloodgraph_checkpoint.json.v4"
+
+@derive(std.Json)
+priv struct Envelope<S> {
+    identity: Identity,
+    state: S,
+}
+
+pub fn Codec.encode<S: std.Json + std.Clone>(c: Codec, state: S) -> Payload fails { Error } {
+    let text = std.json.encode(Envelope<S> { identity: c.identity.clone(), state: state.clone() })
+    if text.len() > c.max_bytes { fail Error.PayloadTooLarge }
+    Payload { format: FORMAT.clone(), bytes: std.bytes.of_str(text) }
+}
+
+/// Checks identity before it reads the state, so an old schema is `Incompatible` and not `Corrupt`.
+/// The caller still checks the state against its graph position.
+pub fn Codec.decode<S: std.Json>(c: Codec, p: Payload) -> S fails { Error } {
+    if p.format != FORMAT { fail Error.Incompatible }
+    if p.bytes.len() > c.max_bytes { fail Error.PayloadTooLarge }
+    let saved = identity(p.bytes) catch { std.json.Bad { .. } => fail Error.Corrupt }
+    if saved != c.identity { fail Error.Incompatible }
+    let envelope = std.json.decode_bytes<Envelope<S>>(p.bytes) catch { std.json.Bad { .. } => fail Error.Corrupt }
+    let Envelope { state, .. } = move envelope
+    state
+}
+
+priv fn identity(bytes: [u8]) -> Identity fails { std.json.Bad } {
+    std.json.Cursor.new(bytes).field("identity")?.decode<Identity>()?
+}
+
+/// One field of a saved struct, from any workflow. For tools that look at a run without its state type.
+pub fn Payload.field<F: std.Json>(p: Payload, name: str) -> F fails { Error } {
+    if p.format != FORMAT { fail Error.Incompatible }
+    try {
+        let _ = identity(p.bytes)?
+        std.json.Cursor.new(p.bytes).field("state")?.field(name)?.decode<F>()?
+    } catch { std.json.Bad { .. } => fail Error.Corrupt }
+}

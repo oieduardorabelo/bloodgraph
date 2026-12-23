@@ -18,17 +18,17 @@ asks. `examples/agent` is only an example with a fake model.
 | Names and style | `blood guide naming`, `blood guide style` |
 | Use the library | `docs/guide.md`, `examples/` |
 | Change routing, joins, child graphs or forks | `docs/design.md` |
-| Change or add a saver | `pkg/blood_checkpoint/README.md`, `pkg/blood_checkpoint/contract/` |
-| Failure policies: timeout, retry, lost worker, graceful stop | `pkg/blood_runner/recipe_tests.blood` |
+| Change or add a saver | `pkg/bloodgraph_checkpoint/README.md`, `pkg/bloodgraph_checkpoint/contract/` |
+| Failure policies: timeout, retry, lost worker, graceful stop | `pkg/bloodgraph_runner/recipe_tests.blood` |
 | Restart a hung process | `apps/crash-test/watchdog.blood` |
 | What is done and open | `docs/roadmap.md` |
 
 Do not guess a name or signature. Ask the compiler:
 
 ```sh
-blood map --sig 'blood_runner.*'          # list a package
-blood show blood_runner.Workflow.run      # source and docs of one item
-blood show --callers blood_runner.Ticket  # who uses it
+blood map --sig 'bloodgraph_runner.*'           # list a package
+blood show bloodgraph_runner.Workflow.run       # source and docs of one item
+blood show --callers bloodgraph_runner.Ticket   # who uses it
 ```
 
 ## Workflow
@@ -36,12 +36,12 @@ blood show --callers blood_runner.Ticket  # who uses it
 ```sh
 export PATH="$PWD/.blood/bin:$PATH"                       # Blood 0.0.19
 blood pkg fetch                                           # once, needs network
-blood test pkg/blood_runner -k 'part of the test title'   # inner loop
+blood test pkg/bloodgraph_runner -k 'part of the title'  # inner loop
 blood check && make lint                                  # after an edit
 make -j3 verify                                           # before a commit, about one minute
 ```
 
-- Test and lint targets are paths, `pkg/blood_graph`, not package names.
+- Test and lint targets are paths, `pkg/bloodgraph`, not package names.
 - Run one `blood test` at a time. A second one stops the first (`superseded`).
 - After a change of an example graph or of `svg`, run `make graphs`.
 - Build targets are namespaces, `crash_test.main`.
@@ -59,7 +59,7 @@ make -j3 verify                                           # before a commit, abo
 - **The first write with an ID wins** in `Store`, also after other writes and a delete.
 - **The first task result wins.** Joins apply updates in declared task order, never in completion order.
 - **Refuse, do not repair.** Damaged or foreign data fails with `Corrupt` or `Incompatible`. It is never read as missing.
-- **`blood_graph` has `caps: []`, and `blood_runner` and `blood_checkpoint` have only `.Clock`.** Only `blood_runner` imports the
+- **`bloodgraph` has `caps: []`, and `bloodgraph_runner` and `bloodgraph_checkpoint` have only `.Clock`.** Only `bloodgraph_runner` imports the
   other two. An outside app must grant each capability by hand, and the compiler checks also what the app does not use.
 - **Change of a saved format:** raise its version (`FORMAT`, `VERSION`). There is no backward compatibility before 1.0, so
   delete the old path.
@@ -71,7 +71,8 @@ make -j3 verify                                           # before a commit, abo
 - Write `pub` or `priv` on every item. A bare item is public today. A `priv` method is private to its file, so share a
   helper between files as a `priv fn`.
 - One set of states is one enum. Match every case by name.
-- Write package names as code: `blood_graph`, `blood_runner`. BloodGraph is only the project name.
+- Every package starts with `bloodgraph`. `_` is a sibling, like `bloodgraph_runner`, and `.` is a child, like `bloodgraph_checkpoint.file`.
+- Write package names as code: `bloodgraph`, `bloodgraph_runner`. BloodGraph is only the project name.
 - `///` only for what the name and type do not say. No comments that repeat the code.
 - Simple, short English in docs and messages.
 - Code, tests and tools are in Blood. `Makefile` only calls `blood` and the built programs.

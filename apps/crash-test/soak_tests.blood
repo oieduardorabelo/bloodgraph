@@ -89,42 +89,42 @@ priv layer Watched: World {
     fn misreads() -> u64 { std.sync.Shared.with_mutex(deeds, |mut d: Deeds| -> u64 { d.misreads }) }
 }
 
-priv layer Storm(percent: u64): blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Dice } {
-    fn latest(key: blood_checkpoint.Key) -> Option<blood_checkpoint.Record> fails { blood_checkpoint.Error } {
-        if chance(percent) { fail blood_checkpoint.Error.Unavailable }
-        blood_checkpoint.Checkpointer.latest(key)?
+priv layer Storm(percent: u64): bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Dice } {
+    fn latest(key: bloodgraph_checkpoint.Key) -> Option<bloodgraph_checkpoint.Record> fails { bloodgraph_checkpoint.Error } {
+        if chance(percent) { fail bloodgraph_checkpoint.Error.Unavailable }
+        bloodgraph_checkpoint.Checkpointer.latest(key)?
     }
-    fn commit(key: blood_checkpoint.Key, expected: blood_checkpoint.Head, write_id: str, payload: blood_checkpoint.Payload) -> blood_checkpoint.Revision fails { blood_checkpoint.Error } {
-        if chance(percent) { fail blood_checkpoint.Error.Unavailable }
-        let revision = blood_checkpoint.Checkpointer.commit(key, expected, write_id, payload)?
-        if chance(percent) { fail blood_checkpoint.Error.CommitUnknown }
+    fn commit(key: bloodgraph_checkpoint.Key, expected: bloodgraph_checkpoint.Head, write_id: str, payload: bloodgraph_checkpoint.Payload) -> bloodgraph_checkpoint.Revision fails { bloodgraph_checkpoint.Error } {
+        if chance(percent) { fail bloodgraph_checkpoint.Error.Unavailable }
+        let revision = bloodgraph_checkpoint.Checkpointer.commit(key, expected, write_id, payload)?
+        if chance(percent) { fail bloodgraph_checkpoint.Error.CommitUnknown }
         revision
     }
-    fn remove(key: blood_checkpoint.Key, expected: blood_checkpoint.Revision) fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.remove(key, expected)? }
-    fn keys(thread: str) -> Vec<blood_checkpoint.Key> fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.keys(thread)? }
-    fn threads() -> Vec<blood_checkpoint.Thread> fails { blood_checkpoint.Error } { blood_checkpoint.Checkpointer.threads()? }
-    fn completed(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision) -> Vec<blood_checkpoint.TaskResult> fails { blood_checkpoint.Error } {
-        if chance(percent) { fail blood_checkpoint.Error.Unavailable }
-        blood_checkpoint.TaskJournal.completed(key, parent)?
+    fn remove(key: bloodgraph_checkpoint.Key, expected: bloodgraph_checkpoint.Revision) fails { bloodgraph_checkpoint.Error } { bloodgraph_checkpoint.Checkpointer.remove(key, expected)? }
+    fn keys(thread: str) -> Vec<bloodgraph_checkpoint.Key> fails { bloodgraph_checkpoint.Error } { bloodgraph_checkpoint.Checkpointer.keys(thread)? }
+    fn threads() -> Vec<bloodgraph_checkpoint.Thread> fails { bloodgraph_checkpoint.Error } { bloodgraph_checkpoint.Checkpointer.threads()? }
+    fn completed(key: bloodgraph_checkpoint.Key, parent: bloodgraph_checkpoint.Revision) -> Vec<bloodgraph_checkpoint.TaskResult> fails { bloodgraph_checkpoint.Error } {
+        if chance(percent) { fail bloodgraph_checkpoint.Error.Unavailable }
+        bloodgraph_checkpoint.TaskJournal.completed(key, parent)?
     }
-    fn record(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision, task: str, payload: blood_checkpoint.Payload) -> blood_checkpoint.Payload fails { blood_checkpoint.Error } {
-        if chance(percent) { fail blood_checkpoint.Error.Unavailable }
-        let stands = blood_checkpoint.TaskJournal.record(key, parent, task, payload)?
-        if chance(percent) { fail blood_checkpoint.Error.CommitUnknown }
+    fn record(key: bloodgraph_checkpoint.Key, parent: bloodgraph_checkpoint.Revision, task: str, payload: bloodgraph_checkpoint.Payload) -> bloodgraph_checkpoint.Payload fails { bloodgraph_checkpoint.Error } {
+        if chance(percent) { fail bloodgraph_checkpoint.Error.Unavailable }
+        let stands = bloodgraph_checkpoint.TaskJournal.record(key, parent, task, payload)?
+        if chance(percent) { fail bloodgraph_checkpoint.Error.CommitUnknown }
         stands
     }
-    fn note_failure(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision, task: str, attempt: str, reason: Option<str>) fails { blood_checkpoint.Error } {
-        if chance(percent) { fail blood_checkpoint.Error.Unavailable }
-        blood_checkpoint.TaskJournal.note_failure(key, parent, task, attempt, reason)?
-        if chance(percent) { fail blood_checkpoint.Error.CommitUnknown }
+    fn note_failure(key: bloodgraph_checkpoint.Key, parent: bloodgraph_checkpoint.Revision, task: str, attempt: str, reason: Option<str>) fails { bloodgraph_checkpoint.Error } {
+        if chance(percent) { fail bloodgraph_checkpoint.Error.Unavailable }
+        bloodgraph_checkpoint.TaskJournal.note_failure(key, parent, task, attempt, reason)?
+        if chance(percent) { fail bloodgraph_checkpoint.Error.CommitUnknown }
     }
-    fn failures(key: blood_checkpoint.Key, parent: blood_checkpoint.Revision) -> Vec<blood_checkpoint.Failure> fails { blood_checkpoint.Error } {
-        if chance(percent) { fail blood_checkpoint.Error.Unavailable }
-        blood_checkpoint.TaskJournal.failures(key, parent)?
+    fn failures(key: bloodgraph_checkpoint.Key, parent: bloodgraph_checkpoint.Revision) -> Vec<bloodgraph_checkpoint.Failure> fails { bloodgraph_checkpoint.Error } {
+        if chance(percent) { fail bloodgraph_checkpoint.Error.Unavailable }
+        bloodgraph_checkpoint.TaskJournal.failures(key, parent)?
     }
-    fn forget(key: blood_checkpoint.Key, before: blood_checkpoint.Revision) fails { blood_checkpoint.Error } {
-        if chance(percent) { fail blood_checkpoint.Error.Unavailable }
-        blood_checkpoint.TaskJournal.forget(key, before)?
+    fn forget(key: bloodgraph_checkpoint.Key, before: bloodgraph_checkpoint.Revision) fails { bloodgraph_checkpoint.Error } {
+        if chance(percent) { fail bloodgraph_checkpoint.Error.Unavailable }
+        bloodgraph_checkpoint.TaskJournal.forget(key, before)?
     }
 }
 
@@ -144,31 +144,31 @@ priv fn draw() -> Vec<Seg> needs { Dice } {
 }
 
 /// `wide` is a second version. It has a branch that no step takes, so every run fits both.
-priv fn soak_flow(plan: Vec<Seg>, wide: bool) -> blood_runner.Workflow<Spot> fails { blood_graph.Error } {
-    let g = blood_graph.StateGraph {}
-    let tags = Vec<blood_graph.Handler<Spot>>.new()
+priv fn soak_flow(plan: Vec<Seg>, wide: bool) -> bloodgraph_runner.Workflow<Spot> fails { bloodgraph.Error } {
+    let g = bloodgraph.StateGraph {}
+    let tags = Vec<bloodgraph.Handler<Spot>>.new()
     for i in 0..plan.len() {
         let name = "s$i"
         g.add_node(name, name, if plan[i] is .Loop { .. } { if wide { ["never", "again", "on"] } else { ["again", "on"] } } else { [] })
-        tags.push(blood_graph.Handler { node: name.clone(), tag: Spot { seg: i, role: .Main } })
+        tags.push(bloodgraph.Handler { node: name.clone(), tag: Spot { seg: i, role: .Main } })
         if plan[i] is .Fixed(_) || plan[i] is .Spawned { .. } {
             g.add_node("s${i}j", "Join", [])
-            tags.push(blood_graph.Handler { node: "s${i}j", tag: Spot { seg: i, role: .Join } })
+            tags.push(bloodgraph.Handler { node: "s${i}j", tag: Spot { seg: i, role: .Join } })
         }
         let tasks = if plan[i] is .Fixed(n) { n } else if plan[i] is .Spawned { .. } { 1 } else { 0 }
         for k in 0..tasks {
             g.add_node("s${i}t$k", "Task", [])
-            tags.push(blood_graph.Handler { node: "s${i}t$k", tag: Spot { seg: i, role: .Task } })
+            tags.push(bloodgraph.Handler { node: "s${i}t$k", tag: Spot { seg: i, role: .Task } })
         }
     }
-    g.add_edge(blood_graph.START, "s0")
+    g.add_edge(bloodgraph.START, "s0")
     for i in 0..plan.len() {
-        let next = if i + 1 < plan.len() { "s${i + 1}" } else { blood_graph.END.clone() }
+        let next = if i + 1 < plan.len() { "s${i + 1}" } else { bloodgraph.END.clone() }
         match plan[i] {
             .Loop { back, .. } => {
                 g.branch("s$i", "again", "s$back")
                 g.branch("s$i", "on", next)
-                if wide { g.branch("s$i", "never", blood_graph.END) }
+                if wide { g.branch("s$i", "never", bloodgraph.END) }
             }
             .Fixed(n) => {
                 g.fan_out(.Fixed, "s$i", "", ["s${i}t$k" for k in 0..n], "s${i}j")
@@ -181,21 +181,21 @@ priv fn soak_flow(plan: Vec<Seg>, wide: bool) -> blood_runner.Workflow<Spot> fai
             _ => g.add_edge("s$i", next),
         }
     }
-    blood_runner.Workflow { graph: g.compile()?.link<Spot>(tags)?, codec: identity("soak"), limit: 1000, fields: [blood_graph.Field { name: "log", rule: .Reduced }] }
+    bloodgraph_runner.Workflow { graph: g.compile()?.link<Spot>(tags)?, codec: identity("soak"), limit: 1000, fields: [bloodgraph.Field { name: "log", rule: .Reduced }] }
 }
 
-priv fn kid_flow() -> blood_runner.Workflow<KidPart> fails { blood_graph.Error } {
-    let g = blood_graph.StateGraph {}
+priv fn kid_flow() -> bloodgraph_runner.Workflow<KidPart> fails { bloodgraph.Error } {
+    let g = bloodgraph.StateGraph {}
     g.add_node("begin", "Begin", [])
     g.add_node("end", "End", [])
-    g.add_edge(blood_graph.START, "begin")
+    g.add_edge(bloodgraph.START, "begin")
     g.add_edge("begin", "end")
-    g.add_edge("end", blood_graph.END)
+    g.add_edge("end", bloodgraph.END)
     let graph = g.compile()?.link<KidPart>([
-        blood_graph.Handler { node: "begin", tag: KidPart.Begin },
-        blood_graph.Handler { node: "end", tag: KidPart.End },
+        bloodgraph.Handler { node: "begin", tag: KidPart.Begin },
+        bloodgraph.Handler { node: "end", tag: KidPart.End },
     ])?
-    blood_runner.Workflow { graph, codec: identity("kid"), limit: 2 }
+    bloodgraph_runner.Workflow { graph, codec: identity("kid"), limit: 2 }
 }
 
 priv fn work_on(key: str, what: str, risk: u64) needs { World, Dice } fails { Boom } {
@@ -204,12 +204,12 @@ priv fn work_on(key: str, what: str, risk: u64) needs { World, Dice } fails { Bo
     if chance(risk) { fail Boom {} }
 }
 
-@derive(Eq) priv enum KidEnd { Value(u64), Asks(blood_runner.Pause) }
+@derive(Eq) priv enum KidEnd { Value(u64), Asks(bloodgraph_runner.Pause) }
 
 /// Some children keep their value from visit to visit.
 priv fn remembers(spot: Spot) -> bool { spot.role == .Main && spot.seg % 2 == 1 }
 
-priv fn raise_kid(kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Spot>, asks: bool, what: str, answers: Vec<blood_runner.Pause>, risk: u64) -> KidEnd needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { Boom } {
+priv fn raise_kid(kid: bloodgraph_runner.Workflow<KidPart>, t: bloodgraph_runner.Ticket<Spot>, asks: bool, what: str, answers: Vec<bloodgraph_runner.Pause>, risk: u64) -> KidEnd needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, World, Dice } fails { Boom } {
     try {
         let r = if remembers(t.tag) {
             kid.enter_again<Spot, KidPart, KidTale>(t, "m${t.tag.seg}", KidTale { asks }, { mut k =>
@@ -240,7 +240,7 @@ priv const RIGHT: u64 = 5
 
 priv fn asks_with_data(seg: u64) -> bool { seg % 2 == 1 }
 
-priv fn ask_data(w: blood_runner.Workflow<Spot>, t: blood_runner.Ticket<Spot>, value: u64) -> KidEnd needs { blood_checkpoint.Checkpointer } fails { Boom } {
+priv fn ask_data(w: bloodgraph_runner.Workflow<Spot>, t: bloodgraph_runner.Ticket<Spot>, value: u64) -> KidEnd needs { bloodgraph_checkpoint.Checkpointer } fails { Boom } {
     try {
         let asked = w.ask<Spot, u64, u64>(t, "data", value)?
         while asked is .Answered(n) && n != RIGHT { asked = w.ask_again<Spot, u64, u64>(t, "data", n, value + n)? }
@@ -252,18 +252,18 @@ priv fn ask_data(w: blood_runner.Workflow<Spot>, t: blood_runner.Ticket<Spot>, v
 }
 
 /// Two processes can answer at once, also in different ways.
-priv fn answer_data(w: blood_runner.Workflow<Spot>, name: str) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, Dice } fails { blood_checkpoint.Error, blood_runner.Error } {
-    for q in blood_runner.open_questions(soak_key(name))? {
+priv fn answer_data(w: bloodgraph_runner.Workflow<Spot>, name: str) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Dice } fails { bloodgraph_checkpoint.Error, bloodgraph_runner.Error } {
+    for q in bloodgraph_runner.open_questions(soak_key(name))? {
         if q.pause.name != "data" { continue }
         try { w.reply<Spot, u64, u64>(q, if chance(30) { RIGHT + 1 } else { RIGHT })? } catch {
-            blood_runner.Error.WrongPause => continue,
+            bloodgraph_runner.Error.WrongPause => continue,
             _ => ?
         }
     }
 }
 
 /// The other process of this test never stands between the look and the payment, so the look is a proof.
-priv fn pay_bank(w: blood_runner.Workflow<Spot>, t: blood_runner.Ticket<Spot>, risk: u64) needs { blood_checkpoint.Checkpointer, World, Dice } fails { Boom } {
+priv fn pay_bank(w: bloodgraph_runner.Workflow<Spot>, t: bloodgraph_runner.Ticket<Spot>, risk: u64) needs { bloodgraph_checkpoint.Checkpointer, World, Dice } fails { Boom } {
     let claim = w.claim(t, "pay") catch { _ => fail Boom {} }
     if claim is .Unsure { number, .. } {
         if World.is_paid(t.key) { return }
@@ -274,7 +274,7 @@ priv fn pay_bank(w: blood_runner.Workflow<Spot>, t: blood_runner.Ticket<Spot>, r
     if chance(risk) { fail Boom {} }
 }
 
-priv fn act(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Spot>, s: Tale, answers: Vec<blood_runner.Pause>, risk: u64) -> (Tale, blood_runner.Reply) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { Boom } {
+priv fn act(w: bloodgraph_runner.Workflow<Spot>, plan: Vec<Seg>, kid: bloodgraph_runner.Workflow<KidPart>, t: bloodgraph_runner.Ticket<Spot>, s: Tale, answers: Vec<bloodgraph_runner.Pause>, risk: u64) -> (Tale, bloodgraph_runner.Reply) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, World, Dice } fails { Boom } {
     let i = t.tag.seg
     let next = s.clone()
     let what = "${t.node} ${mark(s, i)}"
@@ -288,7 +288,7 @@ priv fn act(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Wo
         next.log.push(mark(s, i))
         return (next, .Next(.Plain))
     }
-    let outcome = blood_graph.Outcome.Plain
+    let outcome = bloodgraph.Outcome.Plain
     match plan[i] {
         .Ask => {
             let .Some(answer) = s.answer else { return (next, .Pause("ask")) }
@@ -321,7 +321,7 @@ priv fn act(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Wo
     (next, .Next(outcome))
 }
 
-priv fn toil(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Spot>, s: Tale, answers: Vec<blood_runner.Pause>, risk: u64) -> blood_runner.Done<u64> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { Boom } {
+priv fn toil(w: bloodgraph_runner.Workflow<Spot>, plan: Vec<Seg>, kid: bloodgraph_runner.Workflow<KidPart>, t: bloodgraph_runner.Ticket<Spot>, s: Tale, answers: Vec<bloodgraph_runner.Pause>, risk: u64) -> bloodgraph_runner.Done<u64> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, World, Dice } fails { Boom } {
     let value = mark(s, t.tag.seg) + t.index
     let what = "${t.task} $value"
     if plan[t.tag.seg] is .Spawned { kids, .. } && kids {
@@ -337,16 +337,16 @@ priv fn toil(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.W
         }
     }
     work_on(t.key, what, risk)?
-    w.record(t, [blood_graph.Write { field: "log", value }])
+    w.record(t, [bloodgraph.Write { field: "log", value }])
 }
 
-priv fn soak_key(name: str) -> blood_checkpoint.Key { blood_checkpoint.Key { thread: name.clone() } }
+priv fn soak_key(name: str) -> bloodgraph_checkpoint.Key { bloodgraph_checkpoint.Key { thread: name.clone() } }
 
-priv fn sound(p: blood_runner.Progress<Tale>) -> bool { p.state.turn >= 1 && p.state.turn <= 2 }
+priv fn sound(p: bloodgraph_runner.Progress<Tale>) -> bool { p.state.turn >= 1 && p.state.turn <= 2 }
 
-priv fn enter_tale(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, id: str) -> blood_runner.Run<Tale> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, blood_runner.Error } {
+priv fn enter_tale(w: bloodgraph_runner.Workflow<Spot>, plan: Vec<Seg>, id: str) -> bloodgraph_runner.Run<Tale> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, bloodgraph_runner.Error } {
     w.resume<Spot, Tale>(soak_key("soak"), id) { p => sound(p) } catch {
-        blood_runner.Error.Missing => w.start(soak_key("soak"), id, Tale { loops: [0u64 for _ in plan] }),
+        bloodgraph_runner.Error.Missing => w.start(soak_key("soak"), id, Tale { loops: [0u64 for _ in plan] }),
         _ => ?
     }
 }
@@ -355,7 +355,7 @@ priv fn enter_tale(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, id: str) -> b
 @derive(Copy, Eq) priv enum View { Alone, Racing }
 
 /// Every task is saved or asks, and `asked` are all the questions.
-priv fn check_view(w: blood_runner.Workflow<Spot>, name: str, asked: Vec<blood_runner.Pause>, view: View) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, World } fails { blood_checkpoint.Error, blood_runner.Error } {
+priv fn check_view(w: bloodgraph_runner.Workflow<Spot>, name: str, asked: Vec<bloodgraph_runner.Pause>, view: View) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, World } fails { bloodgraph_checkpoint.Error, bloodgraph_runner.Error } {
     let sane = try {
         let now = w.look<Spot, Tale>(soak_key(name)) { p => sound(p) }?
         let tasks = now.tasks<Tale>(soak_key(name))?
@@ -365,7 +365,7 @@ priv fn check_view(w: blood_runner.Workflow<Spot>, name: str, asked: Vec<blood_r
             _ => [],
         }
         let expected = ["${nodes[i]}/$i" for i in 0..nodes.len()]
-        let seen = Vec<blood_runner.Pause>.new()
+        let seen = Vec<bloodgraph_runner.Pause>.new()
         let open = false
         for t in tasks {
             match t.state {
@@ -376,17 +376,17 @@ priv fn check_view(w: blood_runner.Workflow<Spot>, name: str, asked: Vec<blood_r
         }
         view == .Racing || (!open && seen == asked && [t.name.clone() for t in tasks] == expected)
     } catch {
-        blood_checkpoint.Error.Unavailable => view == .Racing,
-        blood_checkpoint.Error.Conflict => view == .Racing,
-        blood_checkpoint.Error.Corrupt => false,
-        blood_checkpoint.Error.Incompatible => false,
+        bloodgraph_checkpoint.Error.Unavailable => view == .Racing,
+        bloodgraph_checkpoint.Error.Conflict => view == .Racing,
+        bloodgraph_checkpoint.Error.Corrupt => false,
+        bloodgraph_checkpoint.Error.Incompatible => false,
         _ => ?
     }
     if !sane { World.misread() }
 }
 
 /// True at the very end.
-priv fn advance(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, name: str, view: View, mut r: blood_runner.Run<Tale>, mut answers: Vec<blood_runner.Pause>, risk: u64) -> bool needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Boom } {
+priv fn advance(w: bloodgraph_runner.Workflow<Spot>, plan: Vec<Seg>, kid: bloodgraph_runner.Workflow<KidPart>, name: str, view: View, mut r: bloodgraph_runner.Run<Tale>, mut answers: Vec<bloodgraph_runner.Pause>, risk: u64) -> bool needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, World, Dice } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, Boom } {
     let known = answers.clone()
     let status = w.run<Spot, Tale, Boom>(mut r) { t, s => act(w, plan, kid, t, s, known, risk)? }?
     match status {
@@ -417,7 +417,7 @@ priv fn advance(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runne
                     b.wake()
                     continue
                 }
-                let results = Vec<Result<blood_runner.Done<u64>, Boom>>.new()
+                let results = Vec<Result<bloodgraph_runner.Done<u64>, Boom>>.new()
                 let s = r.state().to_owned()
                 for t in tickets { results.push(try toil(w, plan, kid, t, s, answers, risk)) }
                 if b.settle(move results)?.len() > 0 && chance(50) { fail Boom {} }
@@ -432,17 +432,17 @@ priv fn advance(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runne
     false
 }
 
-priv fn live(plan: Vec<Seg>, risk: u64) -> Tale needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, World, Dice } fails { blood_graph.Error, Boom } {
+priv fn live(plan: Vec<Seg>, risk: u64) -> Tale needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, World, Dice } fails { bloodgraph.Error, Boom } {
     let versions = [soak_flow(plan, false)?, soak_flow(plan, true)?]
     let kid = kid_flow()?
-    let runs = Vec<(u64, blood_runner.Run<Tale>)>.new()
-    let answers = Vec<blood_runner.Pause>.new()
+    let runs = Vec<(u64, bloodgraph_runner.Run<Tale>)>.new()
+    let answers = Vec<bloodgraph_runner.Pause>.new()
     let opened: u64 = 0
     for _ in 0..20000 {
         opened += 1
         if runs.len() < 2 {
             let version = Dice.below(2)
-            let fresh: Option<blood_runner.Run<Tale>> = try enter_tale(versions[version], plan, "p$opened")
+            let fresh: Option<bloodgraph_runner.Run<Tale>> = try enter_tale(versions[version], plan, "p$opened")
             if fresh is .Some(r) { runs.push((version, r.clone())) }
             continue
         }
@@ -456,7 +456,7 @@ priv fn live(plan: Vec<Seg>, risk: u64) -> Tale needs { blood_checkpoint.Checkpo
             }
             .None => {
                 runs[i] = (version, r)
-                if chance(50) { let _: Option<(u64, blood_runner.Run<Tale>)> = try runs.swap_remove(i) }
+                if chance(50) { let _: Option<(u64, bloodgraph_runner.Run<Tale>)> = try runs.swap_remove(i) }
             }
         }
     }
@@ -532,28 +532,28 @@ priv fn predict(plan: Vec<Seg>) -> Life {
 }
 
 /// What all children that remember have together.
-priv fn remembered(name: str) -> u64 needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error } {
+priv fn remembered(name: str) -> u64 needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error } {
     let sum: u64 = 0
-    for key in blood_checkpoint.Checkpointer.keys(name)? {
+    for key in bloodgraph_checkpoint.Checkpointer.keys(name)? {
         if key.scope.len() != 2 || key.scope[0] != "memory@" { continue }
-        if blood_checkpoint.Checkpointer.latest(key)? is .Some(r) { sum += r.payload.field<KidTale>("state")?.value }
+        if bloodgraph_checkpoint.Checkpointer.latest(key)? is .Some(r) { sum += r.payload.field<KidTale>("state")?.value }
     }
     sum
 }
 
-priv fn whole_life(plan: Vec<Seg>, risk: u64) -> Life needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History, Dice, std.test.Asserts } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Boom } {
-    provide { blood_runner.Observer.Silent, Watched } {
+priv fn whole_life(plan: Vec<Seg>, risk: u64) -> Life needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_checkpoint.History, Dice, std.test.Asserts } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, Boom } {
+    provide { bloodgraph_runner.Observer.Silent, Watched } {
         let end = provide { Storm(risk) } { live(plan, risk)? }
-        let history = blood_checkpoint.History.list(soak_key("soak"), .None, 100000)?
+        let history = bloodgraph_checkpoint.History.list(soak_key("soak"), .None, 100000)?
         assert !World.mixed()
         let work = World.done()
         let memory = remembered("soak")?
         let payments = World.payments()
         let w = soak_flow(plan, Dice.below(2) == 0)?
-        let from = blood_runner.Origin { key: soak_key("soak"), revision: history[Dice.below(history.len())] }
+        let from = bloodgraph_runner.Origin { key: soak_key("soak"), revision: history[Dice.below(history.len())] }
         let f = w.fork<Spot, Tale>(from, soak_key("fork"), "f", { mut _ => () }, { p => sound(p) })?
         let kid = kid_flow()?
-        let answers = Vec<blood_runner.Pause>.new()
+        let answers = Vec<bloodgraph_runner.Pause>.new()
         let resumed: u64 = 0
         while !advance(w, plan, kid, "fork", .Alone, mut f, mut answers, 0)? {
             if chance(50) {
@@ -565,14 +565,14 @@ priv fn whole_life(plan: Vec<Seg>, risk: u64) -> Life needs { blood_checkpoint.C
         assert w.look<Spot, Tale>(soak_key("fork")) { p => sound(p) }?.progress.origin == Option.Some(from.clone())
         assert w.look<Spot, Tale>(soak_key("soak")) { p => sound(p) }?.progress.origin is .None
         for name in ["soak", "fork"] {
-            blood_checkpoint.delete_thread(name)?
-            assert blood_checkpoint.Checkpointer.keys(name)?.len() == 0
+            bloodgraph_checkpoint.delete_thread(name)?
+            assert bloodgraph_checkpoint.Checkpointer.keys(name)?.len() == 0
         }
         Life { end, work, revisions: history.len(), memory, payments }
     }
 }
 
-priv fn compare(seed: u64) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History, std.test.Asserts } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Boom } {
+priv fn compare(seed: u64) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_checkpoint.History, std.test.Asserts } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, Boom } {
     let plan = provide { Seeded(seed) } { draw() }
     let expected = predict(plan)
     let life = provide { Seeded(seed + 1) } { whole_life(plan, if seed % 4 == 0 { 0 } else { 8 })? }
@@ -584,17 +584,17 @@ priv fn compare(seed: u64) needs { blood_checkpoint.Checkpointer, blood_checkpoi
 }
 
 test "random workflows survive a storm in memory" (seed: u64) {
-    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, blood_checkpoint.TaskJournal.Memory } { compare(seed)? }
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.History.Memory, bloodgraph_checkpoint.TaskJournal.Memory } { compare(seed)? }
 }
 
 test "random workflows survive a storm in files" (seed: u64) {
-    provide { std.sys.Clock.Fixed, std.sys.MemFs, blood_checkpoint.file.Open("/saves", .{ max_bytes: 1048576, retention: .All }) } { compare(seed)? }
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, bloodgraph_checkpoint.file.Open("/saves", .{ max_bytes: 1048576, retention: .All }) } { compare(seed)? }
 }
 
 test "random workflows survive a storm in SQLite" (seed: u64) {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        provide { blood_checkpoint.sqlite.Open(tmp.join("runs.db")?, .{ max_bytes: 1048576, retention: .All }) } { compare(seed)? }
+        provide { bloodgraph_checkpoint.sqlite.Open(tmp.join("runs.db")?, .{ max_bytes: 1048576, retention: .All }) } { compare(seed)? }
     }
 }

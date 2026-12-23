@@ -1,0 +1,328 @@
+namespace bloodgraph_checkpoint.sqlite
+
+
+priv fn key(thread: str) -> bloodgraph_checkpoint.Key { bloodgraph_checkpoint.Key { thread: thread.clone() } }
+
+priv fn text(value: str) -> bloodgraph_checkpoint.Payload { bloodgraph_checkpoint.Payload { format: "text.v1", bytes: std.bytes.of_str(value) } }
+
+test "the SQLite saver follows the saver contract" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("saves/runs.db")?, .{}) } {
+            bloodgraph_checkpoint.contract.check_saver()?
+        }
+    }
+}
+
+test "the SQLite saver follows the store contract" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("one.db")?, .{}) } { bloodgraph_checkpoint.contract.check_store()? }
+        provide { Open(tmp.join("two.db")?, .{}) } { bloodgraph_checkpoint.contract.check_store_search()? }
+        provide { Open(tmp.join("three.db")?, .{}) } { bloodgraph_checkpoint.contract.check_store_race()? }
+    }
+}
+
+test "the SQLite saver follows the journal contract" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("saves/runs.db")?, .{}) } {
+            bloodgraph_checkpoint.contract.check_journal()?
+            bloodgraph_checkpoint.contract.check_failures()?
+        }
+    }
+}
+
+test "the SQLite saver follows the history contract" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("saves/runs.db")?, .{ retention: .All }) } {
+            bloodgraph_checkpoint.contract.check_saver()?
+            bloodgraph_checkpoint.contract.check_history()?
+        }
+    }
+}
+
+test "the SQLite saver lists its threads" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for (name, retention) in [("latest.db", bloodgraph_checkpoint.Retention.Latest), ("all.db", .All)] {
+            provide { Open(tmp.join(name)?, .{ retention }) } { bloodgraph_checkpoint.contract.check_threads()? }
+        }
+    }
+}
+
+test "whole threads can be deleted from SQLite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("saves/runs.db")?, .{ retention: .All }) } {
+            bloodgraph_checkpoint.contract.check_delete_thread()?
+        }
+    }
+}
+
+test "one of many concurrent SQLite writers wins" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("saves/runs.db")?, .{}) } {
+            bloodgraph_checkpoint.contract.check_saver_race()?
+            bloodgraph_checkpoint.contract.check_read_race()?
+            bloodgraph_checkpoint.contract.check_journal_race()?
+        }
+    }
+}
+
+priv fn latest_error(k: bloodgraph_checkpoint.Key) -> Option<bloodgraph_checkpoint.Error> needs { bloodgraph_checkpoint.Checkpointer } {
+    let _ = bloodgraph_checkpoint.Checkpointer.latest(k) catch { e => return .Some(e) }
+    .None
+}
+
+priv fn tamper(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+test "a new layer over the same file sees everything, also the last revision after a delete" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("runs.db")?
+        let last = provide { Open(path, .{ retention: .All }) } {
+            assert latest_error(key("t")) is .None && !std.sys.Fs.exists(path)?
+            let one = bloodgraph_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("one"))?
+            let two = bloodgraph_checkpoint.Checkpointer.commit(key("t"), .At(one), "w2", text("two"))?
+            two
+        }
+        provide { Open(path, .{ retention: .All }) } {
+            assert bloodgraph_checkpoint.History.list(key("t"), .None, 9)?.len() == 2
+            bloodgraph_checkpoint.Checkpointer.remove(key("t"), last)?
+        }
+        provide { Open(path, .{}) } {
+            let next = bloodgraph_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("again"))?
+            assert next.number > last.number
+        }
+    }
+}
+
+test "changed rows, other versions, foreign files and large payloads are refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("runs.db")?
+        provide { Open(path, .{}) } {
+            let one = bloodgraph_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("one"))?
+            let _ = bloodgraph_checkpoint.Checkpointer.commit(key("t"), .At(one), "w2", text("two"))?
+            let changes: Vec<(str, str)> = [
+                ("body = x'00'", "body = x'74776f'"),
+                ("format = 'x'", "format = 'text.v1'"),
+                ("parent = 0", "parent = 1"),
+                ("write_id = 'w9'", "write_id = 'w2'"),
+                ("saved_ns = saved_ns + 1", "saved_ns = saved_ns - 1"),
+                ("thread = 'u', revision = 2", "thread = 't'"),
+            ]
+            for (broken, fixed) in changes {
+                tamper(path, "UPDATE records SET $broken")?
+                let k = if broken.contains("thread") { key("u") } else { key("t") }
+                assert latest_error(k) == Option.Some(bloodgraph_checkpoint.Error.Corrupt)
+                let listed = try bloodgraph_checkpoint.Checkpointer.threads()
+                assert listed is .Err(.Corrupt)
+                tamper(path, "UPDATE records SET $fixed")?
+                assert latest_error(key("t")) is .None
+            }
+            tamper(path, "UPDATE records SET scope = '[ ]'")?
+            let listed = try bloodgraph_checkpoint.Checkpointer.threads()
+            let keys = try bloodgraph_checkpoint.Checkpointer.keys("t")
+            assert listed is .Err(.Corrupt) && keys is .Err(.Corrupt)
+            tamper(path, "UPDATE records SET scope = '[]'")?
+            // The number that another program would use.
+            tamper(path, "PRAGMA user_version = 2")?
+            assert latest_error(key("t")) == Option.Some(bloodgraph_checkpoint.Error.Incompatible)
+            tamper(path, "PRAGMA user_version = 0")?
+            assert latest_error(key("t")) == Option.Some(bloodgraph_checkpoint.Error.Incompatible)
+            tamper(path, "PRAGMA user_version = $VERSION")?
+            assert latest_error(key("t")) is .None
+            // After a delete only the counter keeps old writers out.
+            let _ = bloodgraph_checkpoint.Checkpointer.commit(key("c"), .Missing, "w1", text("one"))?
+            let _ = bloodgraph_checkpoint.TaskJournal.record(key("c"), one, "a", text("result"))?
+            bloodgraph_checkpoint.Checkpointer.remove(key("c"), one)?
+            assert bloodgraph_checkpoint.TaskJournal.completed(key("c"), one)?.len() == 0
+            tamper(path, "UPDATE issued SET revision = 0 WHERE thread = 'c'")?
+            let lowered = try {
+                let _ = bloodgraph_checkpoint.Checkpointer.commit(key("c"), .Missing, "w2", text("two"))?
+                false
+            } catch { e => e == bloodgraph_checkpoint.Error.Corrupt }
+            assert lowered
+            // A lost counter could give an old number to a new record.
+            tamper(path, "DELETE FROM issued")?
+            let counted = try {
+                let _ = bloodgraph_checkpoint.Checkpointer.commit(key("t"), .At(bloodgraph_checkpoint.Revision { number: 2 }), "w3", text("three"))?
+                false
+            } catch { e => e == bloodgraph_checkpoint.Error.Corrupt }
+            assert counted
+        }
+        provide { Open(path, .{ max_bytes: 2 }) } {
+            assert latest_error(key("t")) == Option.Some(bloodgraph_checkpoint.Error.PayloadTooLarge)
+            let large = try {
+                let _ = bloodgraph_checkpoint.Checkpointer.commit(key("big"), .Missing, "w", text("123"))?
+                false
+            } catch { e => e == bloodgraph_checkpoint.Error.PayloadTooLarge }
+            let no_history = try {
+                let _ = bloodgraph_checkpoint.History.list(key("t"), .None, 1)?
+                false
+            } catch { e => e == bloodgraph_checkpoint.Error.Disabled }
+            assert large && no_history
+        }
+        let other = tmp.join("notes.txt")?
+        std.sys.Fs.write(other, std.bytes.of_str("this is not a database, it is a text file ".repeat(40)))?
+        provide { Open(other, .{}) } { assert latest_error(key("t")) == Option.Some(bloodgraph_checkpoint.Error.Corrupt) }
+    }
+}
+
+test "changed items are refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("runs.db")?
+        provide { Open(path, .{}) } {
+            let _ = bloodgraph_checkpoint.Store.put(["a"], "x", "1", .Any, "w")?
+            for (broken, fixed) in [("revision = 7", "revision = 1"), ("state = 'live '", "state = 'live'"), ("name = 'y'", "name = 'x'"), ("space = '[ \"a\"]'", "space = '[\"a\"]'")] {
+                tamper(path, "UPDATE items SET $broken")?
+                let found = try bloodgraph_checkpoint.Store.search(.{})
+                let got = try bloodgraph_checkpoint.Store.get(["a"], if broken.contains("name") { "y" } else { "x" })
+                assert got is .Err(.Corrupt) || (broken.contains("space") && got is .Ok(.None))
+                assert found is .Err(.Corrupt) || (broken.contains("state") && found is .Ok(_))
+                tamper(path, "UPDATE items SET $fixed")?
+            }
+            tamper(path, "UPDATE items SET body = x'00'")?
+            let got = try bloodgraph_checkpoint.Store.get(["a"], "x")
+            let put = try bloodgraph_checkpoint.Store.put(["a"], "x", "2", .Any, "w2")
+            assert got is .Err(.Corrupt) && put is .Err(.Corrupt)
+        }
+        provide { Open(tmp.join("small.db")?, .{ max_bytes: 200 }) } {
+            let large = try bloodgraph_checkpoint.Store.put(["a"], "x", std.json.encode("a".repeat(200)), .Any, "w")
+            assert large is .Err(.PayloadTooLarge)
+        }
+    }
+}
+
+test "a lost head does not bring back the revision before it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("runs.db")?
+        provide { Open(path, .{ retention: .All }) } {
+            let one = bloodgraph_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("one"))?
+            let _ = bloodgraph_checkpoint.Checkpointer.commit(key("t"), .At(one), "w2", text("two"))?
+            tamper(path, "DELETE FROM records WHERE revision = 2")?
+            let removed = try bloodgraph_checkpoint.Checkpointer.remove(key("t"), one)
+            assert latest_error(key("t")) == Option.Some(bloodgraph_checkpoint.Error.Corrupt) && removed is .Err(.Corrupt)
+            let listed = try bloodgraph_checkpoint.History.list(key("t"), .None, 9)
+            let old = try bloodgraph_checkpoint.History.read(key("t"), one)
+            assert listed is .Err(.Corrupt) && old is .Err(.Corrupt)
+            // Without any record a run that was not deleted is not a new one.
+            tamper(path, "DELETE FROM records")?
+            let again = try bloodgraph_checkpoint.Checkpointer.commit(key("t"), .Missing, "w3", text("three"))
+            assert latest_error(key("t")) == Option.Some(bloodgraph_checkpoint.Error.Corrupt) && again is .Err(.Corrupt)
+            let threads = try bloodgraph_checkpoint.Checkpointer.threads()
+            assert threads is .Err(.Corrupt) && bloodgraph_checkpoint.Checkpointer.keys("t")? == [key("t")]
+        }
+    }
+}
+
+test "a record saved without history leaves the older ones alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("runs.db")?
+        let made = Vec<bloodgraph_checkpoint.Revision>.new()
+        for (i, retention) in [(0u64, bloodgraph_checkpoint.Retention.All), (1, .All), (2, .Latest)] {
+            provide { Open(path, .{ retention }) } {
+                let head = if made.len() == 0 { bloodgraph_checkpoint.Head.Missing } else { bloodgraph_checkpoint.Head.At(made[made.len() - 1]) }
+                made.push(bloodgraph_checkpoint.Checkpointer.commit(key("t"), head, "w$i", text("$i"))?)
+            }
+        }
+        provide { Open(path, .{ retention: .All }) } { assert bloodgraph_checkpoint.History.list(key("t"), .None, 9)? == [made[2], made[0]] }
+    }
+}
+
+// One kind of loss per test, because all together are slow.
+
+test "the SQLite saver survives a power loss while it saves" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .Latest }) } {
+        bloodgraph_checkpoint.contract.check_power_loss(.Save, .Latest, [.Power], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a read and a power loss while it saves" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .Latest }) } {
+        bloodgraph_checkpoint.contract.check_power_loss(.Save, .Latest, [.Read], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a repeat and a power loss while it saves" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .Latest }) } {
+        bloodgraph_checkpoint.contract.check_power_loss(.Save, .Latest, [.Repeat], 3)?
+    }
+}
+
+test "the SQLite saver survives a power loss while it saves with history" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .All }) } {
+        bloodgraph_checkpoint.contract.check_power_loss(.Save, .All, [.Power], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a read and a power loss while it saves with history" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .All }) } {
+        bloodgraph_checkpoint.contract.check_power_loss(.Save, .All, [.Read], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a repeat and a power loss while it saves with history" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .All }) } {
+        bloodgraph_checkpoint.contract.check_power_loss(.Save, .All, [.Repeat], 3)?
+    }
+}
+
+test "the SQLite saver survives a power loss while it deletes" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .Latest }) } {
+        bloodgraph_checkpoint.contract.check_power_loss(.Delete, .Latest, [.Power], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a read and a power loss while it deletes" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .Latest }) } {
+        bloodgraph_checkpoint.contract.check_power_loss(.Delete, .Latest, [.Read], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a repeat and a power loss while it deletes" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .Latest }) } {
+        bloodgraph_checkpoint.contract.check_power_loss(.Delete, .Latest, [.Repeat], 3)?
+    }
+}
+
+test "the SQLite saver survives a power loss while it deletes with history" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .All }) } {
+        bloodgraph_checkpoint.contract.check_power_loss(.Delete, .All, [.Power], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a read and a power loss while it deletes with history" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .All }) } {
+        bloodgraph_checkpoint.contract.check_power_loss(.Delete, .All, [.Read], 3)?
+    }
+}
+
+test "the SQLite saver survives a kill, a repeat and a power loss while it deletes with history" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{ retention: .All }) } {
+        bloodgraph_checkpoint.contract.check_power_loss(.Delete, .All, [.Repeat], 3)?
+    }
+}

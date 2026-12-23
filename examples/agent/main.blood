@@ -8,27 +8,27 @@ namespace agent
 
 @derive(Copy) priv struct Usage {}
 
-priv fn workflow() -> blood_runner.Workflow<Step> fails { blood_graph.Error } {
-    let g = blood_graph.StateGraph {}
+priv fn workflow() -> bloodgraph_runner.Workflow<Step> fails { bloodgraph.Error } {
+    let g = bloodgraph.StateGraph {}
     g.add_node("think", "Ask the model", ["mail", "done"])
     g.add_node("approve", "Ask the user", ["yes", "no"])
     g.add_node("send", "Send the mail", [])
-    g.add_edge(blood_graph.START, "think")
+    g.add_edge(bloodgraph.START, "think")
     g.branch("think", "mail", "approve")
-    g.branch("think", "done", blood_graph.END)
+    g.branch("think", "done", bloodgraph.END)
     g.branch("approve", "yes", "send")
     g.branch("approve", "no", "think")
     g.add_edge("send", "think")
     let graph = g.compile()?.link<Step>([
-        blood_graph.Handler { node: "think", tag: Step.Think },
-        blood_graph.Handler { node: "approve", tag: Step.Approve },
-        blood_graph.Handler { node: "send", tag: Step.Send },
+        bloodgraph.Handler { node: "think", tag: Step.Think },
+        bloodgraph.Handler { node: "approve", tag: Step.Approve },
+        bloodgraph.Handler { node: "send", tag: Step.Send },
     ])?
-    let identity = blood_checkpoint.Identity { graph: "agent", graph_version: 1, state_version: 1, policy_version: 1 }
-    blood_runner.Workflow { graph, codec: blood_checkpoint.Codec { identity, max_bytes: 1_000_000 }, limit: 20 }
+    let identity = bloodgraph_checkpoint.Identity { graph: "agent", graph_version: 1, state_version: 1, policy_version: 1 }
+    bloodgraph_runner.Workflow { graph, codec: bloodgraph_checkpoint.Codec { identity, max_bytes: 1_000_000 }, limit: 20 }
 }
 
-priv fn handle(t: blood_runner.Ticket<Step>, s: Chat) -> (Chat, blood_runner.Reply) needs { Model, Mail, Screen } fails { Trouble } {
+priv fn handle(t: bloodgraph_runner.Ticket<Step>, s: Chat) -> (Chat, bloodgraph_runner.Reply) needs { Model, Mail, Screen } fails { Trouble } {
     let next = s.clone()
     match t.tag {
         .Think => {
@@ -64,18 +64,18 @@ priv fn handle(t: blood_runner.Ticket<Step>, s: Chat) -> (Chat, blood_runner.Rep
 @derive(Eq) priv enum Command { Ask(str), Continue, Answer { decision: Decision, question: str } }
 
 /// Short enough to type. An answer must name the question it is for, or a late one could approve the next mail.
-priv fn question_of(p: blood_runner.Pause) -> str { std.text.to_hex(std.hash.blake3(std.bytes.of_str(p.id)).to_vec().slice(0, 4)) }
+priv fn question_of(p: bloodgraph_runner.Pause) -> str { std.text.to_hex(std.hash.blake3(std.bytes.of_str(p.id)).to_vec().slice(0, 4)) }
 
-priv fn chat(command: Command, id: str, invocation: str) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, Model, Mail, Screen } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Trouble } {
+priv fn chat(command: Command, id: str, invocation: str) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, Model, Mail, Screen } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, Trouble } {
     let w = workflow()?
-    let key = blood_checkpoint.Key { thread: id.clone() }
+    let key = bloodgraph_checkpoint.Key { thread: id.clone() }
     let run = match command {
         .Ask(text) => open(w, key, invocation, text)?,
         .Continue | .Answer { .. } => w.resume<Step, Chat>(key, invocation) { _ => true }?,
     }
     if command is .Answer { decision, question } {
-        let .Some(pause) = run.pause() else { fail blood_runner.Error.NotPaused }
-        if question_of(pause) != question { fail blood_runner.Error.WrongPause }
+        let .Some(pause) = run.pause() else { fail bloodgraph_runner.Error.NotPaused }
+        if question_of(pause) != question { fail bloodgraph_runner.Error.WrongPause }
         run.answer(pause) { mut s => s.decision = decision }?
     }
     let status = w.run<Step, Chat, Trouble>(mut run) { t, s => handle(t, s)? }?
@@ -86,9 +86,9 @@ priv fn chat(command: Command, id: str, invocation: str) needs { blood_checkpoin
 }
 
 /// A new chat, or the next message of a finished turn.
-priv fn open(w: blood_runner.Workflow<Step>, key: blood_checkpoint.Key, invocation: str, text: str) -> blood_runner.Run<Chat> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error } {
+priv fn open(w: bloodgraph_runner.Workflow<Step>, key: bloodgraph_checkpoint.Key, invocation: str, text: str) -> bloodgraph_runner.Run<Chat> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error } {
     let run = w.resume<Step, Chat>(key, invocation) { _ => true } catch {
-        blood_runner.Error.Missing => return w.start(key, invocation, Chat { messages: [.User(text.clone())] }),
+        bloodgraph_runner.Error.Missing => return w.start(key, invocation, Chat { messages: [.User(text.clone())] }),
         _ => ?
     }
     w.again(mut run) { mut s => s.messages.push(.User(text.clone())) }?
@@ -96,8 +96,8 @@ priv fn open(w: blood_runner.Workflow<Step>, key: blood_checkpoint.Key, invocati
 }
 
 /// Reads the saved chat. Nothing runs.
-priv fn show(id: str) needs { blood_checkpoint.Checkpointer, Screen } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error } {
-    let chat = workflow()?.look<Step, Chat>(blood_checkpoint.Key { thread: id.clone() }) { _ => true }?
+priv fn show(id: str) needs { bloodgraph_checkpoint.Checkpointer, Screen } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error } {
+    let chat = workflow()?.look<Step, Chat>(bloodgraph_checkpoint.Key { thread: id.clone() }) { _ => true }?
     for m in chat.progress.state.messages {
         Screen.show(match m {
             .User(text) => "you:    $text\n",
@@ -125,17 +125,17 @@ priv fn command_of(args: Vec<str>) -> Command fails { Usage } {
     }
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.os.Errno, Trouble, Usage } {
-    if args.len() == 1 && args[0] == "graph" { return std.sys.Stdio.write_out(blood_graph.svg(workflow()?.graph.graph()))? }
+priv fn run(args: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError, std.os.Errno, Trouble, Usage } {
+    if args.len() == 1 && args[0] == "graph" { return std.sys.Stdio.write_out(bloodgraph.svg(workflow()?.graph.graph()))? }
     if args.len() < 2 { fail Usage {} }
-    provide { blood_checkpoint.sqlite.Open("agent.db", .{}), blood_runner.Observer.Silent, Screen.Console, Model.Fake, Mail.File("agent-mails.txt") } {
+    provide { bloodgraph_checkpoint.sqlite.Open("agent.db", .{}), bloodgraph_runner.Observer.Silent, Screen.Console, Model.Fake, Mail.File("agent-mails.txt") } {
         if args.len() == 2 && args[0] == "show" { return show(args[1])? }
         // New for each process, so a retry after a crash cannot look like the write it repeats.
         chat(command_of(args)?, args[1], std.text.to_hex(std.sys.Random.bytes(16)?))?
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.os.Errno } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError, std.os.Errno } {
     let args = std.os.args()
     try {
         run(args)?
@@ -144,10 +144,10 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
         Usage {} => { std.sys.Stdio.eprintln("Usage: agent ask ID TEXT | approve ID QUESTION | deny ID QUESTION | continue ID | show ID | graph"); 2 }
         Trouble.Model => { std.sys.Stdio.eprintln("The model stopped. Use continue."); 1 }
         Trouble.Mail => { std.sys.Stdio.eprintln("The mail did not go out. Use continue."); 1 }
-        blood_runner.Error.Missing => { std.sys.Stdio.eprintln("There is no such chat."); 1 }
-        blood_runner.Error.NotPaused => { std.sys.Stdio.eprintln("The model did not ask anything."); 1 }
-        blood_runner.Error.WrongPause => { std.sys.Stdio.eprintln("This answers another question. Use show to see the open one."); 1 }
-        blood_runner.Error.NotFinished => { std.sys.Stdio.eprintln("This turn is not finished. Use show to see why."); 1 }
+        bloodgraph_runner.Error.Missing => { std.sys.Stdio.eprintln("There is no such chat."); 1 }
+        bloodgraph_runner.Error.NotPaused => { std.sys.Stdio.eprintln("The model did not ask anything."); 1 }
+        bloodgraph_runner.Error.WrongPause => { std.sys.Stdio.eprintln("This answers another question. Use show to see the open one."); 1 }
+        bloodgraph_runner.Error.NotFinished => { std.sys.Stdio.eprintln("This turn is not finished. Use show to see why."); 1 }
         _ => ?
     }
 }

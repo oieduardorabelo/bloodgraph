@@ -1,0 +1,34 @@
+namespace bloodgraph_checkpoint
+
+/// - `BeforeCommit`: store nothing, then fail with `Unavailable`.
+/// - `LostAcknowledgement`: store the record, then fail with `CommitUnknown`.
+@derive(Copy, Eq)
+pub enum Fault { BeforeCommit, LostAcknowledgement }
+
+/// Commit number `at`, counted from 1, hits the fault once.
+pub layer Checkpointer.Faulty(fault: Fault, at: u64): Checkpointer needs { Checkpointer } {
+    let commits: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn latest(key: Key) -> Option<Record> fails { Error } { Checkpointer.latest(key)? }
+
+    fn commit(key: Key, expected: Head, write_id: str, payload: Payload) -> Revision fails { Error } {
+        let number = std.sync.Shared.with_mutex(commits, |mut n: u64| -> u64 {
+            n += 1
+            n
+        })
+        if number != at { return Checkpointer.commit(key, expected, write_id, payload)? }
+        match fault {
+            .BeforeCommit => fail Error.Unavailable,
+            .LostAcknowledgement => {
+                let _ = Checkpointer.commit(key, expected, write_id, payload)?
+                fail Error.CommitUnknown
+            }
+        }
+    }
+
+    fn remove(key: Key, expected: Revision) fails { Error } { Checkpointer.remove(key, expected)? }
+
+    fn keys(thread: str) -> Vec<Key> fails { Error } { Checkpointer.keys(thread)? }
+
+    fn threads() -> Vec<Thread> fails { Error } { Checkpointer.threads()? }
+}

@@ -8,28 +8,28 @@ namespace refund
 
 @derive(Copy) priv struct Usage {}
 
-priv fn workflow() -> blood_runner.Workflow<Step> fails { blood_graph.Error } {
-    let g = blood_graph.StateGraph {}
+priv fn workflow() -> bloodgraph_runner.Workflow<Step> fails { bloodgraph.Error } {
+    let g = bloodgraph.StateGraph {}
     g.add_node("check", "Check amount", ["small", "large"])
     g.add_node("approve", "Ask a manager", ["yes", "no"])
     g.add_node("pay", "Pay", [])
-    g.add_edge(blood_graph.START, "check")
+    g.add_edge(bloodgraph.START, "check")
     g.branch("check", "small", "pay")
     g.branch("check", "large", "approve")
     g.branch("approve", "yes", "pay")
-    g.branch("approve", "no", blood_graph.END)
-    g.add_edge("pay", blood_graph.END)
+    g.branch("approve", "no", bloodgraph.END)
+    g.add_edge("pay", bloodgraph.END)
     let graph = g.compile()?.link<Step>([
-        blood_graph.Handler { node: "check", tag: Step.Check },
-        blood_graph.Handler { node: "approve", tag: Step.Approve },
-        blood_graph.Handler { node: "pay", tag: Step.Pay },
+        bloodgraph.Handler { node: "check", tag: Step.Check },
+        bloodgraph.Handler { node: "approve", tag: Step.Approve },
+        bloodgraph.Handler { node: "pay", tag: Step.Pay },
     ])?
-    let identity = blood_checkpoint.Identity { graph: "refund", graph_version: 1, state_version: 1, policy_version: 1 }
-    blood_runner.Workflow { graph, codec: blood_checkpoint.Codec { identity, max_bytes: 4096 }, limit: 10 }
+    let identity = bloodgraph_checkpoint.Identity { graph: "refund", graph_version: 1, state_version: 1, policy_version: 1 }
+    bloodgraph_runner.Workflow { graph, codec: bloodgraph_checkpoint.Codec { identity, max_bytes: 4096 }, limit: 10 }
 }
 
 /// The runner saves the returned state and route before the next step starts.
-priv fn handle(t: blood_runner.Ticket<Step>, s: Refund) -> (Refund, blood_runner.Reply) needs { std.sys.Stdio } fails { std.sys.IoError } {
+priv fn handle(t: bloodgraph_runner.Ticket<Step>, s: Refund) -> (Refund, bloodgraph_runner.Reply) needs { std.sys.Stdio } fails { std.sys.IoError } {
     match t.tag {
         .Check => (s, .Next(.Branch(if s.cents < 5000 { "small" } else { "large" }))),
         .Approve => match s.decision {
@@ -45,9 +45,9 @@ priv fn handle(t: blood_runner.Ticket<Step>, s: Refund) -> (Refund, blood_runner
     }
 }
 
-priv fn advance(command: str, id: str, cents: u64) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Random, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.os.Errno, Usage } {
+priv fn advance(command: str, id: str, cents: u64) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, bloodgraph_runner.Observer, std.sys.Random, std.sys.Stdio } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError, std.os.Errno, Usage } {
     let w = workflow()?
-    let key = blood_checkpoint.Key { thread: id.clone() }
+    let key = bloodgraph_checkpoint.Key { thread: id.clone() }
     // New for each process, so a retry after a crash cannot look like the write it repeats.
     let invocation = std.text.to_hex(std.sys.Random.bytes(16)?)
     let run = match command {
@@ -68,12 +68,12 @@ priv fn advance(command: str, id: str, cents: u64) needs { blood_checkpoint.Chec
 }
 
 /// The open refunds, the latest save first.
-priv fn list() needs { blood_checkpoint.Checkpointer, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError } {
+priv fn list() needs { bloodgraph_checkpoint.Checkpointer, std.sys.Stdio } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError } {
     let w = workflow()?
-    let threads = blood_checkpoint.Checkpointer.threads()?
+    let threads = bloodgraph_checkpoint.Checkpointer.threads()?
     threads.sort_by_key { t => 0 - t.saved_at.ns }
     for t in threads {
-        let run = w.look<Step, Refund>(blood_checkpoint.Key { thread: t.name.clone() }) { _ => true }?
+        let run = w.look<Step, Refund>(bloodgraph_checkpoint.Key { thread: t.name.clone() }) { _ => true }?
         let next = match run.next {
             .Finished => continue,
             .Paused(p) => "waits for ${p.name}",
@@ -87,33 +87,33 @@ priv fn list() needs { blood_checkpoint.Checkpointer, std.sys.Stdio } fails { bl
 
 /// Deletes refunds that ended more than `days` days ago. A finished refund never runs again. Do not reuse its ID, because
 /// that would be a new refund with a new key.
-priv fn clean(days: u64) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, std.sys.Clock, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError } {
+priv fn clean(days: u64) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, std.sys.Clock, std.sys.Stdio } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError } {
     let w = workflow()?
     let now = std.sys.Clock.wall()
-    for t in blood_checkpoint.Checkpointer.threads()? {
+    for t in bloodgraph_checkpoint.Checkpointer.threads()? {
         let age = now.ns - t.saved_at.ns
         if age < 0 || age.to_u64() / 86_400_000_000_000 < days { continue }
-        let run = w.look<Step, Refund>(blood_checkpoint.Key { thread: t.name.clone() }) { _ => true }?
+        let run = w.look<Step, Refund>(bloodgraph_checkpoint.Key { thread: t.name.clone() }) { _ => true }?
         if run.next != .Finished { continue }
-        blood_checkpoint.delete_thread(t.name)?
+        bloodgraph_checkpoint.delete_thread(t.name)?
         std.sys.Stdio.write_out("deleted ${t.name}\n")?
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.os.Errno } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { bloodgraph_checkpoint.Error, bloodgraph.Error, bloodgraph_runner.Error, std.sys.IoError, std.os.Errno } {
     let args = std.os.args()
     try {
         if args.len() == 1 && args[0] == "graph" {
-            std.sys.Stdio.write_out(blood_graph.svg(workflow()?.graph.graph()))?
+            std.sys.Stdio.write_out(bloodgraph.svg(workflow()?.graph.graph()))?
             return 0
         }
         if args.len() == 1 && args[0] == "list" {
-            provide { blood_checkpoint.sqlite.Open("refunds.db", .{}) } { list()? }
+            provide { bloodgraph_checkpoint.sqlite.Open("refunds.db", .{}) } { list()? }
             return 0
         }
         if args.len() == 2 && args[0] == "clean" {
             let days = std.num.parse_u64(args[1])?
-            provide { blood_checkpoint.sqlite.Open("refunds.db", .{}) } { clean(days)? }
+            provide { bloodgraph_checkpoint.sqlite.Open("refunds.db", .{}) } { clean(days)? }
             return 0
         }
         let cents = match args.len() {
@@ -121,14 +121,14 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
             3 if args[0] == "start" => std.num.parse_u64(args[2])?,
             _ => fail Usage {},
         }
-        provide { blood_checkpoint.sqlite.Open("refunds.db", .{}), blood_runner.Observer.Silent } {
+        provide { bloodgraph_checkpoint.sqlite.Open("refunds.db", .{}), bloodgraph_runner.Observer.Silent } {
             advance(args[0], args[1], cents)?
         }
         0
     } catch {
         Usage {} | std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("Usage: refund start ID CENTS | approve ID | deny ID | list | clean DAYS | graph"); 2 }
-        blood_checkpoint.Error.Conflict => { std.sys.Stdio.eprintln("This refund already exists."); 1 }
-        blood_runner.Error.Missing => { std.sys.Stdio.eprintln("There is no such refund."); 1 }
+        bloodgraph_checkpoint.Error.Conflict => { std.sys.Stdio.eprintln("This refund already exists."); 1 }
+        bloodgraph_runner.Error.Missing => { std.sys.Stdio.eprintln("There is no such refund."); 1 }
         _ => ?
     }
 }
