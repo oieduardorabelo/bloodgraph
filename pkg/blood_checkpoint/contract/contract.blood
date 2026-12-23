@@ -344,6 +344,22 @@ pub fn check_store() needs { blood_checkpoint.Store, std.test.Asserts } fails { 
     blood_checkpoint.Store.delete(one, "never", .Any, "x")?
     assert value_of("never")? == "1"
 
+    // The typed way.
+    let _ = blood_checkpoint.Store.write<Vec<str>>(one, "list", ["a"], .Missing, "f")?
+    for id in ["g", "h", "g"] {
+        blood_checkpoint.Store.update<Vec<str>>(one, "list", [], id) { l =>
+            let longer = l.clone()
+            longer.push(id.clone())
+            longer
+        }?
+    }
+    let .Some(list) = blood_checkpoint.Store.get(one, "list")? else { fail blood_checkpoint.Error.Unavailable }
+    assert list.read<Vec<str>>()? == ["a", "g", "h"]
+    blood_checkpoint.Store.update<u64>(one, "count", 5, "i") { n => n + 1 }?
+    assert value_of("count")? == "6"
+    let foreign = try { blood_checkpoint.Store.update<u64>(one, "list", 0, "j") { n => n }? }
+    assert foreign is .Err(.Incompatible)
+
     // The last 16 writes are known.
     for n in 0u64..15 { let _ = blood_checkpoint.Store.put(one, "tea", "$n", .Any, "n$n")? }
     assert blood_checkpoint.Store.put(one, "tea", "0", .Any, "e")? == third && value_of("tea")? == "14"
@@ -382,7 +398,9 @@ pub fn check_store_race() needs { blood_checkpoint.Store, std.tasks.Tasks, std.t
 }
 
 priv fn count_up(writer: u64) needs { blood_checkpoint.Store } fails { blood_checkpoint.Error } {
-    for n in 0u64..5 { while !count_one(writer, n)? {} }
+    for n in 0u64..5 {
+        if writer < 2 { while !count_one(writer, n)? {} } else { blood_checkpoint.Store.update<u64>(["race"], "n", 0, "$writer $n") { count => count + 1 }? }
+    }
 }
 
 /// False when another writer was faster.

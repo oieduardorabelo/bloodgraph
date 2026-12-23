@@ -43,6 +43,22 @@ pub shareable service Store {
     fn spaces(below: Vec<str>) -> Vec<Vec<str>> fails { Error };
 }
 
+/// `put` for your own type. `Item.read` gives it back.
+pub fn Store.write<T: std.Json>(space: Vec<str>, name: str, value: T, expected: Expect, write_id: str) -> Revision needs { Store } fails { Error } { Store.put(space, name, std.json.encode(value), expected, write_id)? }
+
+/// Reads an item, changes it and writes it once for each `write_id`, also after a crash. `first` stands for an item that does not
+/// exist. When another writer was faster, `change` runs again with the new value, so it must have no other effect.
+pub fn Store.update<T: std.Json + std.Clone>(space: Vec<str>, name: str, first: T, write_id: str, change: |T| -> T from { change }) needs { Store } fails { Error } {
+    while true {
+        let (value, expected) = if Store.get(space, name)? is .Some(i) { (i.read<T>()?, Expect.At(i.revision)) } else { (first.clone(), Expect.Missing) }
+        let _ = Store.write<T>(space, name, change(value), expected, write_id) catch {
+            Error.Conflict => continue,
+            _ => ?
+        }
+        return
+    }
+}
+
 @derive(Eq, std.Json)
 priv struct Write { id: str, revision: Revision }
 

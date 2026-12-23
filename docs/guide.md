@@ -110,14 +110,16 @@ The state belongs to one thread. `Store` holds what many threads share, for exam
 serves it from the same file as the saves, and `Store.Memory` is for tests.
 
 ```blood
-let _ = Store.put(["users", user], "language", std.json.encode("pt"), .Any, ticket.key)?
+let _ = Store.write<str>(["users", user], "language", "pt", .Any, ticket.key)?
 if Store.get(["users", user], "language")? is .Some(item) { greet(item.read<str>()?) }
+Store.update<u64>(["users", user], "visits", 0, ticket.key) { n => n + 1 }?
 for item in Store.search(.{ space: ["users"], like: r#"{"kind":"food"}"#, limit: 20 })? { .. }
 ```
 
 - **Once after a crash:** a step that repeats sends the same `ticket.key`, and the first write stays. When one step changes the same item
   twice, add a suffix to the key.
-- **Two writers:** pass `.At(item.revision)`, and read again on `Conflict`.
+- **Two writers:** `update` reads again when another one was faster. By hand, pass `.At(item.revision)` and read again on `Conflict`.
+- **Only the last 16 keys of an item are known.** When a very old step can come back, write one item for each step and add them up.
 - A space is a path. Take the user from your own login and never from the text of a model.
 - There is no search by meaning, and no item expires.
 
