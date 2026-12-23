@@ -102,7 +102,7 @@ Only [examples/agent](../examples/agent/) exists, with a fake model.
 ## Tests and trust
 
 - [x] Handlers are plain functions, and all services have fake layers for tests
-- [x] Kill test, racing processes, simulated power loss, random workflows against a model
+- [x] Kill test and racing processes on a real program with questions, child graphs and failures, simulated power loss, random workflows against a model
 - [ ] **S** CI on GitHub, also on Linux. Today all checks run on one Mac.
 - [ ] **M** One real app on BloodGraph
 

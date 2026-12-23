@@ -2,11 +2,12 @@ namespace crash_test
 
 priv const REVISIONS: u64 = 1 + ROUNDS * 3
 /// After this many kills the program may finish, so a slow machine cannot loop forever.
-priv const KILLS: u64 = 30
+priv const KILLS: u64 = 80
 priv const MIN_KILLS: u64 = 5
 
 priv fn expected() -> Report {
-    let sum = Sum { round: ROUNDS }
+    // Each round adds its digit twice to the ledger, and each approval is 1, 11 or 21.
+    let sum = Sum { round: ROUNDS, ledger: 112233, approved: 33 }
     for _ in 0..ROUNDS {
         for i in 1..=WORKERS {
             sum.total += i * 11
@@ -16,7 +17,8 @@ priv fn expected() -> Report {
     Report { sum, revisions: REVISIONS }
 }
 
-priv fn delay_ns(run: u64, attempt: u64) -> u64 { (30 + (run * 53 + attempt * 97) % 151) * 1_000_000 }
+/// Grows a little with each kill, so that a slow machine also gets to the last round.
+priv fn delay_ns(run: u64, attempt: u64) -> u64 { (30 + attempt * 3 + (run * 53 + attempt * 97) % 151) * 1_000_000 }
 
 priv enum End { Killed, Lost, Done(str) }
 
@@ -48,8 +50,9 @@ priv fn undisturbed(program: str, saver: str, folder: str) -> Vec<str> needs { s
     keys
 }
 
-/// Kills one durable run at random moments until it finishes. Returns the kills and the repeated effects.
-priv fn survive(program: str, saver: str, folder: str, run: u64, keys: Vec<str>) -> (u64, u64) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Broken } {
+/// Kills one durable run at random moments until it finishes. Returns the kills, the repeated effects and how
+/// many effects came before the last start.
+priv fn survive(program: str, saver: str, folder: str, run: u64, keys: Vec<str>) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Broken } {
     let wanted = "${std.json.encode(expected())}\n"
     let kills: u64 = 0
     let before: u64 = 0
@@ -68,8 +71,16 @@ priv fn survive(program: str, saver: str, folder: str, run: u64, keys: Vec<str>)
     if kills < MIN_KILLS { fail Broken { reason: "only $kills kills" } }
     let effects = effects_in(folder)?
     if effects.len() - before >= keys.len() { fail Broken { reason: "the last attempt started over" } }
+    // Nobody else works on this run, so each failed try counts once and keeps its reason.
+    let notes = lines_of("$folder/notes")?
+    if notes.len() < ROUNDS { fail Broken { reason: "a failure note is missing" } }
+    for note in notes { if note != "1 $TRIAL" { fail Broken { reason: "wrong failure note: $note" } } }
     check_end(program, saver, folder, keys)?
-    (kills, effects.len() - keys.len())
+    let early = [effects[i].clone() for i in 0..before]
+    early.sort()
+    early.dedup()
+    if early.len() * 2 < keys.len() { fail Broken { reason: "the kills reached only ${early.len()} effects" } }
+    (kills, effects.len() - keys.len(), early.len())
 }
 
 priv fn finished(end: End) -> bool { end is .Done(out) && out == "${std.json.encode(expected())}\n" }
@@ -95,8 +106,8 @@ priv fn report(program: str, saver: str, root: str, run: u64, keys: Vec<str>) ->
     let folder = "$root/$saver-$run"
     try {
         std.sys.Fs.make_dir_all(folder)?
-        let (kills, repeated) = survive(program, saver, folder, run, keys)?
-        Result<str, str>.Ok("$saver run $run: ok after $kills kills, $repeated repeated effects with known keys")
+        let (kills, repeated, early) = survive(program, saver, folder, run, keys)?
+        Result<str, str>.Ok("$saver run $run: ok after $kills kills, spread over ${early} of ${keys.len()} effects, $repeated repeated with known keys")
     } catch {
         Broken { reason } => .Err("$saver run $run: $reason"),
         std.sys.IoError { kind, .. } => .Err("$saver run $run: $kind"),

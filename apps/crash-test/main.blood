@@ -7,7 +7,7 @@ priv const WORKERS: u64 = 6
 
 @derive(Copy, Eq) priv enum Stage { Plan, Work, Merge }
 
-@derive(Eq, std.Json) priv struct Sum { round: u64 = 0, total: u64 = 0, order: Vec<u64> = [] }
+@derive(Eq, std.Json) priv struct Sum { round: u64 = 0, total: u64 = 0, order: Vec<u64> = [], ledger: u64 = 0, approved: u64 = 0 }
 
 @derive(std.Json) priv struct Report { sum: Sum, revisions: u64 }
 
@@ -17,8 +17,13 @@ priv const WORKERS: u64 = 6
 
 priv struct Broken { reason: str }
 
-/// `Lost`: another process saved this step first.
-priv enum Setback { Lost, Fault(str) }
+/// Each process gives its own answer, so equal content cannot hide that two of them answered.
+@derive(Eq, std.Json) priv struct Approval { by: str, amount: u64 }
+
+/// `Lost`: another process saved this step first. `Trial`: the first try of a worker fails on purpose.
+priv enum Setback { Lost, Trial, Fault(str) }
+
+priv const TRIAL: str = "the first try"
 
 priv const LOST: u8 = 3
 
@@ -89,15 +94,87 @@ priv layer Signed(folder: str, process: str): blood_checkpoint.Checkpointer need
 
 priv fn work(w: blood_runner.Workflow<Stage>, c: blood_runner.Workflow<Part>, t: blood_runner.Ticket<Stage>, folder: str) -> blood_runner.Done<u64> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError } {
     let r = c.enter<Stage, Part, Piece>(t, "piece", Piece { index: t.index }) { p => p.state.index == t.index }?
-    let _ = c.run<Part, Piece, std.sys.IoError>(mut r) { p, s =>
-        effect(folder, p.key)?
-        (Piece { value: s.value * 10 + s.index + 1, ..s }, .Next(.Plain))
-    }?
+    let _ = c.run<Part, Piece, std.sys.IoError>(mut r) { p, s => add_digit(folder, p, s)? }?
     w.record(t, [blood_graph.Write { field: "piece", value: r.state().value }])
 }
 
+/// The first worker of each round fails until its failure is saved. So the note must survive every kill.
+priv fn is_first_try(w: blood_runner.Workflow<Stage>, t: blood_runner.Ticket<Stage>, folder: str) -> bool needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, std.sys.Fs } fails { blood_checkpoint.Error, blood_runner.Error, Setback } {
+    let key = blood_checkpoint.Key { thread: "crash" }
+    let now = w.look<Stage, Sum>(key) { _ => true }?
+    for task in now.tasks<Sum>(key)? {
+        if task.name != t.task { continue }
+        match task.state {
+            .Open => return true,
+            .Failed { reason, count, .. } => {
+                append("$folder/notes", "$count ${reason ?? "-"}") catch { std.sys.IoError { .. } => fail Setback.Fault("note log") }
+                return false
+            }
+            .Saved | .Waiting(_) => return false,
+        }
+    }
+    // The run moved on.
+    fail Setback.Lost
+}
+
+/// One question and one visit of a child that remembers. A lost or repeated visit changes the number.
+priv fn close_round(w: blood_runner.Workflow<Stage>, c: blood_runner.Workflow<Part>, t: blood_runner.Ticket<Stage>, s: Sum, folder: str) -> Result<Sum, blood_runner.Pause> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError } {
+    let approval = match w.ask<Stage, u64, Approval>(t, "approve", s.round)? {
+        .Open(pause) => return .Err(pause.clone()),
+        .Answered(a) => a,
+    }
+    let r = c.enter_again<Stage, Part, Piece>(t, "ledger", Piece { index: 0 }, { mut p => p.index = s.round }) { p => p.state.index < ROUNDS }?
+    let _ = c.run<Part, Piece, std.sys.IoError>(mut r) { p, piece => add_digit(folder, p, piece)? }?
+    effect(folder, t.key)?
+    .Ok(Sum { round: s.round + 1, ledger: r.state().value, approved: s.approved + approval.amount, ..s.clone() })
+}
+
+priv fn add_digit(folder: str, t: blood_runner.Ticket<Part>, s: Piece) -> (Piece, blood_runner.Reply) needs { std.sys.Fs } fails { std.sys.IoError } {
+    effect(folder, t.key)?
+    (Piece { value: s.value * 10 + s.index + 1, ..s }, .Next(.Plain))
+}
+
+priv fn step(w: blood_runner.Workflow<Stage>, c: blood_runner.Workflow<Part>, t: blood_runner.Ticket<Stage>, s: Sum, folder: str) -> (Sum, blood_runner.Reply) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs } fails { Setback } {
+    try {
+        if t.tag != .Merge {
+            effect(folder, t.key)?
+            return (s.clone(), .Next(.Spawn { branch: "", count: WORKERS }))
+        }
+        match close_round(w, c, t, s, folder)? {
+            .Ok(next) => (next.clone(), .Next(.Branch(if next.round < ROUNDS { "again" } else { "done" }))),
+            .Err(pause) => (s.clone(), .Wait([pause.clone()])),
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Setback.Fault("effect log"),
+        blood_checkpoint.Error.Conflict => fail Setback.Lost,
+        _ => fail Setback.Fault("the merge step"),
+    }
+}
+
+/// Another process may have answered first.
+priv fn approve(w: blood_runner.Workflow<Stage>, process: str) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error, blood_runner.Error } {
+    for q in blood_runner.open_questions(blood_checkpoint.Key { thread: "crash" })? {
+        try {
+            let round = w.question<Stage, u64, Approval>(q)?
+            w.reply<Stage, u64, Approval>(q, Approval { by: process.clone(), amount: round * 10 + 1 })?
+        } catch {
+            blood_runner.Error.WrongPause => continue,
+            _ => ?
+        }
+    }
+}
+
 priv fn attempt(w: blood_runner.Workflow<Stage>, c: blood_runner.Workflow<Part>, t: blood_runner.Ticket<Stage>, folder: str) -> Result<blood_runner.Done<u64>, Setback> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs } {
-    let done = try { work(w, c, t, folder)? } catch {
+    let done = try {
+        if t.index == 0 && is_first_try(w, t, folder)? {
+            t.explain(TRIAL)
+            fail Setback.Trial
+        }
+        work(w, c, t, folder)?
+    } catch {
+        Setback.Lost => return .Err(.Lost),
+        Setback.Trial => return .Err(.Trial),
+        Setback.Fault(reason) => return .Err(.Fault(reason.clone())),
         std.sys.IoError { .. } => return .Err(.Fault("effect log")),
         blood_checkpoint.Error.Corrupt => return .Err(.Fault("corrupt save")),
         blood_checkpoint.Error.Conflict => return .Err(.Lost),
@@ -122,21 +199,26 @@ priv fn open(w: blood_runner.Workflow<Stage>, id: str) -> blood_runner.Run<Sum> 
 }
 
 /// `hang`: sleep forever at the end of this round, before the save.
-priv fn finish(folder: str, id: str, hang: Option<u64>) -> Report needs { std.sys.Clock, blood_checkpoint.Checkpointer, blood_checkpoint.History, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs, std.tasks.Tasks } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, Broken } {
+priv fn finish(folder: str, id: str, hang: Option<u64>) -> Report needs { std.sys.Clock, blood_checkpoint.Checkpointer, blood_checkpoint.History, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs, std.tasks.Tasks } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Broken } {
     let w = parent()?
     let c = child()?
     let r = open(w, id)?
     while true {
-        let status = w.run<Stage, Sum, std.sys.IoError>(mut r) { t, s =>
-            effect(folder, t.key)?
-            if t.tag == .Merge && hang == Option.Some(s.round) { while true { std.sys.Clock.sleep(std.time.seconds(60)) } }
-            match t.tag {
-                .Plan => (s.clone(), .Next(.Spawn { branch: "", count: WORKERS })),
-                .Work => (s.clone(), .Next(.Plain)),
-                .Merge => (Sum { round: s.round + 1, ..s.clone() }, .Next(.Branch(if s.round + 1 < ROUNDS { "again" } else { "done" }))),
-            }
-        }?
+        let status = w.run<Stage, Sum, Setback>(mut r) { t, s =>
+            let (next, reply) = step(w, c, t, s, folder)?
+            if next.round > s.round && hang == Option.Some(s.round) { while true { std.sys.Clock.sleep(std.time.seconds(60)) } }
+            (next, reply)
+        } catch {
+            Setback.Lost => fail blood_checkpoint.Error.Conflict,
+            Setback.Trial => fail Broken { reason: "a trial outside of a worker" },
+            Setback.Fault(reason) => fail Broken { reason: reason.clone() },
+            _ => ?
+        }
         if status == .Finished { break }
+        if status is .Waiting(_) {
+            approve(w, id)?
+            continue
+        }
         let b = w.open<Stage, Sum, u64>(r)?
         while true {
             let tickets = b.next(4)?
@@ -144,7 +226,7 @@ priv fn finish(folder: str, id: str, hang: Option<u64>) -> Report needs { std.sy
             // A kill can come before `settle`, so each fault also goes to a log.
             let setbacks = b.settle(std.tasks.par_map(tickets) { t => logged(attempt(w, c, t, folder), folder) })?
             for setback in setbacks { if setback is .Fault(reason) { fail Broken { reason: reason.clone() } } }
-            if setbacks.len() > 0 { fail blood_checkpoint.Error.Conflict }
+            for setback in setbacks { if setback is .Lost { fail blood_checkpoint.Error.Conflict } }
         }
         w.join(mut r, b) { s, write =>
             let next = s.clone()
