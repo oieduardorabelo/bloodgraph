@@ -68,7 +68,7 @@ December 2026.
 - [x] The parent routes by the result of its child
 - [x] A child without saves, with `run_ephemeral`
 - [x] Use a graph directly as a node *(recipe)*
-- [ ] **M** A child that remembers its earlier calls in the same thread
+- [x] A child that remembers its earlier calls in the same thread
 
 ## Streaming and events
 
@@ -109,8 +109,7 @@ Only [examples/agent](../examples/agent/) exists, with a fake model.
 
 ## Order
 
-1. **Core:** saved errors, a child that remembers, longer and mixed parallel
-   branches.
+1. **Core:** saved errors, longer and mixed parallel branches.
 2. **Node policies and tracing:** retry, timeouts, recovery, the OpenTelemetry layer.
 3. **`Store` and `Cache`**, with memory and SQLite.
 4. **Agents:** messages, one model provider, tools, the agent loop. Then the real app.

@@ -64,7 +64,21 @@ workers or visits never meet.
 A parent that waits for a child saves nothing. A new parent revision would give the child a new key, and the parent could not
 find it again.
 
-`Snapshot.tasks` finds children by these keys. The state type of a child is unknown there, so it reads only the open pause of
+The key of a child from `enter_again` has only its name after the key of the parent, so all steps find the same one. The danger is
+a crash after the turn of the child and before the save of the parent. So the first save of each turn holds the input and the
+**caller**: task and parent revision. One key is enough for the whole life of the parent.
+
+| Last caller | Result |
+|---|---|
+| This task of this step | Continues that turn, or finds its result |
+| An older step, turn finished | New turn |
+| An older step, turn open | `NotFinished` |
+| Another task of this step | `Shared` |
+| A newer step | `Conflict`, because this process is late |
+
+A fork has another key, so its children start with an empty memory.
+
+`Snapshot.tasks` finds children by their keys and callers. The state type of a child is unknown there, so it reads only the open pause of
 its save.
 
 ## Questions

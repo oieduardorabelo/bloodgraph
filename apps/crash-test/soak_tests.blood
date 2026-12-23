@@ -20,7 +20,7 @@ namespace crash_test
 
 @derive(Copy, Eq) priv enum KidPart { Begin, End }
 
-@derive(Copy, Eq, std.Json) priv struct KidTale { asks: bool, answered: bool = false, value: u64 = 0 }
+@derive(Copy, Eq, std.Json) priv struct KidTale { asks: bool, answered: bool = false, value: u64 = 0, before: u64 = 0 }
 
 @derive(Copy, Eq) priv struct Boom {}
 
@@ -185,9 +185,17 @@ priv fn work_on(key: str, what: str, risk: u64) needs { World, Dice } fails { Bo
 
 @derive(Eq) priv enum KidEnd { Value(u64), Asks(blood_runner.Pause) }
 
+/// Some children keep their value from visit to visit.
+priv fn remembers(spot: Spot) -> bool { spot.role == .Main && spot.seg % 2 == 1 }
+
 priv fn raise_kid(kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Spot>, asks: bool, what: str, answers: Vec<blood_runner.Pause>, risk: u64) -> KidEnd needs { blood_checkpoint.Checkpointer, blood_runner.Observer, World, Dice } fails { Boom } {
     try {
-        let r = kid.enter<Spot, KidPart, KidTale>(t, "kid", KidTale { asks }) { p => p.state.asks == asks }?
+        let r = if remembers(t.tag) {
+            kid.enter_again<Spot, KidPart, KidTale>(t, "m${t.tag.seg}", KidTale { asks }, { mut k =>
+                k.before = k.value
+                k.answered = false
+            }) { p => p.state.asks == asks }?
+        } else { kid.enter<Spot, KidPart, KidTale>(t, "kid", KidTale { asks }) { p => p.state.asks == asks }? }
         if r.pause() is .Some(p) && answers.contains(p) { r.answer(p) { mut k => k.answered = true }? }
         let status = kid.run<KidPart, KidTale, Boom>(mut r) { k, s =>
             if k.tag == .End && s.asks && !s.answered { return (s, .Pause("kid")) }
@@ -195,7 +203,7 @@ priv fn raise_kid(kid: blood_runner.Workflow<KidPart>, t: blood_runner.Ticket<Sp
             (KidTale { value: s.value + 1, ..s }, .Next(.Plain))
         }?
         if status is .Paused(p) { return .Asks(p.clone()) }
-        .Value(r.state().value)
+        .Value(r.state().value - r.state().before)
     } catch { _ => fail Boom {} }
 }
 
@@ -421,12 +429,13 @@ priv fn live(plan: Vec<Seg>, risk: u64) -> Tale needs { blood_checkpoint.Checkpo
     fail Boom {}
 }
 
-@derive(Eq) priv struct Life { end: Tale, work: Vec<str>, revisions: u64 }
+@derive(Eq) priv struct Life { end: Tale, work: Vec<str>, revisions: u64, memory: u64 }
 
 priv fn predict(plan: Vec<Seg>) -> Life {
     let s = Tale { loops: [0u64 for _ in plan] }
     let work = Vec<str>.new()
     let revisions: u64 = 1
+    let memory: u64 = 0
     for turn in 1..=2u64 {
         if turn == 2 {
             s.turn = 2
@@ -454,6 +463,7 @@ priv fn predict(plan: Vec<Seg>) -> Life {
                 .Kid(_) => {
                     for part in ["begin", "end"] { work.push("$what kid $part") }
                     s.log.push(2)
+                    if remembers(Spot { seg: i, role: .Main }) { memory += 2 }
                 }
             }
             work.push(what)
@@ -483,7 +493,17 @@ priv fn predict(plan: Vec<Seg>) -> Life {
         }
     }
     work.sort()
-    Life { end: s, work, revisions }
+    Life { end: s, work, revisions, memory }
+}
+
+/// What all children that remember have together.
+priv fn remembered(name: str) -> u64 needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error } {
+    let sum: u64 = 0
+    for key in blood_checkpoint.Checkpointer.keys(name)? {
+        if key.scope.len() != 2 || key.scope[0] != "memory@" { continue }
+        if blood_checkpoint.Checkpointer.latest(key)? is .Some(r) { sum += r.payload.field<KidTale>("state")?.value }
+    }
+    sum
 }
 
 priv fn whole_life(plan: Vec<Seg>, risk: u64) -> Life needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_checkpoint.History, Dice, std.test.Asserts } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Boom } {
@@ -492,6 +512,7 @@ priv fn whole_life(plan: Vec<Seg>, risk: u64) -> Life needs { blood_checkpoint.C
         let history = blood_checkpoint.History.list(soak_key("soak"), .None, 100000)?
         assert !World.mixed()
         let work = World.done()
+        let memory = remembered("soak")?
         let w = soak_flow(plan, Dice.below(2) == 0)?
         let from = blood_runner.Origin { key: soak_key("soak"), revision: history[Dice.below(history.len())] }
         let f = w.fork<Spot, Tale>(from, soak_key("fork"), "f", { mut _ => () }, { p => sound(p) })?
@@ -511,7 +532,7 @@ priv fn whole_life(plan: Vec<Seg>, risk: u64) -> Life needs { blood_checkpoint.C
             blood_checkpoint.delete_thread(name)?
             assert blood_checkpoint.Checkpointer.keys(name)?.len() == 0
         }
-        Life { end, work, revisions: history.len() }
+        Life { end, work, revisions: history.len(), memory }
     }
 }
 
@@ -522,6 +543,7 @@ priv fn compare(seed: u64) needs { blood_checkpoint.Checkpointer, blood_checkpoi
     assert life.end == expected.end
     assert life.work == expected.work
     assert life.revisions == expected.revisions
+    assert life.memory == expected.memory
 }
 
 test "random workflows survive a storm in memory" (seed: u64) {

@@ -112,8 +112,12 @@ a worker. Then run the parent again with a handler that answers the child. For a
 - A handler can run many times before its child is done, so do no other effects in it.
 - Give each child of one step its own name. A second `enter` with the same name returns the first child and ignores the new
   state, because after a restart that is how the parent finds it.
+- **A child that remembers:** `enter` starts a new child for each step. `child.enter_again(ticket, name, first, update, consistent)`
+  keeps one child per name for the whole life of the parent run, so it knows its earlier visits. Each step that enters it is a
+  new turn, and `update` adds the input. After a crash the step continues the same turn, so nothing is added twice. Tasks of one
+  parallel step need a name each, or you get `Shared`. See [memory_tests.blood](../pkg/blood_runner/memory_tests.blood).
 - To use a whole graph as one node, see `as_node` in [child_tests.blood](../pkg/blood_runner/child_tests.blood).
-- Children stay on disk when their step is over. `prune_children` deletes those. Stop all processes of the thread first.
+- Children stay on disk when their step is over. `prune_children` deletes those, but not a child that remembers. Stop all processes of the thread first.
 
 ## Long-lived runs
 

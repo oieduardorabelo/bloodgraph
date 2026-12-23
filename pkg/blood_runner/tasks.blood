@@ -70,6 +70,22 @@ priv fn questions(keys: Vec<blood_checkpoint.Key>, parent: blood_checkpoint.Key,
         let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { continue }
         for q in asked_by(keys, key, record)? { found.push(q.clone()) }
     }
+    for (caller, key, record) in remembering(keys, parent)? {
+        if caller != (Caller { task: task.clone(), revision }) { continue }
+        for q in asked_by(keys, key, record)? { found.push(q.clone()) }
+    }
+    found
+}
+
+/// The children from `enter_again` right below `parent`, each with the step that it works for.
+priv fn remembering(keys: Vec<blood_checkpoint.Key>, parent: blood_checkpoint.Key) -> Vec<(Caller, blood_checkpoint.Key, blood_checkpoint.Record)> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error } {
+    let found = Vec<(Caller, blood_checkpoint.Key, blood_checkpoint.Record)>.new()
+    for key in keys {
+        if key.scope.len() != parent.scope.len() + 2 || !starts_with(key.scope, parent.scope) || key.scope[parent.scope.len()] != MEMORY { continue }
+        let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { continue }
+        let .Some(caller) = record.payload.field<Option<Caller>>("caller")? else { fail blood_checkpoint.Error.Corrupt }
+        found.push((caller, key.clone(), record))
+    }
     found
 }
 
@@ -78,7 +94,7 @@ priv fn asked_by(keys: Vec<blood_checkpoint.Key>, key: blood_checkpoint.Key, rec
     if record.payload.field<Option<Pause>>("pause")? is .Some(pause) { return [Question { key: key.clone(), pause: pause.clone() }] }
     let found = Vec<Question>.new()
     let done = saved_tasks(key, record.revision)?
-    for task in tasks_below(keys, key, record.revision) {
+    for task in tasks_below(keys, key, record.revision)? {
         if done.contains(task) { continue }
         for q in questions(keys, key, record.revision, task)? { found.push(q.clone()) }
     }
@@ -86,12 +102,15 @@ priv fn asked_by(keys: Vec<blood_checkpoint.Key>, key: blood_checkpoint.Key, rec
 }
 
 /// Tasks of `key` at this revision that entered a child.
-priv fn tasks_below(keys: Vec<blood_checkpoint.Key>, key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Vec<str> {
+priv fn tasks_below(keys: Vec<blood_checkpoint.Key>, key: blood_checkpoint.Key, revision: blood_checkpoint.Revision) -> Vec<str> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error } {
     let tasks = Vec<str>.new()
     for k in keys {
         if k.scope.len() != key.scope.len() + 2 || !starts_with(k.scope, key.scope) { continue }
         let task = std.text.strip_suffix(k.scope[key.scope.len()], visit_path("", revision)) catch { NotFound => continue }
         if !tasks.contains(task) { tasks.push(task) }
+    }
+    for (caller, _, _) in remembering(keys, key)? {
+        if caller.revision == revision && !tasks.contains(caller.task) { tasks.push(caller.task.clone()) }
     }
     tasks
 }

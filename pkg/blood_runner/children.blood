@@ -1,5 +1,52 @@
 namespace blood_runner
 
+/// Not the form of a `visit_path`, so it can never be one.
+priv const MEMORY: str = "memory@"
+
+priv fn memory_key(parent: blood_checkpoint.Key, name: str) -> blood_checkpoint.Key {
+    let key = parent.clone()
+    key.scope.push(MEMORY.clone())
+    key.scope.push(name.clone())
+    key
+}
+
+/// Like `enter`, but the child remembers its earlier visits: one child per `name` for the whole life of the parent run.
+/// Each step that enters it starts a new turn, and a repeat of the same step continues that turn or finds its result.
+/// `first` is the state before the first visit. `update` adds the input of each turn, also of the first one.
+///
+/// - `NotFinished`: an earlier step left its turn open. Finish it with `resume` under the key of the child.
+/// - `Shared`: another task of this step has the child. Give each task its own name.
+/// - `Conflict`: a later step already entered it, so this process is late.
+///
+/// A fork of the parent starts with an empty memory.
+pub fn Workflow.enter_again<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t: Ticket<P>, name: str, move first: S, update: |mut S| -> () from {}, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+    let .Some(p) = t.parent.clone() else { fail Error.WrongMode }
+    let key = memory_key(p.key, name)
+    let caller = Caller { task: t.task.clone(), revision: p.revision }
+    let parts: Vec<str> = [t.step.clone(), t.task.clone(), name.clone()]
+    let r = if blood_checkpoint.Checkpointer.latest(key)? is .Some(head) {
+        parts.push("${head.revision.number}")
+        let r = child.resume<T, S>(key, child_id(parts), consistent)?
+        // Every save of such a child has its caller.
+        let .Some(last) = r.confirmed.progress.caller.clone() else { fail blood_checkpoint.Error.Incompatible }
+        if last == caller { return r }
+        if last.revision.number > caller.revision.number { fail blood_checkpoint.Error.Conflict }
+        if last.revision == caller.revision { fail Error.Shared }
+        child.again(mut r) { mut _ => () }?
+        r
+    } else { child.start(key, child_id(parts), first) }
+    begin_turn(mut r, caller, update)?
+    r
+}
+
+/// Input and caller are in the first save of the turn, so a repeat cannot add the input twice.
+priv fn begin_turn<S: std.Clone>(mut r: Run<S>, caller: Caller, update: |mut S| -> () from {}) fails { Error } {
+    let .Some(turn) = r.pending.clone() else { fail Error.Unsettled }
+    update(mut turn.progress.state)
+    turn.progress.caller = .Some(caller.clone())
+    r.pending = .Some(turn)
+}
+
 /// Delete the child graphs of steps that are over. No later step can enter them again. Children of the current step stay.
 /// Returns how many it deleted. Stop all processes of the thread first: one that still works on an old step would start
 /// its child again and repeat the effects under new keys. Repeat it after a failure.
@@ -25,8 +72,11 @@ priv fn is_over(heads: Map<blood_checkpoint.Key, u64>, top: blood_checkpoint.Key
     let parent = top.clone()
     let at = top.scope.len()
     while at + 2 <= child.scope.len() {
-        let .Some(revision) = visited_at(child.scope[at]) else { return false }
-        if (heads.get_cloned(parent) ?? std.u64.MAX) > revision { return true }
+        // A child that remembers stays, but the children of its old steps do not.
+        if child.scope[at] != MEMORY {
+            let .Some(revision) = visited_at(child.scope[at]) else { return false }
+            if (heads.get_cloned(parent) ?? std.u64.MAX) > revision { return true }
+        }
         parent.scope.push(child.scope[at].clone())
         parent.scope.push(child.scope[at + 1].clone())
         at += 2

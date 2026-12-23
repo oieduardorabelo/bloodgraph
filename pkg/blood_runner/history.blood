@@ -14,6 +14,7 @@ pub fn Workflow.fork<T, S: std.Json + std.Clone>(w: Workflow<T>, from: Origin, k
     let next = w.recall<T, S>(from.key, from.revision) { _ => true }?.progress
     update(mut next.state)
     next.origin = .Some(from.clone())
+    next.caller = .None
     if next.pause.clone() is .Some(old) {
         let parts: Vec<str> = [key.thread.clone()]
         for s in key.scope { parts.push(s.clone()) }

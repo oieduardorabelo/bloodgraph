@@ -81,6 +81,8 @@ make -j3 verify                                           # before a commit, abo
 - `bsqlite.Database.query` refuses a `PRAGMA`. Use `returning`.
 - A function cannot provide a `priv layer` of another file. The compiler only says `unsupported construct: provide`. Make it
   `pub`. Tests can use it.
+- A value made from a read-only generic parameter counts as borrowed, also after `.clone()`. If you must change it, take the
+  parameter with `move`.
 - `std.sys.Process.run_status` reports a timeout as `IoError` with kind `TimedOut`.
 
 ## Limits

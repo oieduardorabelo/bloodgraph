@@ -1,6 +1,7 @@
 namespace blood_checkpoint
 
-/// `scope` is the path of nested graph names. `blood_runner` adds elements like `node/0@7`, so do not use that form.
+/// `scope` is the path of nested graph names. `blood_runner` adds elements like `node/0@7` and `memory@`, so do not use
+/// an `@`.
 @derive(Eq, Hash, std.Json)
 pub struct Key {
     pub thread: str,

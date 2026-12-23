@@ -1,6 +1,6 @@
 # Proposal: the core step
 
-Steps 1 and 2 are built, the rest is not. This covers the core items of the [roadmap](roadmap.md). When it is done, the rules move to [design.md](design.md) and
+Steps 1 to 3 are built, the rest is not. This covers the core items of the [roadmap](roadmap.md). When it is done, the rules move to [design.md](design.md) and
 this file goes away.
 
 ## The rule behind all of it
@@ -54,18 +54,18 @@ With `recall` this also covers "go on from an old state, but skip a step".
 
 ## 4. A child that remembers
 
-`child.enter_again(ticket, name, first, update)` uses one key per name for the whole thread, and not one per visit. The first visit
-starts the child with `first`. Each later one is a new turn with `update`.
+`child.enter_again(ticket, name, first, update, consistent)` uses one key per name for the whole life of the parent run, and not one per visit. `first`
+is the state before the first visit. Each visit is a new turn with `update`.
 
 The danger is a crash after the turn of the child and before the save of the parent. The parent runs again and must not start the
-turn twice. So the child saves its **caller**: node and revision of the parent.
+turn twice. So the child saves its **caller**: task and revision of the parent.
 
 | The child was last called by | Result |
 |---|---|
 | This same step | Continue that turn, or take its result |
 | An older step, and it is finished | New turn |
 | An older step, and it is not finished | `NotFinished` |
-| Another task of the same parallel step | Refused. Give each task its own name. |
+| Another task of the same parallel step | `Shared`. Give each task its own name. |
 | A newer step | `Conflict`: this process is late |
 
 A fork gets a new thread, so its children start empty.

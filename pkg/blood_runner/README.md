@@ -10,6 +10,7 @@ Runs the handlers of a [`blood_graph`](../blood_graph/) and saves every step wit
 | Parallel tasks | `Workflow.open`, `Batch.next`, `Workflow.record`, `Batch.settle`, `Workflow.join` |
 | Stop before a step, continue later | reply `.Stop` |
 | Child graph | `Workflow.enter`. When it asks, reply `.Wait(pauses)` or return `Ticket.wait`. |
+| Child graph that remembers earlier visits | `Workflow.enter_again` |
 | Next turn of a finished run | `Workflow.again` |
 | See where a run is, without running it | `Workflow.look` |
 | See which tasks are saved and which wait for an answer | `Snapshot.tasks` |

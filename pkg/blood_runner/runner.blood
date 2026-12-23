@@ -34,8 +34,9 @@ pub enum Status { Finished, Paused(Pause), Waiting(Vec<Pause>), Tasks, Stopped }
 /// - `WrongBatch`: a result belongs to another run or step, or one task has two results.
 /// - `WrongWorkflow`: another graph or version.
 /// - `NotFinished`: a new turn can only start at END.
+/// - `Shared`: two tasks of one step entered the same remembering child.
 @derive(Copy, Eq)
-pub enum Error { NotPaused, WrongPause, Unsettled, Missing, WrongMode, NotParallel, WrongBatch, WrongWorkflow, NotFinished, NoCapacity }
+pub enum Error { NotPaused, WrongPause, Unsettled, Missing, WrongMode, NotParallel, WrongBatch, WrongWorkflow, NotFinished, Shared, NoCapacity }
 
 /// Saved together or not at all.
 @derive(std.Json)
@@ -45,6 +46,15 @@ pub struct Progress<S> {
     pub pause: Option<Pause>,
     /// The save that `fork` copied. Only `fork` sets it, and new turns and migrations keep it.
     pub origin: Option<Origin>,
+    /// The step that a child from `enter_again` works for. New turns and migrations keep it.
+    pub caller: Option<Caller>,
+}
+
+/// One task of one step of the parent.
+@derive(Eq, std.Json)
+pub struct Caller {
+    pub task: str,
+    pub revision: blood_checkpoint.Revision,
 }
 
 priv enum Mode {
@@ -89,14 +99,14 @@ priv fn shape_of<T>(w: Workflow<T>) -> str { "${w.graph.graph().fingerprint()}/$
 
 priv fn Workflow.first_place<T, S: std.Clone>(w: Workflow<T>, state: S) -> Place<S> {
     let graph = w.graph.graph()
-    Place { progress: Progress { state: state.clone(), position: graph.position(w.limit), pause: .None, origin: .None }, cursor: graph.start(w.limit) }
+    Place { progress: Progress { state: state.clone(), position: graph.position(w.limit), pause: .None, origin: .None, caller: .None }, cursor: graph.start(w.limit) }
 }
 
 /// Progress of a run that took this route from `entry`, for `migrate`. With no outcomes it stands at `entry`, which is
 /// `blood_graph.START` or a node. `.None` when the graph has no such route.
 pub fn Workflow.progress<T, S: std.Clone>(w: Workflow<T>, state: S, entry: str, outcomes: Vec<blood_graph.Outcome>, pause: Option<Pause>) -> Option<Progress<S>> {
     let position = w.graph.graph().retrace(entry, outcomes, w.limit) catch { blood_graph.Error { .. } => return .None }
-    .Some(Progress { state: state.clone(), position, pause: pause.clone(), origin: .None })
+    .Some(Progress { state: state.clone(), position, pause: pause.clone(), origin: .None, caller: .None })
 }
 
 /// `id` must be unique per invocation. Write IDs and batches start with it.
@@ -109,7 +119,7 @@ pub fn Workflow.start<T, S: std.Clone>(w: Workflow<T>, key: blood_checkpoint.Key
 pub fn Workflow.start_at<T, S: std.Clone>(w: Workflow<T>, key: blood_checkpoint.Key, id: str, state: S, node: str) -> Run<S> fails { blood_graph.Error } {
     let graph = w.graph.graph()
     let position = graph.position_at(node, w.limit)?
-    let first = Place { progress: Progress { state: state.clone(), position, pause: .None, origin: .None }, cursor: graph.start_at(node, w.limit)? }
+    let first = Place { progress: Progress { state: state.clone(), position, pause: .None, origin: .None, caller: .None }, cursor: graph.start_at(node, w.limit)? }
     new_run(w, id, .Durable { key: key.clone(), writes: 0, head: .Missing }, first)
 }
 
@@ -137,8 +147,10 @@ pub fn Workflow.resume<T, S: std.Json + std.Clone>(w: Workflow<T>, key: blood_ch
 pub fn Workflow.migrate<T, O: std.Json, S: std.Json + std.Clone>(w: Workflow<T>, key: blood_checkpoint.Key, id: str, from: blood_checkpoint.Codec, convert: |Progress<O>| -> Option<Progress<S>> from {}, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, Error } {
     let (old, head) = load<O>(from, key)?
     let origin = old.origin.clone()
+    let caller = old.caller.clone()
     let .Some(next) = convert(old) else { fail blood_checkpoint.Error.Incompatible }
     next.origin = origin
+    next.caller = caller
     let cursor = check_progress(w, next, consistent)?
     let first = Place { progress: next, cursor }
     let mode = Mode.Durable { key: key.clone(), writes: 0, head }
@@ -169,6 +181,7 @@ pub fn Workflow.again<T, S: std.Clone>(w: Workflow<T>, mut r: Run<S>, update: |m
     if r.confirmed.cursor.ready()? != blood_graph.Ready.End { fail Error.NotFinished }
     let next = w.first_place(r.confirmed.progress.state)
     next.progress.origin = r.confirmed.progress.origin.clone()
+    next.progress.caller = r.confirmed.progress.caller.clone()
     update(mut next.progress.state)
     r.pending = .Some(next)
 }
