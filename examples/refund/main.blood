@@ -61,7 +61,7 @@ priv fn advance(command: str, id: str, cents: u64) needs { blood_checkpoint.Chec
     let status = w.run<Step, Refund, std.sys.IoError>(mut run) { t, s => handle(t, s)? }?
     let line = match status {
         .Paused(p) => "waiting for ${p.name}",
-        .Finished => "finished",
+        .Finished => if run.state().decision == .Denied { "denied" } else { "paid" },
         .Waiting(_) | .Tasks | .Stopped => "not used here",
     }
     std.sys.Stdio.write_out("$line\n")?
@@ -85,15 +85,35 @@ priv fn list() needs { blood_checkpoint.Checkpointer, std.sys.Stdio } fails { bl
     }
 }
 
+/// Deletes refunds that ended more than `days` days ago. A finished refund never runs again. Do not reuse its ID, because
+/// that would be a new refund with a new key.
+priv fn clean(days: u64) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, std.sys.Clock, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError } {
+    let w = workflow()?
+    let now = std.sys.Clock.wall()
+    for t in blood_checkpoint.Checkpointer.threads()? {
+        let age = now.ns - t.saved_at.ns
+        if age < 0 || age.to_u64() / 86_400_000_000_000 < days { continue }
+        let run = w.look<Step, Refund>(blood_checkpoint.Key { thread: t.name.clone() }) { _ => true }?
+        if run.next != .Finished { continue }
+        blood_checkpoint.delete_thread(t.name)?
+        std.sys.Stdio.write_out("deleted ${t.name}\n")?
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.os.Errno } {
     let args = std.os.args()
     try {
         if args.len() == 1 && args[0] == "graph" {
-            std.sys.Stdio.write_out(blood_graph.mermaid(workflow()?.graph.graph()))?
+            std.sys.Stdio.write_out(blood_graph.svg(workflow()?.graph.graph()))?
             return 0
         }
         if args.len() == 1 && args[0] == "list" {
             provide { blood_checkpoint.sqlite.Open("refunds.db", .{}) } { list()? }
+            return 0
+        }
+        if args.len() == 2 && args[0] == "clean" {
+            let days = std.num.parse_u64(args[1])?
+            provide { blood_checkpoint.sqlite.Open("refunds.db", .{}) } { clean(days)? }
             return 0
         }
         let cents = match args.len() {
@@ -106,7 +126,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Rand
         }
         0
     } catch {
-        Usage {} | std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("Usage: refund start ID CENTS | approve ID | deny ID | list | graph"); 2 }
+        Usage {} | std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("Usage: refund start ID CENTS | approve ID | deny ID | list | clean DAYS | graph"); 2 }
         blood_checkpoint.Error.Conflict => { std.sys.Stdio.eprintln("This refund already exists."); 1 }
         blood_runner.Error.Missing => { std.sys.Stdio.eprintln("There is no such refund."); 1 }
         _ => ?

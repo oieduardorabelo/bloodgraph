@@ -4,7 +4,7 @@ Durable graph workflows in Blood. **Goal:** a run killed at any moment continues
 effect has a key that makes a repeat safe.
 
 **Scope:** the graph core, the runner and the file and SQLite savers. Agents, model providers, `Store` and `Cache` come
-later. Do not start them unless the user asks.
+later. Do not start them unless the user asks. `examples/agent` is only an example with a fake model.
 
 ## Route
 
@@ -39,6 +39,7 @@ make -j3 verify                                           # before a commit, abo
 
 - Test and lint targets are paths, `pkg/blood_graph`, not package names.
 - Run one `blood test` at a time. A second one stops the first (`superseded`).
+- After a change of an example graph or of `svg`, run `make graphs`.
 - Build targets are namespaces, `crash_test.main`.
 - A new behavior needs a test. A rule for savers belongs in `contract.blood`, so that all savers must pass it.
 - After a change in the runner or a saver, break the new rule on purpose once and see a test fail. Then restore it.
@@ -75,6 +76,8 @@ make -j3 verify                                           # before a commit, abo
 - A library cannot send a caller's closure to other threads. That is why the app calls `par_map` on a batch.
 - The `id` of `start`, `resume` and `fork` must be new for each process. A reused one can fail with `WriteIdReused`.
 - `bsqlite.Database.query` refuses a `PRAGMA`. Use `returning`.
+- A function cannot provide a `priv layer` of another file. The compiler only says `unsupported construct: provide`. Make it
+  `pub`. Tests can use it.
 - `std.sys.Process.run_status` reports a timeout as `IoError` with kind `TimedOut`.
 
 ## Limits

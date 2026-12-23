@@ -1,0 +1,145 @@
+namespace agent
+
+@derive(Copy, Eq) priv enum Step { Think, Approve, Send }
+
+@derive(Copy, Eq, std.Json) priv enum Decision { Open, Approved, Denied }
+
+@derive(Eq, std.Json) priv struct Chat { messages: Vec<Message> = [], mail: str = "", decision: Decision = .Open }
+
+@derive(Copy) priv struct Usage {}
+
+priv fn workflow() -> blood_runner.Workflow<Step> fails { blood_graph.Error } {
+    let g = blood_graph.StateGraph {}
+    g.add_node("think", "Ask the model", ["mail", "done"])
+    g.add_node("approve", "Ask the user", ["yes", "no"])
+    g.add_node("send", "Send the mail", [])
+    g.add_edge(blood_graph.START, "think")
+    g.branch("think", "mail", "approve")
+    g.branch("think", "done", blood_graph.END)
+    g.branch("approve", "yes", "send")
+    g.branch("approve", "no", "think")
+    g.add_edge("send", "think")
+    let graph = g.compile()?.link<Step>([
+        blood_graph.Handler { node: "think", tag: Step.Think },
+        blood_graph.Handler { node: "approve", tag: Step.Approve },
+        blood_graph.Handler { node: "send", tag: Step.Send },
+    ])?
+    let identity = blood_checkpoint.Identity { graph: "agent", graph_version: 1, state_version: 1, policy_version: 1 }
+    blood_runner.Workflow { graph, codec: blood_checkpoint.Codec { identity, max_bytes: 1_000_000 }, limit: 20 }
+}
+
+priv fn handle(t: blood_runner.Ticket<Step>, s: Chat) -> (Chat, blood_runner.Reply) needs { Model, Mail, Screen } fails { Trouble } {
+    let next = s.clone()
+    match t.tag {
+        .Think => {
+            let answer = Model.answer(s.messages) catch { Cut {} => fail Trouble.Model }
+            Screen.show("\n")
+            next.messages.push(.Assistant(answer.text.clone()))
+            let .Some(mail) = answer.mail else { return (next, .Next(.Branch("done"))) }
+            next.mail = mail.clone()
+            (next, .Next(.Branch("mail")))
+        }
+        .Approve => {
+            next.decision = .Open
+            match s.decision {
+                .Open => (next, .Pause("send this mail: ${s.mail}")),
+                .Approved => (next, .Next(.Branch("yes"))),
+                .Denied => {
+                    next.messages.push(.Refused(s.mail.clone()))
+                    (next, .Next(.Branch("no")))
+                }
+            }
+        }
+        .Send => {
+            Mail.send(t.key, s.mail) catch { Unsent {} => fail Trouble.Mail }
+            next.messages.push(.Sent(s.mail.clone()))
+            (next, .Next(.Plain))
+        }
+    }
+}
+
+/// `continue` finishes them.
+@derive(Copy, Eq) priv enum Trouble { Model, Mail }
+
+@derive(Eq) priv enum Command { Ask(str), Continue, Answer(Decision) }
+
+priv fn chat(command: Command, id: str, invocation: str) needs { blood_checkpoint.Checkpointer, blood_runner.Observer, Model, Mail, Screen } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, Trouble } {
+    let w = workflow()?
+    let key = blood_checkpoint.Key { thread: id.clone() }
+    let run = match command {
+        .Ask(text) => open(w, key, invocation, text)?,
+        .Continue | .Answer(_) => w.resume<Step, Chat>(key, invocation) { _ => true }?,
+    }
+    if command is .Answer(decision) {
+        let .Some(pause) = run.pause() else { fail blood_runner.Error.NotPaused }
+        run.answer(pause) { mut s => s.decision = decision }?
+    }
+    let status = w.run<Step, Chat, Trouble>(mut run) { t, s => handle(t, s)? }?
+    if status is .Paused(p) { Screen.show("May I ${p.name}\nagent approve $id | agent deny $id\n") }
+}
+
+/// A new chat, or the next message of a finished turn.
+priv fn open(w: blood_runner.Workflow<Step>, key: blood_checkpoint.Key, invocation: str, text: str) -> blood_runner.Run<Chat> needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error } {
+    let run = w.resume<Step, Chat>(key, invocation) { _ => true } catch {
+        blood_runner.Error.Missing => return w.start(key, invocation, Chat { messages: [.User(text.clone())] }),
+        _ => ?
+    }
+    w.again(mut run) { mut s => s.messages.push(.User(text.clone())) }?
+    run
+}
+
+/// Reads the saved chat. Nothing runs.
+priv fn show(id: str) needs { blood_checkpoint.Checkpointer, Screen } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error } {
+    let chat = workflow()?.look<Step, Chat>(blood_checkpoint.Key { thread: id.clone() }) { _ => true }?
+    for m in chat.progress.state.messages {
+        Screen.show(match m {
+            .User(text) => "you:    $text\n",
+            .Assistant(text) => "model:  $text\n",
+            .Sent(text) => "sent:   $text\n",
+            .Refused(text) => "denied: $text\n",
+        })
+    }
+    Screen.show(match chat.next {
+        .Finished => "The model waits for your next message.\n",
+        .Paused(p) => "The model asks: May I ${p.name}\n",
+        .Node(name) => "Stopped before the step $name. Use continue.\n",
+        .Tasks(_) => "Not used here.\n",
+        .Exhausted => "This turn has no steps left.\n",
+    })
+}
+
+priv fn command_of(args: Vec<str>) -> Command fails { Usage } {
+    match args[0] {
+        "ask" if args.len() == 3 => .Ask(args[2].clone()),
+        "continue" if args.len() == 2 => .Continue,
+        "approve" if args.len() == 2 => .Answer(.Approved),
+        "deny" if args.len() == 2 => .Answer(.Denied),
+        _ => fail Usage {},
+    }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.os.Errno, Trouble, Usage } {
+    if args.len() == 1 && args[0] == "graph" { return std.sys.Stdio.write_out(blood_graph.svg(workflow()?.graph.graph()))? }
+    if args.len() < 2 { fail Usage {} }
+    provide { blood_checkpoint.sqlite.Open("agent.db", .{}), blood_runner.Observer.Silent, Screen.Console, Model.Fake, Mail.File("agent-mails.txt") } {
+        if args.len() == 2 && args[0] == "show" { return show(args[1])? }
+        // New for each process, so a retry after a crash cannot look like the write it repeats.
+        chat(command_of(args)?, args[1], std.text.to_hex(std.sys.Random.bytes(16)?))?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.os.Errno } {
+    let args = std.os.args()
+    try {
+        run(args)?
+        0
+    } catch {
+        Usage {} => { std.sys.Stdio.eprintln("Usage: agent ask ID TEXT | approve ID | deny ID | continue ID | show ID | graph"); 2 }
+        Trouble.Model => { std.sys.Stdio.eprintln("The model stopped. Use continue."); 1 }
+        Trouble.Mail => { std.sys.Stdio.eprintln("The mail did not go out. Use continue."); 1 }
+        blood_runner.Error.Missing => { std.sys.Stdio.eprintln("There is no such chat."); 1 }
+        blood_runner.Error.NotPaused => { std.sys.Stdio.eprintln("The model did not ask anything."); 1 }
+        blood_runner.Error.NotFinished => { std.sys.Stdio.eprintln("This turn is not finished. Use show to see why."); 1 }
+        _ => ?
+    }
+}

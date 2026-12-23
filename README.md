@@ -48,20 +48,7 @@ g.add_edge("pay", blood_graph.END)
 
 `refund graph` draws the compiled graph:
 
-```mermaid
-flowchart TD
-    n0(["START"])
-    n1["Check amount"]
-    n2["Ask a manager"]
-    n3["Pay"]
-    n4(["END"])
-    n0 --> n1
-    n1 -->|"small"| n3
-    n1 -->|"large"| n2
-    n2 -->|"yes"| n3
-    n2 -->|"no"| n4
-    n3 --> n4
-```
+![Check amount, then ask a manager or pay](examples/refund/graph.svg)
 
 A handler gets the state and returns the next state and where to go:
 
@@ -106,7 +93,14 @@ blood run refund.main -- start r1 90000
 blood run refund.main -- approve r1
 ```
 
-A second example, [wordcount](examples/wordcount/main.blood), works in parallel. The [guide](docs/guide.md) explains the rest.
+More examples. Each folder has its `graph.svg`:
+
+- [agent](examples/agent/) is a chat with a fake model. It streams text, asks before it sends a mail, and continues after a
+  kill. No key and no network.
+- [wordcount](examples/wordcount/) works in parallel. Ctrl-C stops it cleanly, and the same command continues.
+- [refund](examples/refund/) also lists open refunds and deletes old ones.
+
+The [guide](docs/guide.md) explains the rest.
 
 Or give this prompt to your coding agent:
 

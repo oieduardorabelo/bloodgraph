@@ -9,3 +9,7 @@
 *.exp
 *.o
 *.obj
+/agent.db*
+/agent-mails.txt
+/refunds.db*
+/wordcount-runs/

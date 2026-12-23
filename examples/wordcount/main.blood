@@ -2,9 +2,9 @@ namespace wordcount
 
 @derive(Copy, Eq) priv enum Step { Plan, Count, Report }
 
-@derive(std.Json) priv struct Job { files: Vec<str>, words: u64 = 0 }
+@derive(std.Json) priv struct Job { files: Vec<str>, words: u64 = 0, unreadable: Vec<str> = [] }
 
-priv struct Failed { reason: str }
+@derive(Eq, std.Json) priv enum Found { Words(u64), Unreadable(str) }
 
 priv fn workflow() -> blood_runner.Workflow<Step> fails { blood_graph.Error } {
     let g = blood_graph.StateGraph {}
@@ -19,28 +19,35 @@ priv fn workflow() -> blood_runner.Workflow<Step> fails { blood_graph.Error } {
         blood_graph.Handler { node: "count", tag: Step.Count },
         blood_graph.Handler { node: "report", tag: Step.Report },
     ])?
-    let identity = blood_checkpoint.Identity { graph: "wordcount", graph_version: 1, state_version: 1, policy_version: 1 }
+    let identity = blood_checkpoint.Identity { graph: "wordcount", graph_version: 1, state_version: 2, policy_version: 1 }
     blood_runner.Workflow {
         graph,
         codec: blood_checkpoint.Codec { identity, max_bytes: 1_000_000 },
         limit: 1000,
-        fields: [blood_graph.Field { name: "words", rule: .Reduced }],
+        fields: [blood_graph.Field { name: "found", rule: .Reduced }],
     }
 }
 
-/// `record` saves the result at once, so a restart does not count this file again.
-priv fn count(w: blood_runner.Workflow<Step>, t: blood_runner.Ticket<Step>, files: Vec<str>) -> Result<blood_runner.Done<u64>, str> needs { blood_checkpoint.TaskJournal, std.sys.Fs, std.sys.Stdio } {
+/// `record` saves the result at once, so a restart does not count this file again. A file that cannot be read is a result
+/// too, so the other files still count.
+priv fn count(w: blood_runner.Workflow<Step>, t: blood_runner.Ticket<Step>, files: Vec<str>) -> Result<blood_runner.Done<Found>, std.tasks.NoError> needs { blood_checkpoint.TaskJournal, std.sys.Fs, std.sys.Stdio } {
     let path = files[t.index].clone()
     std.sys.Stdio.eprintln("counting $path")
-    let text = std.sys.Fs.read_text(path) catch { _ => return .Err("cannot read $path") }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    let found = if read is .Some(text) { Found.Words(words_in(text)) } else { Found.Unreadable(path) }
+    .Ok(w.record(t, [blood_graph.Write { field: "found", value: found }]))
+}
+
+priv fn words_in(text: str) -> u64 {
     let words: u64 = 0
     for line in text.lines() {
         for word in line.split(" ") { if word.trim() != "" { words += 1 } }
     }
-    .Ok(w.record(t, [blood_graph.Write { field: "words", value: words }]))
+    words
 }
 
-priv fn total(id: str, files: Vec<str>) -> u64 needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.os.Errno, Failed } {
+/// `None`: a signal stopped it. The same command continues.
+priv fn total(id: str, files: Vec<str>, signals: std.sys.SignalWatcher) -> Option<Job> needs { std.sys.Signals, blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.os.Errno } {
     let w = workflow()?
     let key = blood_checkpoint.Key { thread: id.clone() }
     let invocation = std.text.to_hex(std.sys.Random.bytes(16)?)
@@ -48,41 +55,64 @@ priv fn total(id: str, files: Vec<str>) -> u64 needs { blood_checkpoint.Checkpoi
         blood_runner.Error.Missing => w.start(key, invocation, Job { files: files.clone() }),
         _ => ?
     }
+    let stopping = false
     while true {
-        let status = w.run<Step, Job, std.tasks.NoError>(mut run) { t, s =>
+        let status = w.run<Step, Job, std.sys.IoError>(mut run) { t, s =>
+            stopping = stopping || std.sys.Signals.try_recv(signals)?.is_some()
+            if stopping { return (s.clone(), .Stop) }
             match t.tag {
                 .Plan => (s.clone(), .Next(.Spawn { branch: "", count: s.files.len() })),
                 .Count | .Report => (s.clone(), .Next(.Plain)),
             }
         }?
+        if status == .Stopped { return .None }
         if status != .Tasks { break }
-        let batch = w.open<Step, Job, u64>(run)?
+        let batch = w.open<Step, Job, Found>(run)?
         while true {
+            // The started files finish, and no new ones start.
+            stopping = stopping || std.sys.Signals.try_recv(signals)?.is_some()
+            if stopping { return .None }
             let tickets = batch.next(4)?
             if tickets.len() == 0 { break }
             let results = std.tasks.par_map(tickets) { t => count(w, t, run.state().files) }
-            let failures = batch.settle(results)?
-            if failures.len() > 0 { fail Failed { reason: std.text.join(failures, ", ") } }
+            let _ = batch.settle(results)?
         }
-        w.join(mut run, batch) { s, write => Job { words: s.words + write.value, ..s.clone() } }?
+        w.join(mut run, batch) { s, write =>
+            let next = s.clone()
+            match write.value {
+                .Words(n) => { next.words += n }
+                .Unreadable(path) => next.unreadable.push(path.clone()),
+            }
+            next
+        }?
     }
-    run.state().words
+    .Some(run.state().to_owned())
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.os.Errno } {
+priv fn release(move signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    std.sys.SignalWatcher.close(move signals) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot release the signals") }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.os.Errno } {
     let args = std.os.args()
+    if args.len() == 1 && args[0] == "graph" {
+        std.sys.Stdio.write_out(blood_graph.svg(workflow()?.graph.graph()))?
+        return 0
+    }
     if args.len() < 2 {
-        std.sys.Stdio.eprintln("Usage: wordcount ID FILE...")
+        std.sys.Stdio.eprintln("Usage: wordcount ID FILE... | graph")
         return 2
     }
-    try {
-        let words = provide { std.tasks.PoolTasks, blood_checkpoint.file.Open("wordcount-runs", .{}), blood_runner.Observer.Silent } {
-            total(args[0], args.slice(1, args.len()))?
-        }
-        std.sys.Stdio.write_out("$words words\n")?
-        0
-    } catch {
-        Failed { reason } => { std.sys.Stdio.eprintln(reason); 1 }
-        _ => ?
+    let result = provide { std.sys.Signals.Live, std.tasks.PoolTasks, blood_checkpoint.file.Open("wordcount-runs", .{}), blood_runner.Observer.Silent } {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer release(move signals)
+        total(args[0], args.slice(1, args.len()), signals)?
     }
+    let .Some(job) = result else {
+        std.sys.Stdio.eprintln("Stopped. The same command continues.")
+        return 130
+    }
+    std.sys.Stdio.write_out("${job.words} words\n")?
+    for path in job.unreadable { std.sys.Stdio.eprintln("cannot read $path") }
+    if job.unreadable.len() == 0 { 0 } else { 1 }
 }

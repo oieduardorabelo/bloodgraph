@@ -28,6 +28,23 @@ test-crash: crash-test
 	./bin/crash-test race file 5
 	./bin/crash-test race sqlite 5
 
+EXAMPLES := agent refund wordcount
+
+# Draw the graph of each example again after a change.
+.PHONY: graphs $(EXAMPLES:%=graph-%)
+graphs: $(EXAMPLES:%=graph-%)
+$(EXAMPLES:%=graph-%): graph-%: build-%
+	./bin/$* graph > ./bin/$*.svg
+	mv ./bin/$*.svg examples/$*/graph.svg
+
+# The saved graphs must be the current ones.
+.PHONY: test-graphs $(EXAMPLES:%=build-%)
+test-graphs: $(EXAMPLES:%=build-%)
+	for x in $(EXAMPLES); do ./bin/$$x graph > ./bin/$$x.svg && cmp ./bin/$$x.svg examples/$$x/graph.svg || exit 1; done
+$(EXAMPLES:%=build-%): build-%:
+	mkdir -p bin
+	$(BLOOD) build $*.main -o ./bin/$*
+
 # Restart a program that hangs, and give up on a step that always hangs.
 .PHONY: test-watch watch-file watch-sqlite
 test-watch: watch-file watch-sqlite
@@ -50,4 +67,4 @@ tests:
 
 # `make -j3 verify` runs the parts at the same time.
 .PHONY: verify
-verify: lint tests test-crash test-watch
+verify: lint tests test-crash test-watch test-graphs

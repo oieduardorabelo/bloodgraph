@@ -1,0 +1,92 @@
+namespace agent
+
+priv layer Screen.Silent: Screen {
+    fn show(text: str) {}
+}
+
+/// The connection breaks on the first call.
+priv layer Model.Breaks: Model {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn answer(history: Vec<Message>) -> Answer fails { Cut } {
+        let call = std.sync.Shared.with_mutex(calls, |mut n: u64| -> u64 {
+            n += 1
+            n
+        })
+        if call == 1 { fail Cut {} }
+        script(history)
+    }
+}
+
+/// The first mail goes out, but the reply is lost, like a crash before the save.
+priv layer Mail.Forgets: Mail needs { Mail } {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn send(key: str, text: str) fails { Unsent } {
+        Mail.send(key, text)?
+        let call = std.sync.Shared.with_mutex(calls, |mut n: u64| -> u64 {
+            n += 1
+            n
+        })
+        if call == 1 { fail Unsent {} }
+    }
+}
+
+priv fn trouble(command: Command, invocation: str) -> Option<Trouble> needs { blood_checkpoint.Checkpointer, blood_runner.Observer, Model, Mail, Screen } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error } {
+    try {
+        chat(command, "t", invocation)?
+        .None
+    } catch {
+        Trouble.Model => .Some(.Model),
+        Trouble.Mail => .Some(.Mail),
+        _ => ?
+    }
+}
+
+priv fn saved() -> (Vec<Message>, blood_runner.Next) needs { blood_checkpoint.Checkpointer } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error } {
+    let s = workflow()?.look<Step, Chat>(blood_checkpoint.Key { thread: "t" }) { _ => true }?
+    (s.progress.state.messages.clone(), s.next)
+}
+
+test "a broken model and a lost reply continue, and the mail goes out once" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, blood_checkpoint.Checkpointer.Memory, blood_runner.Observer.Silent, Screen.Silent, Model.Breaks, Mail.File("/mails"), Mail.Forgets } {
+        assert trouble(.Ask("we close early"), "a")? == Option.Some(Trouble.Model)
+        // No half answer is saved.
+        assert saved()?.0 == [Message.User("we close early")] && saved()?.1 == blood_runner.Next.Node("think")
+        assert trouble(.Continue, "b")? is .None && saved()?.1 is .Paused(_)
+        assert !std.sys.Fs.exists("/mails")?
+        assert trouble(.Answer(.Approved), "c")? == Option.Some(Trouble.Mail)
+        assert saved()?.1 == blood_runner.Next.Node("send") && std.sys.Fs.read_text("/mails")?.lines().len() == 1
+        assert trouble(.Continue, "d")? is .None && saved()?.1 == blood_runner.Next.Finished
+        assert std.sys.Fs.read_text("/mails")?.lines().len() == 1
+        assert saved()?.0[2] == Message.Sent("Hi team, we close early")
+    }
+}
+
+test "the mail file keeps every mail and ignores a repeat" {
+    provide { std.sys.MemFs, Mail.File("/mails") } {
+        for key in ["a", "b", "a"] { Mail.send(key, "mail\nof $key")? }
+        assert std.sys.Fs.read_text("/mails")?.lines() == ["\"a\" \"mail\\nof a\"", "\"b\" \"mail\\nof b\""]
+    }
+}
+
+test "a denied mail stays here, and the chat goes on" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, blood_checkpoint.Checkpointer.Memory, blood_runner.Observer.Silent, Screen.Silent, Model.Fake, Mail.File("/mails") } {
+        chat(.Ask("one"), "t", "a")?
+        chat(.Answer(.Denied), "t", "b")?
+        assert !std.sys.Fs.exists("/mails")? && saved()?.0[2] == Message.Refused("Hi team, one")
+        let nothing = try {
+            chat(.Answer(.Approved), "t", "c")?
+            false
+        } catch {
+            blood_runner.Error.NotPaused => true,
+            _ => ?
+        }
+        assert nothing
+        for (i, text) in [(0u64, "two"), (1, "three")] {
+            chat(.Ask(text.clone()), "t", "d$i")?
+            // Each question needs its own approval.
+            assert saved()?.1 is .Paused(_)
+            chat(.Answer(.Approved), "t", "e$i")?
+        }
+        assert std.sys.Fs.read_text("/mails")?.lines().len() == 2 && saved()?.0.len() == 12
+    }
+}

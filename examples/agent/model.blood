@@ -1,0 +1,50 @@
+namespace agent
+
+@derive(Eq, std.Json)
+pub enum Message {
+    User(str),
+    Assistant(str),
+    Sent(str),
+    Refused(str),
+}
+
+/// `mail` is a mail that the model wants to send.
+@derive(Eq)
+pub struct Answer { text: str, mail: Option<str> = .None }
+
+/// The connection broke. Half an answer is no answer.
+@derive(Copy, Eq) pub struct Cut {}
+
+/// Shows text before it is saved. It is only a preview, so it cannot fail a run.
+pub service Screen {
+    fn show(text: str);
+}
+
+pub layer Screen.Console: Screen needs { std.sys.Stdio } {
+    fn show(text: str) { std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot print") } }
+}
+
+/// A layer for a real model reads its stream here and shows each piece.
+pub service Model {
+    fn answer(history: Vec<Message>) -> Answer fails { Cut };
+}
+
+/// Costs nothing and needs no network. It speaks slowly, so you have time to kill it.
+pub layer Model.Fake: Model needs { Screen, std.sys.Clock } {
+    fn answer(history: Vec<Message>) -> Answer fails { Cut } {
+        let answer = script(history)
+        for word in answer.text.split(" ") {
+            Screen.show("$word ")
+            std.sys.Clock.sleep(std.time.Duration { ns: 150_000_000 })
+        }
+        answer
+    }
+}
+
+priv fn script(history: Vec<Message>) -> Answer {
+    match history[history.len() - 1] {
+        .User(wish) => Answer { text: "I can write to your team about that. Please check the mail before I send it.", mail: .Some("Hi team, $wish") },
+        .Sent(_) => Answer { text: "Done, the mail is out. Do you need anything else?" },
+        .Refused(_) | .Assistant(_) => Answer { text: "Okay, I did not send it. Tell me what to change." },
+    }
+}
