@@ -106,3 +106,38 @@ test "a fork remembers its source through steps, turns, a migration and the loss
         assert next.look<Count, Tally>(thread("second")) { _ => true }?.progress.origin == Option.Some(head.clone())
     }
 }
+
+/// The newest save where `node` comes next. It reads `page` revisions at a time. For a parallel step compare with `Next.Tasks`.
+priv fn before_node(w: Workflow<Count>, key: blood_checkpoint.Key, node: str, page: u64) -> Option<(Origin, Snapshot<Counter>)> needs { blood_checkpoint.History } fails { blood_checkpoint.Error, Error } {
+    let last = Option<blood_checkpoint.Revision>.None
+    while true {
+        let revisions = blood_checkpoint.History.list(key, last, page)?
+        if revisions.len() == 0 { break }
+        for revision in revisions {
+            let s = w.recall<Count, Counter>(key, revision) { p => counted(p) }?
+            if s.next == Next.Node(node.clone()) { return .Some((Origin { key: key.clone(), revision }, s)) }
+        }
+        last = .Some(revisions[revisions.len() - 1])
+    }
+    .None
+}
+
+test "recipe: find the save before a node, look at it and run again from there" {
+    let w = counter(20)?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.History.Memory, Observer.Silent } {
+        let calls: u64 = 0
+        let r = w.start(thread("source"), "a", Counter { target: 3 })
+        assert drive(w, mut r, mut calls)? == Status.Finished
+        for page in [1u64, 2, 100] {
+            assert before_node(w, thread("source"), "nowhere", page)? is .None
+            let .Some((_, s)) = before_node(w, thread("source"), "add", page)? else { fail Error.Missing }
+            // The node ran three times. This is the save before the last one.
+            assert s.progress.state.value == 2
+        }
+        let .Some((from, _)) = before_node(w, thread("source"), "add", 100)? else { fail Error.Missing }
+        let f = w.fork<Count, Counter>(from, thread("fork"), "f", { mut _ => () }, { p => counted(p) })?
+        calls = 0
+        assert drive(w, mut f, mut calls)? == Status.Finished && calls == 2 && f.state().value == 3
+        assert w.look<Count, Counter>(thread("fork")) { _ => true }?.progress.origin == Option.Some(from.clone())
+    }
+}

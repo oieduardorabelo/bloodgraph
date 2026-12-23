@@ -91,6 +91,9 @@ A handler can run many times before its child is done, so do no other effects in
 - **History:** with `Retention.All`, `History.list` names old revisions, `recall` looks at one and `prune` drops them.
 - **Fork:** `fork` starts a new run from an old revision. Its keys are new, so later effects happen again.
   `progress.origin` names the run and revision it came from.
+- **Go back to a step:** walk over `History.list`, `recall` each revision, stop where `next` is your node, and `fork` there.
+  See `before_node` in [history_tests.blood](../pkg/blood_runner/history_tests.blood). The snapshot also has the state and the
+  save time. `recall` fails on a revision that an older workflow version saved.
 - **Delete:** `blood_checkpoint.delete_thread` removes a run with its children, history and task results.
 
 To delete old runs, compare `saved_at` with your own limit, and check with `look` that the run is `Finished`. Make sure that
