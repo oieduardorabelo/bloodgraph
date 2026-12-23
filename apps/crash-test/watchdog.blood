@@ -1,0 +1,80 @@
+namespace crash_test
+
+/// Longer than a start of the program plus its slowest step. A shorter limit would kill a healthy step again and again.
+priv const LIMIT_NS: u64 = 3_000_000_000
+/// Give up after this many starts in a row without a new save.
+priv const STALLS: u64 = 3
+
+/// Changes with each save of the run or its children and with each recorded task.
+priv fn footprint(thread: str) -> Vec<str> needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal } fails { blood_checkpoint.Error } {
+    let out = Vec<str>.new()
+    for key in blood_checkpoint.Checkpointer.keys(thread)? {
+        let .Some(r) = blood_checkpoint.Checkpointer.latest(key)? else { continue }
+        out.push("${key.scope} ${r.revision.number} ${blood_checkpoint.TaskJournal.completed(key, r.revision)?.len()}")
+    }
+    out.sort()
+    out
+}
+
+@derive(Eq) priv enum Verdict { Done(str), Stuck }
+
+/// Runs one durable program in a child process. Kills it when it takes too long and starts it again while the run moves.
+/// `args` gets the number of earlier starts. Returns how often it started.
+priv fn watch(program: str, thread: str, args: |u64| -> Vec<str> from {}) -> (Verdict, u64) needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, std.sys.Process } fails { blood_checkpoint.Error, std.sys.IoError, Broken } {
+    let before = footprint(thread)?
+    let starts: u64 = 0
+    let stalls: u64 = 0
+    while stalls < STALLS {
+        let end = launch(program, args(starts), LIMIT_NS)?
+        starts += 1
+        if end is .Done(out) { return (.Done(out.clone()), starts) }
+        let now = footprint(thread)?
+        stalls = if now == before { stalls + 1 } else { 0 }
+        before = now
+    }
+    (.Stuck, starts)
+}
+
+/// Hangs once at the end of every round. The run must still finish.
+priv fn check_recovery(program: str, saver: str, folder: str, keys: Vec<str>) -> u64 needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, std.sys.Fs, std.sys.Process } fails { blood_checkpoint.Error, std.sys.IoError, std.Malformed, Broken } {
+    let (verdict, starts) = watch(program, "crash") { n => ["run", folder.clone(), "$n", saver.clone(), "$n"] }?
+    if verdict != Verdict.Done("${std.json.encode(expected())}\n") { fail Broken { reason: "a run that hangs sometimes did not finish" } }
+    if starts != ROUNDS + 1 { fail Broken { reason: "$starts starts, not one for each hang and one more" } }
+    check_end(program, saver, folder, keys)?
+    starts
+}
+
+/// Hangs at the end of the second round every time. The watchdog must give up there.
+priv fn check_surrender(program: str, saver: str, folder: str) -> u64 needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, std.sys.Process } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, Broken } {
+    let (verdict, starts) = watch(program, "crash") { n => ["run", folder.clone(), "$n", saver.clone(), "1"] }?
+    let stopped = parent()?.look<Stage, Sum>(blood_checkpoint.Key { thread: "crash" }) { _ => true }?
+    // The first start reaches the stuck step, the others do not move.
+    if verdict != .Stuck || starts != 1 + STALLS { fail Broken { reason: "the watchdog did not give up in time: $starts starts" } }
+    if stopped.next != blood_runner.Next.Node("merge") || stopped.progress.state.round != 1 { fail Broken { reason: "the run is not at its stuck step" } }
+    starts
+}
+
+priv fn watch_runs(saver: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, std.Malformed, Broken } {
+    let program = std.sys.Process.self_path()?
+    let tmp = std.r#test.TempDir.with_prefix("watch-test")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let root = tmp.path().clone()
+    let keys = undisturbed(program, saver, "$root/undisturbed")?
+    let some = "$root/some"
+    let always = "$root/always"
+    std.sys.Fs.make_dir_all(some)?
+    std.sys.Fs.make_dir_all(always)?
+    let options = blood_checkpoint.Options { retention: .All }
+    let (recovered, stuck) = match saver {
+        "file" => (
+            provide { blood_checkpoint.file.Open("$some/saves", options) } { check_recovery(program, saver, some, keys)? },
+            provide { blood_checkpoint.file.Open("$always/saves", options) } { check_surrender(program, saver, always)? },
+        ),
+        "sqlite" => (
+            provide { blood_checkpoint.sqlite.Open("$some/saves/runs.db", options) } { check_recovery(program, saver, some, keys)? },
+            provide { blood_checkpoint.sqlite.Open("$always/saves/runs.db", options) } { check_surrender(program, saver, always)? },
+        ),
+        _ => fail Broken { reason: USAGE.clone() },
+    }
+    std.sys.Stdio.write_out("$saver watchdog: finished after $recovered starts, gave up on a stuck step after $stuck\n")?
+}

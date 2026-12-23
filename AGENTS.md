@@ -16,6 +16,7 @@ later. Do not start them unless the user asks.
 | Change routing, joins, child graphs or forks | `docs/design.md` |
 | Change or add a saver | `pkg/blood_checkpoint/README.md`, `pkg/blood_checkpoint/contract.blood` |
 | Failure policies: timeout, retry, lost worker, graceful stop | `pkg/blood_runner/recipe_tests.blood` |
+| Restart a hung process | `apps/crash-test/watchdog.blood` |
 | What is done and open | `docs/roadmap.md` |
 
 Do not guess a name or signature. Ask the compiler:

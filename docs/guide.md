@@ -109,6 +109,10 @@ These are plain code in your app. [recipe_tests.blood](../pkg/blood_runner/recip
   sees it and chooses the route.
 - **Stop:** when the process must end, reply `.Stop` before any effect. `run` returns `Status.Stopped`, nothing is lost, and
   another process continues. In a parallel step, let the started tasks finish and do not ask for more.
+- **Hang:** a timeout inside the process cannot end code that never waits. Run the workflow in a child process with
+  `std.sys.Command.timeout_ns`, and start it again while its saves still move. After some starts without a new save, give
+  up. [watchdog.blood](../apps/crash-test/watchdog.blood) does this. The limit must be longer than a start plus your slowest
+  step. Only the child is killed, not the processes that it started.
 
 ## Stream text to a screen
 

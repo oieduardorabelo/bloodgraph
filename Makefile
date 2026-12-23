@@ -15,15 +15,24 @@ test-graph:
 	$(BLOOD) lint pkg/blood_graph
 	$(BLOOD) test pkg/blood_graph
 
-# Kill a durable program at random moments on the real disk, then let several processes race on one run.
-.PHONY: test-crash
-test-crash:
+.PHONY: crash-test
+crash-test:
 	mkdir -p bin
 	$(BLOOD) build crash_test.main -o ./bin/crash-test
+
+# Kill a durable program at random moments on the real disk, then let several processes race on one run.
+.PHONY: test-crash
+test-crash: crash-test
 	./bin/crash-test kill file 5
 	./bin/crash-test kill sqlite 5
 	./bin/crash-test race file 5
 	./bin/crash-test race sqlite 5
+
+# Restart a program that hangs, and give up on a step that always hangs.
+.PHONY: test-watch watch-file watch-sqlite
+test-watch: watch-file watch-sqlite
+watch-file watch-sqlite: watch-%: crash-test
+	./bin/crash-test watch $*
 
 # Random workflows with failing saves, crashes and restarts, on every saver.
 .PHONY: soak
@@ -41,4 +50,4 @@ tests:
 
 # `make -j3 verify` runs the parts at the same time.
 .PHONY: verify
-verify: lint tests test-crash
+verify: lint tests test-crash test-watch

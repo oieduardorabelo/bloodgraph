@@ -5,8 +5,8 @@
 - Graph: branches, loops, fan-outs, joins, step limit, diagrams, saved positions
 - Runner: saves, pauses, step keys, parallel tasks, child graphs, new turns, migration, history, forks, step events, a read-only look at a run
 - Savers: memory, files and SQLite on one contract, with a list of all threads and the time of each save
-- Recipes: timeout, retry over restarts, lost workers, graceful stop, text streaming
-- Tests: kill test, real processes racing on one run, simulated power loss, random workflows against a model
+- Recipes: timeout, retry over restarts, lost workers, graceful stop, watchdog, text streaming
+- Tests: kill test, a watchdog over hung processes, real processes racing on one run, simulated power loss, random workflows against a model
 
 ## Later
 

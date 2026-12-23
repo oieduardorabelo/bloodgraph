@@ -137,6 +137,7 @@ Need Postgres, streaming or ready-made agents today? Use LangGraph.
   over, and end with the same result and the same effect keys as a run without kills.
 - Three real processes race on one run while some are killed. The history has the right length, and no two
   processes report the same save.
+- A program that hangs is killed and started again until it finishes. A step that always hangs is given up.
 - 1162 random workflows run with failing saves, crashes and two competing processes, simulated in one. An independent model says how each
   must end.
 - One contract tests every saver. A new saver must pass the same checks.
