@@ -111,7 +111,7 @@ The claim is saved next to the run before the effect. The parent saves nothing, 
 - **Proof:** only a confirmed save of the step, or `record` in a worker, ends a claim. The claim stays on disk until
   `prune_children`, so a late process with an old ticket gets `Unsure` and never `Mine`.
 - **Owner:** each call has its own write ID, so two processes that claim at once cannot both get `Mine`.
-- **Number:** the revision of the claim. An answer "repeat" is for one number. When the repeat also dies, the next doubt has a new
+- **Number:** the revision of the claim. `claim_or_ask` puts it into the name of its question. An answer "repeat" is for one number. When the repeat also dies, the next doubt has a new
   number and needs a new answer.
 - **Place:** below the visit of the step, with `claim@` before the name. So a claim never meets a question or a child of that name.
 - **Delete:** parents go before children, so a delete that stops halfway never leaves a run without its claims.

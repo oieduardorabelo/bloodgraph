@@ -82,21 +82,33 @@ See [question_tests.blood](../pkg/bloodgraph_runner/question_tests.blood).
 
 ## Effects that must not repeat
 
-Send `Ticket.key` with each effect when the service can use it. When it cannot, for example a shell command, `claim` the effect first:
+Send `Ticket.key` with each effect when the service can use it. When it cannot, for example a shell command, `claim_or_ask` right
+before the effect. After a crash in the middle it asks a person:
+
+```blood
+let permit = w.claim_or_ask<Step, str, Verdict>(ticket, "pay", "Did the bank pay?") { v => v == .ItDidNot }?
+match permit {
+    .Mine { .. } => pay(s)?,
+    .Waits(pause) => return (s, .Wait([pause.clone()])),
+    .Refused(_) => (),                         // the person says that it happened
+    .Taken => return (s, .Stop),               // another process was faster
+}
+```
+
+The answer comes with `reply`, like for each [question](#ask-with-data). Each repeat needs its own answer.
+
+When your code can check the other system, no person is needed:
 
 ```blood
 let claim = w.claim(ticket, "pay")?
 if claim is .Unsure { number, .. } {
-    // An earlier try may have paid. Check the other system, or ask a person.
     if find_payment(s)? { return (paid(s), .Next(.Plain)) }
     claim = w.claim_after_check(ticket, "pay", number)?
 }
-if claim is .Unsure { .. } { return (s, .Stop) }   // another process was faster
+if claim is .Unsure { .. } { return (s, .Stop) }
 pay(s)?
 ```
 
-- When you cannot check, use `ask`. Put the number into the name of the question, `"pay again $number"`, so an old answer never
-  allows a new repeat.
 - Reply `.Wait` and not `.Pause` in such a step. With `.Pause` the run fails with `Claimed`.
 - Stop other processes of the run before you allow a repeat. One of them can still do the effect.
 - `open_claims(key)` lists what is in doubt. Look at it before `migrate` or `fork`.

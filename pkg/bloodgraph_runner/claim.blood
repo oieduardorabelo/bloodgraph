@@ -42,6 +42,29 @@ pub fn Workflow.claim_after_check<T>(w: Workflow<T>, t: Ticket<T>, name: str, nu
     take_claim(w, t, name, .Some(number))?
 }
 
+/// What `claim_or_ask` says about an effect.
+/// - `Mine`: do it now. `again`: an earlier try died, and somebody allowed this repeat.
+/// - `Waits`: nobody answered yet. Reply with `Reply.Wait` or `Ticket.wait`.
+/// - `Refused`: an earlier try died and must not repeat. The answer can say what happened.
+/// - `Taken`: another process was faster. Reply `.Stop`.
+pub enum Permit<A> { Mine { again: bool }, Waits(Pause), Refused(A), Taken }
+
+/// `claim`, and when an earlier try died before its save, a question to a person. `question` is what the person sees, and
+/// `repeat` says if an answer allows one more try. When that one dies too, there is a new question.
+/// Stop other processes of this run before somebody allows a repeat, because one can still do the effect.
+/// Call it right before the effect: `w.claim_or_ask<Step, Payment, Verdict>(t, "pay", payment) { a => a == .Repeat }`.
+pub fn Workflow.claim_or_ask<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, question: Q, repeat: |A| -> bool from {}) -> Permit<A> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
+    let .Unsure { number, .. } = w.claim(t, name)? else { return .Mine { again: false } }
+    // With `claim@` no other question can have this name, and with the number an old answer never allows a new repeat.
+    match w.ask<T, Q, A>(t, "$CLAIM$name $number", question)? {
+        .Open(pause) => .Waits(pause.clone()),
+        .Answered(a) => {
+            if !repeat(a) { return .Refused(a.clone()) }
+            if w.claim_after_check(t, name, number)? is .Mine { .Mine { again: true } } else { .Taken }
+        }
+    }
+}
+
 priv fn take_claim<T>(w: Workflow<T>, t: Ticket<T>, name: str, checked: Option<u64>) -> Claim needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
     let key = claim_key(w, t, name)?
     // Unique per call, so two callers never share one save.

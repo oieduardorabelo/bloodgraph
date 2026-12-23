@@ -8,16 +8,13 @@ namespace bloodgraph_runner
 
 priv fn pay_step(w: Workflow<Clerk>, t: Ticket<Clerk>, n: Notes, crash: Crash, mut payments: u64) -> (Notes, Reply) needs { bloodgraph_checkpoint.Checkpointer } fails { Trouble } {
     if t.tag == .Sum { return (n.clone(), .Next(.Plain)) }
-    let claim = w.claim(t, "pay") catch { _ => fail Trouble.Waiting }
-    if claim is .Unsure { number, .. } {
-        let asked = w.ask<Clerk, u64, Verdict>(t, "pay again $number", number) catch { _ => fail Trouble.Waiting }
-        match asked {
-            .Open(pause) => return (n.clone(), .Wait([pause.clone()])),
-            .Answered(.ItHappened) => return (Notes { heard: ["by hand"] }, .Next(.Plain)),
-            .Answered(.Repeat) => { claim = w.claim_after_check(t, "pay", number) catch { _ => fail Trouble.Waiting } }
-        }
+    let permit = w.claim_or_ask<Clerk, str, Verdict>(t, "pay", "Did the bank pay?") { v => v == .Repeat } catch { _ => fail Trouble.Waiting }
+    match permit {
+        .Mine { .. } => (),
+        .Waits(pause) => return (n.clone(), .Wait([pause.clone()])),
+        .Refused(_) => return (Notes { heard: ["by hand"] }, .Next(.Plain)),
+        .Taken => return (n.clone(), .Stop),
     }
-    if claim is .Unsure { .. } { return (n.clone(), .Stop) }
     if crash == .AfterClaim { fail Trouble.Crashed }
     payments += 1
     if crash == .AfterPayment { fail Trouble.Crashed }
@@ -41,7 +38,7 @@ priv fn pay_run(w: Workflow<Clerk>, id: str, crash: Crash, mut payments: u64) ->
 }
 
 priv fn say(w: Workflow<Clerk>, verdict: Verdict) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_checkpoint.Error, Error } {
-    for q in open_questions(thread("t"))? { w.reply<Clerk, u64, Verdict>(q, verdict)? }
+    for q in open_questions(thread("t"))? { w.reply<Clerk, str, Verdict>(q, verdict)? }
 }
 
 priv fn end_notes(w: Workflow<Clerk>) -> Vec<str> needs { bloodgraph_checkpoint.Checkpointer } fails { bloodgraph_checkpoint.Error, Error } {
@@ -57,7 +54,6 @@ priv fn ticket_of(w: Workflow<Clerk>, mut r: Run<Notes>) -> Ticket<Clerk> needs 
     }?
     seen[0].clone()
 }
-
 test "no payment repeats without an answer, wherever the process dies" {
     let w = clerk()?
     for crash in [Crash.Never, Crash.AfterClaim, Crash.AfterPayment] {
@@ -141,6 +137,22 @@ test "a process that saves its claim second does not get it" {
         assert second > number && w.claim_after_check(t, "pay", second)? is .Unsure { number: third, .. } && third > second
         let missing = try { w.claim_after_check(t, "other", 1)? is .Mine } catch { Error.Missing => false, _ => ? }
         assert !missing
+    }
+}
+
+test "an answer that comes second to another process allows nothing" {
+    let w = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Notes {})
+        let t = ticket_of(w, mut r)?
+        assert w.claim_or_ask<Clerk, str, Verdict>(t, "pay", "?") { v => v == .Repeat }? is .Mine { again: false }
+        assert w.claim_or_ask<Clerk, str, Verdict>(t, "pay", "?") { v => v == .Repeat }? is .Waits(_)
+        say(w, .Repeat)?
+        provide { Checkpointer.Rivalled } { assert w.claim_or_ask<Clerk, str, Verdict>(t, "pay", "?") { v => v == .Repeat }? is .Taken }
+        // The rival is a new doubt with a new question.
+        assert w.claim_or_ask<Clerk, str, Verdict>(t, "pay", "?") { v => v == .Repeat }? is .Waits(_)
+        say(w, .Repeat)?
+        assert w.claim_or_ask<Clerk, str, Verdict>(t, "pay", "?") { v => v == .Repeat }? is .Mine { again: true }
     }
 }
 
