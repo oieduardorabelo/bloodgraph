@@ -89,18 +89,17 @@ December 2026.
 - [x] Handlers are plain functions, and all services have fake layers for tests
 - [x] Kill test and racing processes on a real program with questions, child graphs and failures, simulated power loss, random workflows against a model
 - [ ] **S** CI on GitHub, also on Linux. Today all checks run on one Mac.
-- [ ] **M** One real agent on BloodGraph, in its own repository
+- [x] One real agent on BloodGraph, in its own repository
 
 ## Order
 
-1. **One real agent, in its own repository:** a real model through
-   [openrouter-blood-sdk](https://github.com/oieduardorabelo/openrouter-blood-sdk), streamed text, two or three tools, and a question
-   before a dangerous one. It uses BloodGraph like any other app.
-2. **What the agent missed most.** Probably `Store` and ready-made retry.
-3. **Later:** a schema of the answer, idle timeout, Postgres, Redis, time travel inside child graphs.
-4. **CI.**
+`bloodgraph-agent` is a library for agents with its own roadmap. It is the first user of BloodGraph and pins an exact commit. An item
+comes into the core only when a workflow without a model needs it too.
 
-A real app comes before more core features, so that needs choose them and not a comparison.
+1. **What blocks an example there.** Expected: `Store` for an agent that remembers a person in a new chat, and ready-made retry for a
+   model or a tool that fails. Neither starts before its example shows the need.
+2. **CI,** also on Linux.
+3. **Later:** a schema of the answer, idle timeout, Postgres, Redis, time travel inside child graphs.
 
 ## Not part of BloodGraph
 
