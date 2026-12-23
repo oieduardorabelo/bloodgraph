@@ -53,6 +53,9 @@ priv fn task_name(node: str, index: u64) -> str { "$node/$index" }
 
 priv fn visit_path(task: str, revision: blood_checkpoint.Revision) -> str { "$task@${revision.number}" }
 
+/// A hash, because the ID of a child of a child would hold text in text in text, and grow with each level.
+priv fn child_id(parts: Vec<str>) -> str { std.text.to_hex(std.hash.blake3(std.bytes.of_str(std.json.encode(parts))).to_vec()) }
+
 /// Start or continue a child graph of this execution. It has its own state, steps and saves. A finished
 /// child runs nothing. `name` separates several children. When the child pauses, reply with
 /// `Reply.Wait` or `Ticket.wait`, and the next try enters the same child.
@@ -62,10 +65,9 @@ pub fn Workflow.enter<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t: Tick
     // The revision keeps two visits of the same node apart.
     key.scope.push(visit_path(t.task, p.revision))
     key.scope.push(name.clone())
-    // Encoded, so different names cannot give the same ID.
     let parts: Vec<str> = [t.step.clone(), t.task.clone(), name.clone()]
-    let .Some(head) = blood_checkpoint.Checkpointer.latest(key)? else { return child.start(key, std.json.encode(parts), state) }
+    let .Some(head) = blood_checkpoint.Checkpointer.latest(key)? else { return child.start(key, child_id(parts), state) }
     // A retry has the same step. The head keeps its write IDs apart from the first try.
     parts.push("${head.revision.number}")
-    child.resume<T, S>(key, std.json.encode(parts), consistent)?
+    child.resume<T, S>(key, child_id(parts), consistent)?
 }

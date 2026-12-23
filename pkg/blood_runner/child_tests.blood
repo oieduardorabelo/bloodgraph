@@ -436,3 +436,34 @@ priv fn book_or_wait(w: Workflow<Leg>, desk: Workflow<Desk>, t: Ticket<Leg>, s: 
     if status is .Paused(p) { return t.wait<Leg, str>([p.clone()]) }
     w.record(t, [blood_graph.Write { field: "booked", value: r.state().code.clone() }])
 }
+
+test "the write ID does not grow with the depth of children" {
+    let w = solo()?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+        let r = w.start(thread("deep"), "a", Trip { stops: [] })
+        let last = Option<Ticket<Solo>>.None
+        for _ in 0..8 {
+            let entered = Option<Ticket<Solo>>.None
+            let _ = w.run<Solo, Trip, std.tasks.NoError>(mut r) { t, s =>
+                entered = .Some(t.clone())
+                (s.clone(), .Stop)
+            }?
+            let .Some(t) = entered else { fail Error.Missing }
+            last = .Some(t.clone())
+            r = w.enter<Solo, Solo, Trip>(t, "x", Trip { stops: [] }) { _ => true }?
+        }
+        // Also when the deepest child continues after a restart.
+        let .Some(t) = last else { fail Error.Missing }
+        for reply in [Reply.Stop, Reply.Next(.Plain)] {
+            let again = w.enter<Solo, Solo, Trip>(t, "x", Trip { stops: [] }) { _ => true }?
+            let _ = w.run<Solo, Trip, std.tasks.NoError>(mut again) { _, s => (s.clone(), reply.clone()) }?
+        }
+        let ids = Vec<str>.new()
+        for key in blood_checkpoint.Checkpointer.keys("deep")? {
+            let .Some(record) = blood_checkpoint.Checkpointer.latest(key)? else { fail Error.Missing }
+            assert record.write_id.len() < 100 && !ids.contains(record.write_id)
+            ids.push(record.write_id.clone())
+        }
+        assert ids.len() == 9
+    }
+}
