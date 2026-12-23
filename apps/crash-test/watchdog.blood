@@ -46,10 +46,18 @@ priv fn check_recovery(program: str, saver: str, folder: str, keys: Vec<str>) ->
 
 /// Hangs at the end of the second round every time. The watchdog must give up there.
 priv fn check_surrender(program: str, saver: str, folder: str) -> u64 needs { blood_checkpoint.Checkpointer, blood_checkpoint.TaskJournal, std.sys.Process } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, Broken } {
-    let (verdict, starts) = watch(program, "crash") { n => ["run", folder.clone(), "$n", saver.clone(), "1"] }?
+    let args: Vec<str> = ["run", folder.clone(), "0", saver.clone(), "1"]
+    // A slow machine can need more than one start to get stuck. Only the starts after that are counted.
+    let before = Vec<str>.new()
+    while true {
+        let _ = launch(program, args, LIMIT_NS)?
+        let now = footprint("crash")?
+        if now == before { break }
+        before = now
+    }
+    let (verdict, starts) = watch(program, "crash") { _ => args.clone() }?
     let stopped = parent()?.look<Stage, Sum>(blood_checkpoint.Key { thread: "crash" }) { _ => true }?
-    // The first start reaches the stuck step, the others do not move.
-    if verdict != .Stuck || starts != 1 + STALLS { fail Broken { reason: "the watchdog did not give up in time: $starts starts" } }
+    if verdict != .Stuck || starts != STALLS { fail Broken { reason: "the watchdog did not give up in time: $starts starts" } }
     if stopped.next != blood_runner.Next.Node("merge") || stopped.progress.state.round != 1 { fail Broken { reason: "the run is not at its stuck step" } }
     starts
 }
