@@ -152,6 +152,6 @@ test "a stale writer and a used up step limit end the trace with their reason" {
             _ => ?
         }
         let events = Log.events()
-        assert exhausted && calls == 1 && events[events.len() - 1] == Event.Stopped { step: 1, kind: .Exhausted }
+        assert exhausted && calls == 1 && events[events.len() - 1] == Event.Blocked { step: 1, kind: .Exhausted }
     }
 }

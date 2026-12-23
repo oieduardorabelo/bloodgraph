@@ -122,7 +122,6 @@ priv fn open(w: blood_runner.Workflow<Stage>, id: str) -> blood_runner.Run<Sum> 
 }
 
 priv fn finish(folder: str, id: str) -> Report needs { blood_checkpoint.Checkpointer, blood_checkpoint.History, blood_checkpoint.TaskJournal, blood_runner.Observer, std.sys.Fs, std.tasks.Tasks } fails { blood_checkpoint.Error, blood_graph.Error, blood_runner.Error, std.sys.IoError, Broken } {
-    // `settle` returns only the first setback of a wave, so each fault also goes to a log.
     let w = parent()?
     let c = child()?
     let r = open(w, id)?
@@ -140,12 +139,10 @@ priv fn finish(folder: str, id: str) -> Report needs { blood_checkpoint.Checkpoi
         while true {
             let tickets = b.next(4)?
             if tickets.len() == 0 { break }
-            if b.settle(std.tasks.par_map(tickets) { t => logged(attempt(w, c, t, folder), folder) })? is .Some(setback) {
-                match setback {
-                    .Lost => fail blood_checkpoint.Error.Conflict,
-                    .Fault(reason) => fail Broken { reason: reason.clone() },
-                }
-            }
+            // A kill can come before `settle`, so each fault also goes to a log.
+            let setbacks = b.settle(std.tasks.par_map(tickets) { t => logged(attempt(w, c, t, folder), folder) })?
+            for setback in setbacks { if setback is .Fault(reason) { fail Broken { reason: reason.clone() } } }
+            if setbacks.len() > 0 { fail blood_checkpoint.Error.Conflict }
         }
         w.join(mut r, b) { s, write =>
             let next = s.clone()

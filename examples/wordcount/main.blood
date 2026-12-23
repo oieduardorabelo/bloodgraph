@@ -61,7 +61,8 @@ priv fn total(id: str, files: Vec<str>) -> u64 needs { blood_checkpoint.Checkpoi
             let tickets = batch.next(4)?
             if tickets.len() == 0 { break }
             let results = std.tasks.par_map(tickets) { t => count(w, t, run.state().files) }
-            if batch.settle(results)? is .Some(reason) { fail Failed { reason } }
+            let failures = batch.settle(results)?
+            if failures.len() > 0 { fail Failed { reason: std.text.join(failures, ", ") } }
         }
         w.join(mut run, batch) { s, write => Job { words: s.words + write.value, ..s.clone() } }?
     }

@@ -2,11 +2,29 @@ namespace blood_runner
 
 @derive(Copy, Eq) priv enum Shop { Charge, Ship, Refund }
 
-@derive(Eq, std.Json) priv struct Order { attempts: u64 = 0, charged: bool = false, reason: str = "", refunded: bool = false }
+@derive(Eq, std.Json) priv struct Order { attempts: u64 = 0, charged: bool = false, reason: str = "", charge_key: str = "", refunded: bool = false }
 
-@derive(Copy, Eq) priv enum Bank { Slow, Busy, Declined }
+/// `Crash`: the process dies during the call.
+@derive(Copy, Eq) priv enum Bank { Slow, Busy, Declined, Crash }
 
-@derive(Copy, Eq) priv struct Stopping {}
+priv const TRIES: u64 = 3
+
+/// Counts attempts per key. An app keeps it in its own database and flushes the count before `begin` returns.
+priv service Tries {
+    /// 1 for the first attempt.
+    fn begin(key: str) -> u64;
+}
+
+priv layer Tries.Memory: Tries {
+    let counts: std.sync.Shared<std.sync.Mutex<Map<str, u64>>> = std.sync.Shared.new_mutex<Map<str, u64>>(Map.new<str, u64>())
+    fn begin(key: str) -> u64 {
+        std.sync.Shared.with_mutex(counts, |mut c: Map<str, u64>| -> u64 {
+            let n = (c.get_cloned(key) ?? 0) + 1
+            c.insert(key.clone(), n)
+            n
+        })
+    }
+}
 
 priv fn shop() -> Workflow<Shop> fails { blood_graph.Error } {
     let g = blood_graph.StateGraph {}
@@ -29,8 +47,9 @@ priv fn shop() -> Workflow<Shop> fails { blood_graph.Error } {
 /// The key is the same for every attempt, so the bank can ignore repeats.
 priv fn charge(key: str, plan: Vec<Bank>, attempt: u64, mut keys: Vec<str>) needs { std.tasks.Tasks } fails { Bank, std.tasks.Cancelled } {
     keys.push(key.clone())
-    if attempt >= plan.len() { return }
-    if plan[attempt] != .Slow { fail plan[attempt] }
+    if attempt > plan.len() { return }
+    let end = plan[attempt - 1]
+    if end != .Slow { fail end }
     try {
         with_timeout(std.time.seconds(1)) { std.tasks.sleep(std.time.seconds(60))? }
     } catch {
@@ -39,10 +58,13 @@ priv fn charge(key: str, plan: Vec<Bank>, attempt: u64, mut keys: Vec<str>) need
     }
 }
 
-priv fn trade(t: Ticket<Shop>, s: Order, plan: Vec<Bank>, mut keys: Vec<str>) -> (Order, Reply) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+priv fn trade(t: Ticket<Shop>, s: Order, plan: Vec<Bank>, mut keys: Vec<str>, mut refunds: Vec<str>) -> (Order, Reply) needs { Tries, std.tasks.Tasks } fails { std.tasks.Cancelled } {
     match t.tag {
         .Charge => {
-            for attempt in 0..3u64 {
+            while true {
+                // Counted before the call, so an attempt that ends in a crash counts too.
+                let attempt = Tries.begin(t.key)
+                if attempt > TRIES { break }
                 let failure = try {
                     charge(t.key, plan, attempt, mut keys)?
                     Option<Bank>.None
@@ -50,42 +72,156 @@ priv fn trade(t: Ticket<Shop>, s: Order, plan: Vec<Bank>, mut keys: Vec<str>) ->
                     Bank.Slow => .Some(.Slow),
                     Bank.Busy => .Some(.Busy),
                     Bank.Declined => .Some(.Declined),
+                    Bank.Crash => fail std.tasks.Cancelled {},
                     _ => ?
                 }
-                let .Some(error) = failure else { return (Order { attempts: attempt + 1, charged: true, ..s.clone() }, .Next(.Branch("charged"))) }
-                if error == .Declined { return (Order { attempts: attempt + 1, reason: "declined", ..s.clone() }, .Next(.Branch("failed"))) }
-                std.tasks.sleep(std.time.seconds(1))?
+                let .Some(error) = failure else { return (Order { attempts: attempt, charged: true, ..s.clone() }, .Next(.Branch("charged"))) }
+                if error == .Declined { return (Order { attempts: attempt, reason: "declined", charge_key: t.key.clone(), ..s.clone() }, .Next(.Branch("failed"))) }
+                if attempt < TRIES { std.tasks.sleep(std.time.seconds(if attempt == 1 { 1 } else { 2 }))? }
             }
-            (Order { attempts: 3, reason: "gave up", ..s.clone() }, .Next(.Branch("failed")))
+            // The bank can still have the money, for example after a slow call or a crash. So the refund names this charge.
+            (Order { attempts: TRIES, reason: "gave up", charge_key: t.key.clone(), ..s.clone() }, .Next(.Branch("failed")))
         }
         .Ship => (s.clone(), .Next(.Plain)),
-        .Refund => (Order { refunded: true, ..s.clone() }, .Next(.Plain)),
+        .Refund => {
+            refunds.push(s.charge_key.clone())
+            (Order { refunded: true, ..s.clone() }, .Next(.Plain))
+        }
     }
 }
 
 test "timeout, retry and recovery route live in the handler" {
     let w = shop()?
-    let cases: Vec<(Vec<Bank>, Order)> = [
-        ([], Order { attempts: 1, charged: true }),
-        ([.Slow, .Busy], Order { attempts: 3, charged: true }),
-        ([.Busy, .Declined], Order { attempts: 2, reason: "declined", refunded: true }),
-        ([.Slow, .Slow, .Slow], Order { attempts: 3, reason: "gave up", refunded: true }),
+    let cases: Vec<(Vec<Bank>, u64, Order)> = [
+        ([], 0, Order { attempts: 1, charged: true }),
+        ([.Slow, .Busy], 4, Order { attempts: 3, charged: true }),
+        ([.Busy, .Declined], 1, Order { attempts: 2, reason: "declined", refunded: true }),
+        ([.Slow, .Slow, .Slow], 6, Order { attempts: 3, reason: "gave up", refunded: true }),
     ]
-    for (plan, expected) in cases {
-        provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, Observer.Silent } {
+    for (plan, seconds, expected) in cases {
+        provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, Tries.Memory, Observer.Silent } {
             let keys = Vec<str>.new()
+            let refunds = Vec<str>.new()
+            let start = std.sys.Clock.now()
             let r = w.start_ephemeral("e", Order {})
-            assert w.run_ephemeral<Shop, Order, std.tasks.Cancelled>(mut r) { t, s => trade(t, s, plan, mut keys)? }? == Status.Finished
-            assert r.state() == expected && keys.len() == expected.attempts
+            assert w.run_ephemeral<Shop, Order, std.tasks.Cancelled>(mut r) { t, s => trade(t, s, plan, mut keys, mut refunds)? }? == Status.Finished
+            assert Order { charge_key: "", ..r.state().to_owned() } == expected && keys.len() == expected.attempts
+            assert refunds == (if expected.refunded { [keys[0].clone()] } else { [] })
+            assert std.sys.Clock.now() - start == seconds * 1_000_000_000
             for key in keys { assert key == keys[0] }
         }
     }
 }
 
+test "attempts are counted over restarts, so a step that kills the process ends" {
+    let w = shop()?
+    let cases: Vec<(Vec<Bank>, u64, Order)> = [
+        ([.Crash, .Busy], 2, Order { attempts: 3, charged: true }),
+        ([.Crash, .Crash, .Crash], 4, Order { attempts: 3, reason: "gave up", refunded: true }),
+    ]
+    for (plan, processes, expected) in cases {
+        provide { std.tasks.SimClock, std.tasks.Tasks.Deterministic, Tries.Memory, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+            let keys = Vec<str>.new()
+            let refunds = Vec<str>.new()
+            let started: u64 = 0
+            let status = Option<Status>.None
+            while status is .None && started < 9 {
+                started += 1
+                let r = w.resume<Shop, Order>(thread("t"), "p$started") { _ => true } catch {
+                    Error.Missing => w.start(thread("t"), "p$started", Order {}),
+                    _ => ?
+                }
+                status = try w.run<Shop, Order, std.tasks.Cancelled>(mut r) { t, s => trade(t, s, plan, mut keys, mut refunds)? }
+                if status == Option.Some(Status.Finished) { assert Order { charge_key: "", ..r.state().to_owned() } == expected }
+            }
+            assert status == Option.Some(Status.Finished) && started == processes && keys.len() == 3
+            assert refunds == (if expected.refunded { [keys[0].clone()] } else { [] })
+            for key in keys { assert key == keys[0] }
+        }
+    }
+}
+
+@derive(Copy, Eq) priv enum Crew { Plan, Fetch, Judge, Repair }
+
+@derive(Eq, std.Json) priv enum Found { Count(u64), Lost(str) }
+
+@derive(Eq, std.Json) priv struct Haul { sum: u64 = 0, lost: Vec<str> = [], repaired: bool = false }
+
+priv fn crew() -> Workflow<Crew> fails { blood_graph.Error } {
+    let g = blood_graph.StateGraph {}
+    g.add_node("plan", "Plan", [])
+    g.add_node("fetch", "Fetch", [])
+    g.add_node("judge", "Judge", ["good", "bad"])
+    g.add_node("repair", "Repair", [])
+    g.add_edge(blood_graph.START, "plan")
+    g.fan_out(.Spawned, "plan", "", ["fetch"], "judge")
+    g.branch("judge", "good", blood_graph.END)
+    g.branch("judge", "bad", "repair")
+    g.add_edge("repair", blood_graph.END)
+    let graph = g.compile()?.link<Crew>([
+        blood_graph.Handler { node: "plan", tag: Crew.Plan },
+        blood_graph.Handler { node: "fetch", tag: Crew.Fetch },
+        blood_graph.Handler { node: "judge", tag: Crew.Judge },
+        blood_graph.Handler { node: "repair", tag: Crew.Repair },
+    ])?
+    Workflow { graph, codec: codec("crew"), limit: 9, fields: [blood_graph.Field { name: "found", rule: .Reduced }] }
+}
+
+/// Task 2 works on its second attempt.
+priv fn fetch(index: u64, attempt: u64, broken: Option<u64>) -> u64 fails { Bank } {
+    if broken == Option.Some(index) || (index == 2 && attempt == 1) { fail Bank.Busy }
+    index + 1
+}
+
+test "a worker that gives up is a result, so the others count and the join decides" {
+    let w = crew()?
+    let cases: Vec<(Option<u64>, Haul)> = [(.None, Haul { sum: 6 }), (.Some(1), Haul { sum: 4, lost: ["fetch/1"], repaired: true })]
+    for (broken, expected) in cases {
+        provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+            let r = w.start(thread("t"), "a", Haul {})
+            while true {
+                let status = w.run<Crew, Haul, std.tasks.NoError>(mut r) { t, s =>
+                    match t.tag {
+                        .Plan => (s.clone(), .Next(.Spawn { branch: "", count: 3 })),
+                        .Fetch => (s.clone(), .Next(.Plain)),
+                        .Judge => (s.clone(), .Next(.Branch(if s.lost.len() == 0 { "good" } else { "bad" }))),
+                        .Repair => (Haul { repaired: true, ..s.clone() }, .Next(.Plain)),
+                    }
+                }?
+                if status != .Tasks { break }
+                let b = w.open<Crew, Haul, Found>(r)?
+                let results = Vec<Result<Done<Found>, std.tasks.NoError>>.new()
+                for t in b.next(3)? {
+                    // Record a loss only after the last retry, because the first result is final.
+                    let found = Found.Lost(t.task.clone())
+                    for attempt in 1..=TRIES {
+                        let answer = try fetch(t.index, attempt, broken)
+                        if answer is .Ok(n) {
+                            found = .Count(n)
+                            break
+                        }
+                    }
+                    results.push(.Ok(w.record(t, [blood_graph.Write { field: "found", value: found }])))
+                }
+                assert b.settle(move results)?.len() == 0
+                w.join(mut r, b) { s, write =>
+                    let next = s.clone()
+                    match write.value {
+                        .Count(n) => { next.sum += n }
+                        .Lost(task) => next.lost.push(task.clone()),
+                    }
+                    next
+                }?
+            }
+            assert r.state() == expected
+        }
+    }
+}
+
 /// A signal handler can set the flag from another thread.
-priv fn drive_until(w: Workflow<Count>, mut r: Run<Counter>, stop: std.sync.Atomic<bool>, mut calls: u64) -> Status needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error, Stopping } {
-    w.run<Count, Counter, Stopping>(mut r) { t, s =>
-        if stop.load(.Acquire) { fail Stopping {} }
+priv fn drive_until(w: Workflow<Count>, mut r: Run<Counter>, stop: std.sync.Atomic<bool>, mut calls: u64) -> Status needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+    w.run<Count, Counter, std.tasks.NoError>(mut r) { t, s =>
+        if stop.load(.Acquire) { return (Counter { value: 99, ..s }, .Stop) }
         calls += 1
         if calls == 2 { stop.store(true, .Release) }
         count(t.tag, s)
@@ -94,18 +230,20 @@ priv fn drive_until(w: Workflow<Count>, mut r: Run<Counter>, stop: std.sync.Atom
 
 test "a graceful stop finishes the current step and another process continues" {
     let w = counter(8)?
-    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Observer.Silent } {
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, Recording } {
         let stop = std.sync.Atomic.new(false)
         let calls: u64 = 0
         let r = w.start(thread("t"), "a", Counter { target: 2 })
-        let stopped = try {
-            let _ = drive_until(w, mut r, stop, mut calls)?
-            false
-        } catch {
-            Stopping {} => true,
-            _ => ?
-        }
-        assert stopped && calls == 2
+        assert drive_until(w, mut r, stop, mut calls)? == Status.Stopped && calls == 2
+        // `Stop` drops the state and saves nothing, so the ticket keys stay. The observer sees no failure.
+        let .Some(before) = blood_checkpoint.Checkpointer.latest(thread("t"))? else { fail Error.Missing }
+        assert r.state().value == 1
+        assert drive_until(w, mut r, stop, mut calls)? == Status.Stopped
+        let .Some(after) = blood_checkpoint.Checkpointer.latest(thread("t"))? else { fail Error.Missing }
+        assert before.revision == after.revision && before.revision.number == 3
+        let events = Log.events()
+        assert events[events.len() - 2] == Event.Started { node: "add", step: 2 } && events[events.len() - 1] == Event.Stopped { node: "add", step: 2 }
+        for e in events { assert !(e is .Failed { .. }) }
         let next = w.resume<Count, Counter>(thread("t"), "b") { p => counted(p) }?
         assert next.confirmed.progress.position.outcomes.len() == 2
         assert drive(w, mut next, mut calls)? == Status.Finished && calls == 4 && next.state().value == 2

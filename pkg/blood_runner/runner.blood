@@ -10,8 +10,9 @@ pub struct Workflow<T> {
 
 /// A paused node runs again after its answer, so pause before any effect. `Wait` holds the open pauses of
 /// child graphs. It saves nothing and drops the returned state, so the next `run` finds the same children.
+/// `Stop` also saves nothing: the same node starts again later with the same key. Reply it before any effect.
 @derive(Eq)
-pub enum Reply { Next(blood_graph.Outcome), Pause(str), Wait(Vec<Pause>) }
+pub enum Reply { Next(blood_graph.Outcome), Pause(str), Wait(Vec<Pause>), Stop }
 
 /// `id` is new each time, so an old answer never fits a later pause with the same name.
 @derive(Eq, std.Json)
@@ -23,8 +24,9 @@ pub struct Pause {
 /// - `Paused`: give the answer to `Run.answer`.
 /// - `Waiting`: its children ask. Run again with a handler that gives them the answers.
 /// - `Tasks`: `open` a batch, `join` it and run again.
+/// - `Stopped`: the handler replied `Stop`. All earlier steps are saved.
 @derive(Eq)
-pub enum Status { Finished, Paused(Pause), Waiting(Vec<Pause>), Tasks }
+pub enum Status { Finished, Paused(Pause), Waiting(Vec<Pause>), Tasks, Stopped }
 
 /// - `NotPaused`: nothing is waiting, or a `Wait` has no pause.
 /// - `Unsettled`: earlier work is not confirmed yet. Continue the run first.
@@ -172,7 +174,7 @@ priv fn Run.publish<S: std.Clone>(mut r: Run<S>, place: Place<S>) needs { Observ
     Observer.emit(.Committed { step: place.progress.position.outcomes.len() })
 }
 
-priv enum Stepped<S> { Advance(Place<S>), Wait(Vec<Pause>) }
+priv enum Stepped<S> { Advance(Place<S>), Wait(Vec<Pause>), Stop }
 
 priv fn Workflow.decide<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, r: Run<S>, node: blood_graph.NodeId, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E) -> Stepped<S> needs { Observer } fails { blood_graph.Error, Error, E } {
     let ticket = new_ticket<T, S>(w, r, node, 0)?
@@ -190,6 +192,7 @@ priv fn Workflow.decide<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, r: Run<S>
             if pauses.len() == 0 { fail Error.NotPaused }
             return .Wait(pauses.clone())
         }
+        .Stop => return .Stop,
     }
     Observer.emit(.Proposed { node: node.name(), step, reply })
     .Advance(next)
@@ -202,7 +205,7 @@ priv fn Workflow.step<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut r: Run<
     }
     let ready = try { r.confirmed.cursor.ready()? } catch {
         e => {
-            Observer.emit(.Stopped { step: r.confirmed.progress.position.outcomes.len(), kind: e.kind })
+            Observer.emit(.Blocked { step: r.confirmed.progress.position.outcomes.len(), kind: e.kind })
             fail e
         }
     }
@@ -222,12 +225,16 @@ priv fn Workflow.step<T: std.Clone, S: std.Clone, E>(w: Workflow<T>, mut r: Run<
                     for p in pauses { Observer.emit(.Paused { pause: p.name.clone() }) }
                     .Some(.Waiting(pauses.clone()))
                 }
+                .Stop => {
+                    Observer.emit(.Stopped { node: node.name(), step: r.confirmed.progress.position.outcomes.len() })
+                    .Some(.Stopped)
+                }
             }
         }
     }
 }
 
-/// Continue until END or a pause and save every step before the next handler. After a failed save call it
+/// Continue until END, a pause, a fan-out or a stop, and save every step before the next handler. After a failed save call it
 /// again: it repeats the save, not the handler. If the process died between an effect and its save, the
 /// handler runs again with the same `Ticket.key`.
 pub fn Workflow.run<T: std.Clone, S: std.Json + std.Clone, E>(w: Workflow<T>, mut r: Run<S>, handle: |Ticket<T>, S| -> (S, Reply) from {} fails E) -> Status needs { blood_checkpoint.Checkpointer, Observer } fails { blood_checkpoint.Error, blood_graph.Error, Error, E } {

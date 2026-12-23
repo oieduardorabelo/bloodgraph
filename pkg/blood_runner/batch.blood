@@ -134,9 +134,9 @@ priv fn Batch.owner<T, U>(b: Batch<T, U>, task: str, batch: str, taken: Vec<u64>
     .None
 }
 
-/// Keeps finished results and returns the first error. Tasks without a result can run again.
+/// Keeps finished results and returns every error, in the order of `results`. Tasks without a result can run again.
 /// A set with a wrong result is refused as a whole.
-pub fn Batch.settle<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U>, E>>) -> Option<E> needs { Observer } fails { Error } {
+pub fn Batch.settle<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U>, E>>) -> Vec<E> needs { Observer } fails { Error } {
     if results.len() > b.out() { fail Error.WrongBatch }
     let taken = Vec<u64>.new()
     for result in results {
@@ -146,7 +146,7 @@ pub fn Batch.settle<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U
             taken.push(i)
         }
     }
-    let failure = Option<E>.None
+    let failures = Vec<E>.new()
     let place: u64 = 0
     for result in move results {
         match move result {
@@ -156,7 +156,7 @@ pub fn Batch.settle<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U
                 b.slots[taken[place]] = .Back(result)
                 place += 1
             }
-            .Err(e) => { if failure is .None { failure = .Some(e) } }
+            .Err(e) => failures.push(e),
         }
     }
     for i in 0..b.slots.len() {
@@ -172,7 +172,7 @@ pub fn Batch.settle<T, U, E>(mut b: Batch<T, U>, move results: Vec<Result<Done<U
             }
         }
     }
-    failure
+    failures
 }
 
 /// `apply` gets every write in declared task order. The next `run` saves state and route together.
@@ -191,7 +191,7 @@ pub fn Workflow.join<T, S: std.Clone, U: std.Clone>(w: Workflow<T>, mut r: Run<S
         blood_graph.check_writes(w.fields, writes)?
     } catch {
         e => {
-            Observer.emit(.Stopped { step: b.step, kind: e.kind })
+            Observer.emit(.Blocked { step: b.step, kind: e.kind })
             fail e
         }
     }

@@ -8,6 +8,7 @@ Runs the handlers of a [`blood_graph`](../blood_graph/) and saves every step wit
 | Start, continue | `Workflow.start`, `Workflow.resume`, then `Workflow.run` |
 | Wait for a person | reply `.Pause(name)`, later `Run.answer` |
 | Parallel tasks | `Workflow.open`, `Batch.next`, `Workflow.record`, `Batch.settle`, `Workflow.join` |
+| Stop before a step, continue later | reply `.Stop` |
 | Child graph | `Workflow.enter`. When it asks, reply `.Wait(pauses)` or return `Ticket.wait`. |
 | Next turn of a finished run | `Workflow.again` |
 | See where a run is, without running it | `Workflow.look` |
@@ -19,7 +20,7 @@ Runs the handlers of a [`blood_graph`](../blood_graph/) and saves every step wit
 After a crash between an effect and its save, a handler runs again with the same `Ticket.key`. Send this key to external
 services.
 
-A complete program: [examples/refund](../../examples/refund/main.blood). Timeout, retry and graceful stop:
+A complete program: [examples/refund](../../examples/refund/main.blood). Timeout, retry, lost worker and graceful stop:
 [recipe_tests.blood](recipe_tests.blood). More: [guide](../../docs/guide.md) and [design](../../docs/design.md).
 
 ## Verification

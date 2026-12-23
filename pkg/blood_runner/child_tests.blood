@@ -102,7 +102,8 @@ priv fn book_all(w: Workflow<Leg>, desk: Workflow<Desk>, mut r: Run<Trip>, activ
         if tickets.len() == 0 { break }
         let s = r.state().clone()
         let results = std.tasks.par_map(tickets) { t => attempt(w, desk, t, s, o) }
-        if b.settle(move results)? is .Some(trouble) { return .Some(trouble) }
+        let troubles = b.settle(move results)?
+        if troubles.len() > 0 { return .Some(troubles[0]) }
     }
     w.join(mut r, b) { s, write => add(s, write.value) }?
     .None
@@ -389,7 +390,7 @@ test "waiting workers list their questions and let their siblings finish" {
             if tickets.len() == 0 { break }
             let results = Vec<Result<Done<str>, Trouble>>.new()
             for t in tickets { results.push(.Ok(book_or_wait(w, desk, t, r.state(), o, [])?)) }
-            assert b.settle(move results)? is .None
+            assert b.settle(move results)?.len() == 0
         }
         let asked = b.pauses()
         assert asked.len() == 2 && asked[0].id != asked[1].id
@@ -414,7 +415,7 @@ test "waiting workers list their questions and let their siblings finish" {
             let tickets = open.next(3)?
             let results = Vec<Result<Done<str>, Trouble>>.new()
             for t in tickets { results.push(.Ok(book_or_wait(w, desk, t, again.state(), o, answers)?)) }
-            assert open.settle(move results)? is .None
+            assert open.settle(move results)?.len() == 0
             if open.pauses().len() > 0 {
                 assert open.pauses() == [asked[0].clone()]
                 continue

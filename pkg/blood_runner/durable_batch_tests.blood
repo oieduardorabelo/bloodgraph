@@ -1,6 +1,6 @@
 namespace blood_runner
 
-priv fn wave(w: Workflow<Region>, r: Run<Survey>, mut b: Batch<Region, Update>, down: Option<Region>, mut asked: Vec<str>) -> Option<Down> needs { blood_checkpoint.TaskJournal, Observer } fails { Error } {
+priv fn wave(w: Workflow<Region>, r: Run<Survey>, mut b: Batch<Region, Update>, down: Option<Region>, mut asked: Vec<str>) -> Vec<Down> needs { blood_checkpoint.TaskJournal, Observer } fails { Error } {
     let results = Vec<Result<Done<Update>, Down>>.new()
     for t in b.next(3)? {
         if down == Option.Some(t.tag) {
@@ -29,7 +29,7 @@ test "a restart runs only the tasks without a saved result" {
         assert saved(w, mut r)? == Status.Tasks
         let b = w.open<Region, Survey, Update>(r)?
         let key = b.tickets[1].key.clone()
-        assert wave(w, r, mut b, .Some(.South), mut asked)? == Option.Some(Down { at: .South })
+        assert wave(w, r, mut b, .Some(.South), mut asked)? == [Down { at: .South }]
         assert asked == ["north", "west"]
 
         let again = reopen(w, "b")?
@@ -39,7 +39,7 @@ test "a restart runs only the tasks without a saved result" {
         let events = Log.events()
         assert events[events.len() - 2] == Event.Recovered { node: "north/0", step: 1 }
         assert events[events.len() - 1] == Event.Recovered { node: "west/2", step: 1 }
-        assert wave(w, again, mut rest, .None, mut asked)? is .None
+        assert wave(w, again, mut rest, .None, mut asked)?.len() == 0
         assert asked == ["north", "west", "south"]
         w.join(mut again, rest) { s, u => merge(s, u) }?
         assert saved(w, mut again)? == Status.Finished
@@ -87,7 +87,7 @@ test "a task that could not be saved still joins and says so" {
         let r = w.start(thread("s"), "a", Survey {})
         let _ = saved(w, mut r)?
         let b = w.open<Region, Survey, Update>(r)?
-        assert wave(w, r, mut b, .None, mut asked)? is .None
+        assert wave(w, r, mut b, .None, mut asked)?.len() == 0
         let failures: u64 = 0
         for e in Log.events() { if e == (Event.SaveFailed { step: 1, error: .Unavailable }) { failures += 1 } }
         assert failures == 1
@@ -116,7 +116,7 @@ test "two processes at one fan-out publish one join" {
             ran += 1
             results.push(.Ok(w.record(t, [write("total", .Add(7))])))
         }
-        assert b.settle(move results)? is .None
+        assert b.settle(move results)?.len() == 0
         w.join(mut first, a) { s, u => merge(s, u) }?
         w.join(mut second, b) { s, u => merge(s, u) }?
         let .Some(merged) = second.pending.clone() else { fail Error.Missing }
@@ -272,7 +272,7 @@ test "a wrong write is not saved, so a corrected worker can run again" {
         let b = w.open<Region, Survey, Update>(r)?
         let results = Vec<Result<Done<Update>, Down>>.new()
         for t in b.next(3)? { results.push(.Ok(w.record(t, [write("totla", .Add(1))]))) }
-        assert b.settle(move results)? is .None
+        assert b.settle(move results)?.len() == 0
         let unknown = try {
             w.join(mut r, b) { s, u => merge(s, u) }?
             false

@@ -62,7 +62,7 @@ priv fn advance(command: str, id: str, cents: u64) needs { blood_checkpoint.Chec
     let line = match status {
         .Paused(p) => "waiting for ${p.name}",
         .Finished => "finished",
-        .Waiting(_) | .Tasks => "not used here",
+        .Waiting(_) | .Tasks | .Stopped => "not used here",
     }
     std.sys.Stdio.write_out("$line\n")?
 }

@@ -25,11 +25,11 @@ let run = w.resume<Step, Job>(key, invocation) { _ => true } catch {
 
 - `key` names the run. `invocation` must be new for each process, for example 16 random bytes.
 - The closure can compare the saved state with its route. Return false to refuse the save.
-- `run` continues until the end, a pause or a fan-out, and returns a `Status`.
+- `run` continues until the end, a pause, a fan-out or a stop, and returns a `Status`.
 - After an error from the saver, call `run` again.
 
-A handler gets a `Ticket` and the state. It returns the next state and a reply: `.Next(outcome)`, `.Pause(name)` or
-`.Wait(pauses)`. Send `Ticket.key` with every external effect.
+A handler gets a `Ticket` and the state. It returns the next state and a reply: `.Next(outcome)`, `.Pause(name)`,
+`.Wait(pauses)` or `.Stop`. Send `Ticket.key` with every external effect.
 
 ## Wait for a person
 
@@ -54,11 +54,14 @@ while true {
     let tickets = batch.next(4)?
     if tickets.len() == 0 { break }
     let results = std.tasks.par_map(tickets) { t => count(w, t, run.state().files) }
-    if batch.settle(results)? is .Some(reason) { fail Failed { reason } }
+    let failures = batch.settle(results)?
+    if failures.len() > 0 { fail Failed { reason: std.text.join(failures, ", ") } }
 }
 w.join(mut run, batch) { s, write => Job { words: s.words + write.value, ..s.clone() } }?
 ```
 
+- `settle` keeps the good results and returns all errors of the workers. A failed task can run again. A result that `record`
+  could not save still counts here, and the observer gets `SaveFailed`.
 - `next(4)` hands out at most four tasks at a time.
 - A worker ends with `w.record(ticket, writes)`, which saves its result. `ticket.done(writes)` does not save it.
 - `join` applies the writes in task order. Two writes to one field need the rule `.Reduced`.
@@ -95,8 +98,17 @@ Tests with full code: [turns and migration](../pkg/blood_runner/turn_tests.blood
 
 ## Timeout, retry, stop
 
-These are plain code in a handler. [recipe_tests.blood](../pkg/blood_runner/recipe_tests.blood) has one recipe for each. Use the
-same `Ticket.key` for every attempt.
+These are plain code in your app. [recipe_tests.blood](../pkg/blood_runner/recipe_tests.blood) has a tested recipe for each.
+
+- **Retry:** use the same `Ticket.key` for every attempt, and wait longer each time. Add a random part to the wait when many
+  runs call the same service.
+- **Count over restarts:** save the attempt number by `Ticket.key` in your own database before each call. Then a step that kills
+  its process cannot repeat forever. After the last attempt the effect can still have happened, so check or undo it by its
+  key. Do not put the count into the state of the run: each save there makes a new key.
+- **Lost worker:** a failed task blocks the join. After the last retry, record the failure as its result. Then the join node
+  sees it and chooses the route.
+- **Stop:** when the process must end, reply `.Stop` before any effect. `run` returns `Status.Stopped`, nothing is lost, and
+  another process continues. In a parallel step, let the started tasks finish and do not ask for more.
 
 ## Stream text to a screen
 

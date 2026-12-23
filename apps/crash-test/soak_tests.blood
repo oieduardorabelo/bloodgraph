@@ -203,6 +203,11 @@ priv fn act(plan: Vec<Seg>, kid: blood_runner.Workflow<KidPart>, t: blood_runner
     let i = t.tag.seg
     let next = s.clone()
     let what = "${t.node} ${mark(s, i)}"
+    if chance(risk) {
+        // `Stop` must drop this state.
+        next.log.push(0)
+        return (next, .Stop)
+    }
     if t.tag.role == .Join {
         work_on(t.key, what, risk)?
         next.log.push(mark(s, i))
@@ -271,6 +276,7 @@ priv fn advance(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runne
             }?
         }
         .Paused(p) => r.answer(p) { mut s => s.answer = .Some(7) }?,
+        .Stopped => (),
         .Waiting(open) => { for p in open { answers.push(p.clone()) } }
         .Tasks => {
             let b = w.open<Spot, Tale, u64>(r)?
@@ -286,7 +292,7 @@ priv fn advance(w: blood_runner.Workflow<Spot>, plan: Vec<Seg>, kid: blood_runne
                 let results = Vec<Result<blood_runner.Done<u64>, Boom>>.new()
                 let s = r.state().to_owned()
                 for t in tickets { results.push(try toil(w, plan, kid, t, s, answers, risk)) }
-                if b.settle(move results)? is .Some(e) && chance(50) { fail e }
+                if b.settle(move results)?.len() > 0 && chance(50) { fail Boom {} }
             }
             w.join(mut r, b) { s, write =>
                 let next = s.clone()

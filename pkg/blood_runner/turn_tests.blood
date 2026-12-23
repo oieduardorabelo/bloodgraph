@@ -169,14 +169,8 @@ test "a migration is saved before any handler, also for a finished run" {
             let calls: u64 = 0
             let _ = drive(old, mut r, mut calls)?
             let next = moved(w, "b", true, route)?
-            let finished = try {
-                let _ = w.run<Count, Tally, Stopping>(mut next) { _, _ => fail Stopping {} }?
-                true
-            } catch {
-                Stopping {} => false,
-                _ => ?
-            }
-            assert finished == (route.len() == 3)
+            let status = w.run<Count, Tally, std.tasks.NoError>(mut next) { _, s => (s.clone(), .Stop) }?
+            assert status == (if route.len() == 3 { Status.Finished } else { Status.Stopped })
             let saved = w.resume<Count, Tally>(thread("old"), "c") { _ => true }?
             assert saved.state().note == "moved" && saved.confirmed.progress.position.outcomes.len() == route.len()
         }
