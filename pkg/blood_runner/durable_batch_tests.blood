@@ -289,3 +289,53 @@ priv fn writes_of(done: Done<Update>) -> Vec<blood_graph.Write<Update>> {
     if done.result is .Finished(writes) { return writes.clone() }
     []
 }
+
+@derive(Copy, Eq) priv enum Look { Left, Right, Sum }
+
+priv fn both(limit: u64) -> Workflow<Look> fails { blood_graph.Error } {
+    let g = blood_graph.StateGraph {}
+    g.add_node("left", "Left", [])
+    g.add_node("right", "Right", [])
+    g.add_node("sum", "Sum", [])
+    g.fan_out(.Fixed, blood_graph.START, "", ["left", "right"], "sum")
+    g.add_edge("sum", blood_graph.END)
+    let graph = g.compile()?.link<Look>([
+        blood_graph.Handler { node: "left", tag: Look.Left },
+        blood_graph.Handler { node: "right", tag: Look.Right },
+        blood_graph.Handler { node: "sum", tag: Look.Sum },
+    ])?
+    Workflow { graph, codec: codec("both"), limit, fields: [blood_graph.Field { name: "value", rule: .Reduced }] }
+}
+
+/// Also checks the steps that each ticket has left.
+priv fn drive_both(w: Workflow<Look>, mut r: Run<Counter>) -> Status needs { blood_checkpoint.Checkpointer, Observer, std.test.Asserts } fails { blood_checkpoint.Error, blood_graph.Error, Error } {
+    w.run<Look, Counter, std.tasks.NoError>(mut r) { t, s =>
+        assert t.steps_left == w.limit - 3
+        (s, .Next(.Plain))
+    }?
+}
+
+test "a graph that starts with parallel tasks saves its input first and survives a restart" {
+    let w = both(4)?
+    provide { std.sys.Clock.Fixed, blood_checkpoint.Checkpointer.Memory, blood_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let first = w.start(thread("t"), "a", Counter { value: 1, target: 0 })
+        assert drive_both(w, mut first)? == Status.Tasks
+        let b = w.open<Look, Counter, u64>(first)?
+        let tickets = b.next(1)?
+        assert tickets[0].node == "left" && tickets[0].steps_left == 2
+        let _ = w.record<Look, u64>(tickets[0], [blood_graph.Write { field: "value", value: 10u64 }])
+        let r = w.resume<Look, Counter>(thread("t"), "b") { _ => true }?
+        for turn in 1..=2u64 {
+            assert drive_both(w, mut r)? == Status.Tasks
+            let open = w.open<Look, Counter, u64>(r)?
+            let results = Vec<Result<Done<u64>, std.tasks.NoError>>.new()
+            for t in open.next(2)? { results.push(.Ok(w.record(t, [blood_graph.Write { field: "value", value: 10u64 }]))) }
+            // The first process saved one of the two.
+            assert results.len() == turn
+            assert open.settle(move results)?.len() == 0
+            w.join(mut r, open) { s, write => Counter { value: s.value + write.value, ..s } }?
+            assert drive_both(w, mut r)? == Status.Finished && r.state().value == 1 + 20 * turn
+            if turn == 1 { w.again(mut r) { mut _ => () }? }
+        }
+    }
+}

@@ -108,6 +108,10 @@ test "compile rejects fan-outs a cursor could enter or leave halfway" {
     started.add_node("a", "A", [])
     started.add_node("b", "B", [])
     started.fan_out(.Fixed, START, "", ["a", "b"], END)
+    started.add_edge(START, "a")
+    let uncounted = StateGraph {}
+    uncounted.add_node("a", "A", [])
+    uncounted.fan_out(.Spawned, START, "", ["a"], END)
     let doubled = survey(all())
     doubled.fan_out(.Fixed, "plan", "", ["north", "south", "west"], "merge")
     let branching = StateGraph {}
@@ -122,9 +126,22 @@ test "compile rejects fan-outs a cursor could enter or leave halfway" {
     crowd.add_node("b", "B", [])
     crowd.add_edge(START, "plan")
     crowd.fan_out(.Spawned, "plan", "", ["a", "b"], END)
-    for g in [crowd, empty, twice, itself, entered, looped, extra, left, started, doubled, branching] {
+    for g in [crowd, uncounted, empty, twice, itself, entered, looped, extra, left, started, doubled, branching] {
         assert kind_of(g) == Option.Some(Error.Kind.Topology)
     }
+}
+
+test "a graph can start with a fan-out" {
+    let g = StateGraph {}
+    for t in ["a", "b", "merge"] { g.add_node(t, t, []) }
+    g.fan_out(.Fixed, START, "", ["a", "b"], "merge")
+    g.add_edge("merge", END)
+    let c = g.compile()?
+    assert names(c.start(3))? == ["a", "b"] && moved(c, c.start(1), .Joined(2)) == Option.Some(Error.Kind.Exhausted)
+    let p = c.position(3)
+    let joined = c.record(mut p, c.start(3), .Joined(2))?
+    assert names(joined)? == ["merge"] && names(c.restore(p, 3)?)? == ["merge"]
+    assert mermaid(c).contains("n0 --> n1") && mermaid(c).contains("n0 --> n2")
 }
 
 test "a saved join restores and format 1 stays for graphs without a fan-out" {

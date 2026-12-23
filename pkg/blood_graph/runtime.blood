@@ -39,7 +39,9 @@ priv fn reachable(g: StateGraph, reverse: bool) -> Vec<str> {
 priv fn StateGraph.check_fans(g: StateGraph) fails { Error } {
     for i in 0..g.fans.len() {
         let f = g.fans[i]
-        if f.source == START || f.tasks.len() == 0 || contains(f.tasks, f.join) || (f.kind == .Spawned && f.tasks.len() != 1) {
+        // No handler runs at START, so nothing could give a count there.
+        let uncounted = f.kind == .Spawned && (f.tasks.len() != 1 || f.source == START)
+        if f.tasks.len() == 0 || contains(f.tasks, f.join) || uncounted {
             fail Error { kind: .Topology, reason: "Invalid fan-out from ${f.source}" }
         }
         for j in 0..i {
@@ -145,8 +147,11 @@ priv fn destination(name: str) -> Ready {
     .Node(NodeId { name: name.clone() })
 }
 
+priv fn task_list(f: Fan) -> Ready { .Tasks([NodeId { name: name.clone() } for name in f.tasks]) }
+
 pub fn Compiled.start(c: Compiled, limit: u64) -> Cursor {
-    Cursor { current: destination(find_target(c.graph, START, "") ?? END), remaining: limit }
+    let current = if find_fan(c.graph, START, "") is .Some(f) { task_list(f) } else { destination(find_target(c.graph, START, "") ?? END) }
+    Cursor { current, remaining: limit }
 }
 
 /// Fails with `Exhausted` when the steps left cannot pay for everything that is ready.
@@ -194,16 +199,15 @@ priv fn Compiled.follow(c: Compiled, s: Cursor, outcome: Outcome) -> Cursor fail
             let spawned = fan is .Some(f) && f.kind == .Spawned
             if (outcome is .Spawn { .. }) != spawned { fail Error { kind: .UnknownOutcome, reason: "Only a worker fan-out takes a count, and it always needs one" } }
             if fan is .Some(f) {
-                let tasks = Vec<NodeId>.new()
                 if outcome is .Spawn { count, .. } {
                     // Refuse before allocating the tasks.
                     if count > remaining { fail Error { kind: .Exhausted, reason: "Not enough steps for $count workers" } }
                     if count == 0 { return Cursor { current: destination(f.join), remaining } }
+                    let tasks = Vec<NodeId>.new()
                     for _ in 0..count { tasks.push(NodeId { name: f.tasks[0].clone() }) }
                     return Cursor { current: .Tasks(tasks), remaining }
                 }
-                for name in f.tasks { tasks.push(NodeId { name: name.clone() }) }
-                return Cursor { current: .Tasks(tasks), remaining }
+                return Cursor { current: task_list(f), remaining }
             }
             let .Some(target) = find_target(c.graph, id.name, label) else { fail Error { kind: .UnknownOutcome, reason: "No route for ${id.name} / $label" } }
             Cursor { current: destination(target), remaining }
