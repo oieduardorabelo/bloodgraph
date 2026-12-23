@@ -52,7 +52,7 @@ priv fn run(app: Compiled, move handlers: Vec<Handler<Task>>, mut s: Approval) f
     let cursor = linked.graph().start(8)
     while true {
         let .Some(id) = cursor.next()? else { break }
-        let outcome = dispatch(linked.handler(id)?, mut s)
+        let outcome = dispatch(linked.tag(id)?, mut s)
         cursor = linked.graph().transition(cursor, outcome)?
     }
 }
@@ -92,7 +92,7 @@ test "a renamed display title still restores and links" {
     let linked = approval("Human check")?.link(complete())?
     let cursor = linked.graph().restore(saved)?
     let .Some(id) = cursor.next()? else { fail Error { reason: "Expected a live node" } }
-    assert linked.handler(id)? == Task.Review
+    assert linked.tag(id)? == Task.Review
 }
 
 test "invalid registrations fail before any handler runs" {
@@ -124,9 +124,9 @@ test "a node ID from another graph has no handler" {
     other.add_node("elsewhere", "Elsewhere", [])
     other.add_edge(START, "elsewhere")
     other.add_edge("elsewhere", END)
-    let foreign = other.compile()?.node_id("elsewhere")?
+    let foreign = node_id(other.compile()?, "elsewhere")?
     let refused = try {
-        let _ = linked.handler(foreign)?
+        let _ = linked.tag(foreign)?
         false
     } catch { Error { kind, .. } => kind == .UnknownNode }
     assert refused

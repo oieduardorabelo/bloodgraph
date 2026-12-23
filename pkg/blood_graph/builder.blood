@@ -62,12 +62,6 @@ priv fn find_fan(g: StateGraph, source: str, outcome: str) -> Option<Fan> {
     .None
 }
 
-/// `.None` for a fan-out, because it has no single target.
-pub fn StateGraph.route(g: StateGraph, source: str, outcome: str) -> Option<str> {
-    if find_fan(g, source, outcome).is_some() { return .None }
-    find_target(g, source, outcome)
-}
-
 priv fn find_target(g: StateGraph, source: str, outcome: str) -> Option<str> {
     for e in g.edges {
         if e.source == source && e.outcome == outcome { return .Some(e.target.clone()) }

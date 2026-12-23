@@ -12,8 +12,6 @@ pub struct Compiled {
     priv graph: StateGraph,
 }
 
-pub fn Compiled.definition(c: Compiled) -> StateGraph { c.graph.clone() }
-
 priv fn contains(values: Vec<str>, key: str) -> bool {
     for value in values { if value == key { return true } }
     false
@@ -109,7 +107,7 @@ pub struct NodeId { priv name: str }
 
 pub fn NodeId.name(id: NodeId) -> str { id.name.clone() }
 
-pub fn Compiled.node_id(c: Compiled, name: str) -> NodeId fails { Error } {
+priv fn node_id(c: Compiled, name: str) -> NodeId fails { Error } {
     for n in c.graph.nodes {
         if n.id == name { return NodeId { name: name.clone() } }
     }
@@ -157,7 +155,7 @@ pub fn Compiled.start(c: Compiled, limit: u64) -> Cursor {
 /// Begins at `entry` and not at `START`. Tasks of a fan-out cannot be an entry, because only their step can join them.
 pub fn Compiled.start_at(c: Compiled, entry: str, limit: u64) -> Cursor fails { Error } {
     if entry == START { return c.start(limit) }
-    let id = c.node_id(entry)?
+    let id = node_id(c, entry)?
     for f in c.graph.fans {
         if contains(f.tasks, entry) { fail Error { kind: .Parallel, reason: "$entry is a parallel task" } }
     }

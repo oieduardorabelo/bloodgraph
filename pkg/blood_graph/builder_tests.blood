@@ -8,11 +8,11 @@ test "routes use names independent of node order" {
     g.branch("check", "again", "check")
     g.branch("check", "ok", "finish")
     g.add_edge("finish", END)
-    assert g.route(START, "") == Option.Some("check")
-    assert g.route("check", "again") == Option.Some("check")
-    assert g.route("check", "ok") == Option.Some("finish")
-    assert g.route("check", "unknown") is .None
-    assert g.route("finish", "") == Option.Some(END)
+    assert find_target(g, START, "") == Option.Some("check")
+    assert find_target(g, "check", "again") == Option.Some("check")
+    assert find_target(g, "check", "ok") == Option.Some("finish")
+    assert find_target(g, "check", "unknown") is .None
+    assert find_target(g, "finish", "") == Option.Some(END)
 }
 
 priv fn rejected(g: StateGraph) -> bool {
@@ -117,12 +117,12 @@ test "node IDs round trip and boundaries cannot become handlers" {
     g.add_edge(START, "entry")
     g.add_edge("entry", END)
     let app = g.compile()?
-    let id = app.node_id("entry")?
-    assert app.node_id(id.name())? == id
+    let id = node_id(app, "entry")?
+    assert node_id(app, id.name())? == id
     let invalid: Vec<str> = [START, END, "Display name", "missing"]
     for name in invalid {
         let refused = try {
-            let _ = app.node_id(name)?
+            let _ = node_id(app, name)?
             false
         } catch { Error { .. } => true }
         assert refused
@@ -143,6 +143,6 @@ test "candidate steps preserve the original cursor even on invalid outcomes" {
     assert rejected
     let done = app.transition(original, .Plain)?
     assert done.next()? is .None
-    assert original.next()? == Option.Some(app.node_id("work")?)
+    assert original.next()? == Option.Some(node_id(app, "work")?)
     assert app.transition(original, .Plain)?.next()? is .None
 }

@@ -18,7 +18,7 @@ test "restore a saved loop across equivalent graph builds" {
     let rebuilt = repeating(true)?
     let cursor = rebuilt.restore(saved)?
     assert cursor.remaining() == 1
-    assert cursor.next()? == Option.Some(rebuilt.node_id("task")?)
+    assert cursor.next()? == Option.Some(node_id(rebuilt, "task")?)
     let _ = g.record(mut p, at, .Branch("done"))?
     let end = rebuilt.restore(p)?
     assert end.remaining() == 0

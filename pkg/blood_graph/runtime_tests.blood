@@ -17,7 +17,7 @@ test "callers distinguish invalid topology, node, outcome, exhaustion and comple
     assert topology
     let app = single()?
     let unknown = try {
-        let _ = app.node_id("absent")?
+        let _ = node_id(app, "absent")?
         false
     } catch { Error { kind, .. } => kind == .UnknownNode }
     assert unknown

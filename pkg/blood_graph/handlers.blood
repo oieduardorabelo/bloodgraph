@@ -19,7 +19,7 @@ priv fn position_of<T>(handlers: Vec<Handler<T>>, node: str) -> Option<u64> {
 /// Every node needs exactly one handler.
 pub fn Compiled.link<T>(c: Compiled, move handlers: Vec<Handler<T>>) -> Linked<T> fails { Error } {
     for i in 0..handlers.len() {
-        let id = c.node_id(handlers[i].node)?
+        let id = node_id(c, handlers[i].node)?
         if position_of(handlers, id.name) != Option.Some(i) {
             fail Error { kind: .DuplicateHandler, reason: "Duplicate handler for ${id.name}" }
         }
@@ -42,9 +42,7 @@ priv fn Linked.find<T>(l: Linked<T>, id: NodeId) -> u64 fails { Error } {
     i
 }
 
-pub fn Linked.handler<T>(l: Linked<T>, id: NodeId) -> view T fails { Error } { l.handlers[l.find(id)?].tag }
-
-/// Like `handler`, but the caller owns the tag and can send it to another thread.
+/// The caller owns the tag and can send it to another thread.
 pub fn Linked.tag<T: std.Clone>(l: Linked<T>, id: NodeId) -> T fails { Error } {
     let Handler { tag, .. } = move l.handlers[l.find(id)?].clone()
     tag

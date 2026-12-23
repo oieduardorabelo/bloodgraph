@@ -38,7 +38,7 @@ test "a fan-out makes its tasks ready in declared order and joins once" {
     let c = survey(all()).compile()?
     let first = c.start(5)
     assert names(first)? == ["plan"]
-    assert c.definition().route("plan", "") is .None && c.definition().route("north", "") == Option.Some("merge")
+    assert find_fan(c.graph, "plan", "").is_some() && find_target(c.graph, "north", "") == Option.Some("merge")
     let fanned = c.transition(first, .Plain)?
     assert names(fanned)? == all() && fanned.remaining() == 4
     for early in [Outcome.Plain, Outcome.Joined(2), Outcome.Joined(4), Outcome.Branch("north")] {
