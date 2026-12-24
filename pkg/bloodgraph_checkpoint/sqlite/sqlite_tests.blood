@@ -90,6 +90,57 @@ priv fn tamper(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error }
     let _ = db.exec(sql)?
 }
 
+/// Counts how often the saver reads or locks a file. `next` returns the number before.
+priv shareable service Accesses { fn next() -> u64; }
+
+priv layer Accesses.Counted: Accesses {
+    let seen: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn next() -> u64 {
+        std.sync.Shared.with_mutex(seen, |mut n: u64| -> u64 {
+            n += 1
+            n - 1
+        })
+    }
+}
+
+/// Another process that makes the save file right before read or lock number `at` of the saver.
+priv layer Rival(path: str, at: u64): std.sys.Fs needs { std.sys.Fs, Accesses } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        intrude(path, at)
+        std.sys.Fs.lock(fd, how)?
+    }
+    fn read_at(fd: std.os.Fd, from: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        intrude(path, at)
+        std.sys.Fs.read_at(fd, from, len, mut into)?
+    }
+    ..
+}
+
+/// When the saver holds the lock, the rival gets `Busy` and gives up.
+priv fn intrude(path: str, at: u64) needs { std.sys.Fs, Accesses } {
+    if Accesses.next() == at { let _ = try transact<()>(path) { mut _ => Result<(), Trouble>.Ok(()) } }
+}
+
+test "a save file that another process makes at any moment is not a foreign one" {
+    let path = "/runs.db"
+    for at in 0..1000u64 {
+        provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Accesses.Counted } {
+            // The rival already began: the file has its mode, but no tables.
+            tamper(path, "PRAGMA journal_mode = WAL")?
+            provide { Rival(path, at), Open(path, .{}) } {
+                let saved = try bloodgraph_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("one"))
+                assert saved is .Ok(_)
+            }
+            // The rival never came, so every moment had its turn.
+            if Accesses.next() <= at {
+                assert at > 10
+                return
+            }
+        }
+    }
+    assert false
+}
+
 test "a new layer over the same file sees everything, also the last revision after a delete" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.new()?

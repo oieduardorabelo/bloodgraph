@@ -184,8 +184,11 @@ priv fn change<R: std.Clone>(path: str, body: |mut bsqlite.Database| -> Result<R
 priv fn transact<R>(path: str, body: |mut bsqlite.Database| -> Result<R, Trouble> from {}) -> R needs { std.sys.Fs } fails { Trouble } {
     let db = bsqlite.Database.open_rw_trusted(path) catch { e => fail trouble(e) }
     defer bsqlite.Database.close(move db)
-    // Before the first change, so the file of another program stays as it is.
+    // Before the first change, so the file of another program stays as it is. In one snapshot, because another process can
+    // make the tables meanwhile.
+    script(mut db, "BEGIN")?
     let _ = version(mut db)?
+    script(mut db, "COMMIT")?
     script(mut db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA fullfsync = ON")?
     script(mut db, "BEGIN IMMEDIATE")?
     if version(mut db)? == 0 { script(mut db, "$TABLES PRAGMA user_version = $VERSION")? }
