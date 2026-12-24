@@ -103,6 +103,32 @@ pub layer Open(path: str, options: bloodgraph_checkpoint.Options): bloodgraph_ch
     }
 }
 
+/// Only reads, for lists on a screen: `provide { bloodgraph_checkpoint.sqlite.View("chat.db", .{}) } { .. }`. It does not flush the disk, so it is faster
+/// than `Open` when there is much to read. What it shows can be gone after a power loss, so do nothing outside because of it: read again with `Open`
+/// first. Each write fails with `Disabled`.
+pub layer View(path: str, options: bloodgraph_checkpoint.Options): bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal needs { std.sys.Fs, std.sys.Clock } {
+    fn latest(key: bloodgraph_checkpoint.Key) -> Option<bloodgraph_checkpoint.Record> fails { bloodgraph_checkpoint.Error } {
+        inspect<Option<bloodgraph_checkpoint.Record>>(path, .None) { mut db => try head_of(mut db, key, options.max_bytes) }?
+    }
+    fn keys(thread: str) -> Vec<bloodgraph_checkpoint.Key> fails { bloodgraph_checkpoint.Error } {
+        inspect<Vec<bloodgraph_checkpoint.Key>>(path, []) { mut db => try keys_in(mut db, thread) }?
+    }
+    fn threads() -> Vec<bloodgraph_checkpoint.Thread> fails { bloodgraph_checkpoint.Error } {
+        inspect<Vec<bloodgraph_checkpoint.Thread>>(path, []) { mut db => try threads_in(mut db, options.max_bytes) }?
+    }
+    fn completed(key: bloodgraph_checkpoint.Key, parent: bloodgraph_checkpoint.Revision) -> Vec<bloodgraph_checkpoint.TaskResult> fails { bloodgraph_checkpoint.Error } {
+        inspect<Vec<bloodgraph_checkpoint.TaskResult>>(path, []) { mut db => try completed_in(mut db, options.max_bytes, key, parent) }?
+    }
+    fn failures(key: bloodgraph_checkpoint.Key, parent: bloodgraph_checkpoint.Revision) -> Vec<bloodgraph_checkpoint.Failure> fails { bloodgraph_checkpoint.Error } {
+        inspect<Vec<bloodgraph_checkpoint.Failure>>(path, []) { mut db => try failures_in(mut db, options.max_bytes, key, parent) }?
+    }
+    fn commit(key: bloodgraph_checkpoint.Key, expected: bloodgraph_checkpoint.Head, write_id: str, payload: bloodgraph_checkpoint.Payload) -> bloodgraph_checkpoint.Revision fails { bloodgraph_checkpoint.Error } { fail bloodgraph_checkpoint.Error.Disabled }
+    fn remove(key: bloodgraph_checkpoint.Key, expected: bloodgraph_checkpoint.Revision) fails { bloodgraph_checkpoint.Error } { fail bloodgraph_checkpoint.Error.Disabled }
+    fn record(key: bloodgraph_checkpoint.Key, parent: bloodgraph_checkpoint.Revision, task: str, payload: bloodgraph_checkpoint.Payload) -> bloodgraph_checkpoint.Payload fails { bloodgraph_checkpoint.Error } { fail bloodgraph_checkpoint.Error.Disabled }
+    fn note_failure(key: bloodgraph_checkpoint.Key, parent: bloodgraph_checkpoint.Revision, task: str, attempt: str, reason: Option<str>) fails { bloodgraph_checkpoint.Error } { fail bloodgraph_checkpoint.Error.Disabled }
+    fn forget(key: bloodgraph_checkpoint.Key, before: bloodgraph_checkpoint.Revision) fails { bloodgraph_checkpoint.Error } { fail bloodgraph_checkpoint.Error.Disabled }
+}
+
 priv fn trouble(e: bsqlite.Error) -> Trouble {
     match e {
         .Busy => .Busy,

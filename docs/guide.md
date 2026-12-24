@@ -62,7 +62,8 @@ approve the next question. [agent](../examples/agent/main.blood) does this.
 
 - **Wrong answer:** the node looks at it and replies `.Pause` again, with a hint in the state. The new question has a new ID.
 - **Who waits:** `open_questions(key)` lists the open questions of a run and its children. It needs no workflow, so you can
-  call it for every thread in `Checkpointer.threads()`.
+  call it for every thread in `Checkpointer.threads()`. With many threads in SQLite, do this in a `provide` with
+  `bloodgraph_checkpoint.sqlite.View`, which is much faster. To answer a question, use `Open`.
 - **Breakpoints:** a wrapper around your handler replies `.Stop` before or after the nodes you choose. Look at the state, then
   run on.
 

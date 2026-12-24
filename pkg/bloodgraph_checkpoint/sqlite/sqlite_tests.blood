@@ -163,6 +163,46 @@ test "a new layer over the same file sees everything, also the last revision aft
     }
 }
 
+/// What `run` failed with. Each write of a view must end here with `Disabled`.
+priv fn refused(which: u64, at: bloodgraph_checkpoint.Revision) -> Option<bloodgraph_checkpoint.Error> needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } {
+    try {
+        match which {
+            0 => { let _ = bloodgraph_checkpoint.Checkpointer.commit(key("t"), .At(at), "w9", text("new"))? }
+            1 => bloodgraph_checkpoint.Checkpointer.remove(key("t"), at)?,
+            2 => { let _ = bloodgraph_checkpoint.TaskJournal.record(key("t"), at, "a", text("new"))? }
+            3 => bloodgraph_checkpoint.TaskJournal.note_failure(key("t"), at, "b", "1", .None)?,
+            _ => bloodgraph_checkpoint.TaskJournal.forget(key("t"), at)?,
+        }
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "a view reads what others save, and refuses each write" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("runs.db")?
+        provide { View(path, .{}) } { assert bloodgraph_checkpoint.Checkpointer.threads()? == [] && !std.sys.Fs.exists(path)? }
+        provide { Open(path, .{}) } {
+            let one = bloodgraph_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("one"))?
+            let _ = bloodgraph_checkpoint.TaskJournal.record(key("t"), one, "a", text("done"))?
+            bloodgraph_checkpoint.TaskJournal.note_failure(key("t"), one, "b", "1", .Some("why"))?
+            let threads = bloodgraph_checkpoint.Checkpointer.threads()?
+            let failures = bloodgraph_checkpoint.TaskJournal.failures(key("t"), one)?
+            provide { View(path, .{}) } {
+                for which in 0u64..5 { assert refused(which, one) == .Some(bloodgraph_checkpoint.Error.Disabled) }
+                assert bloodgraph_checkpoint.Checkpointer.latest(key("t"))? is .Some(r) && r.revision == one && r.payload == text("one")
+                assert bloodgraph_checkpoint.Checkpointer.threads()? == threads && threads.len() == 1
+                assert bloodgraph_checkpoint.Checkpointer.keys("t")? == [key("t")]
+                assert bloodgraph_checkpoint.TaskJournal.completed(key("t"), one)?.len() == 1
+                assert bloodgraph_checkpoint.TaskJournal.failures(key("t"), one)? == failures && failures.len() == 1
+            }
+            let two = bloodgraph_checkpoint.Checkpointer.commit(key("t"), .At(one), "w2", text("two"))?
+            provide { View(path, .{}) } { assert bloodgraph_checkpoint.Checkpointer.latest(key("t"))? is .Some(r) && r.revision == two }
+        }
+    }
+}
+
 test "changed rows, other versions, foreign files and large payloads are refused" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let tmp = std.r#test.TempDir.new()?
@@ -301,6 +341,36 @@ test "a record saved without history leaves the older ones alone" {
             }
         }
         provide { Open(path, .{ retention: .All }) } { assert bloodgraph_checkpoint.History.list(key("t"), .None, 9)? == [made[2], made[0]] }
+    }
+}
+
+/// Writes, flushes and renames since the last call.
+priv fn disk_steps() -> u64 needs { std.sim.Disk } fails { std.sys.IoError } {
+    let now = std.sim.Disk.run(.CutState)?
+    let _ = std.sim.Disk.run(.Cut { at: 0, before: true })?
+    if now is .Cut { edges, .. } { edges } else { 0 }
+}
+
+priv fn read_all(at: bloodgraph_checkpoint.Revision) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal } fails { bloodgraph_checkpoint.Error } {
+    let _ = bloodgraph_checkpoint.Checkpointer.latest(key("t"))?
+    let _ = bloodgraph_checkpoint.Checkpointer.keys("t")?
+    let _ = bloodgraph_checkpoint.Checkpointer.threads()?
+    let _ = bloodgraph_checkpoint.TaskJournal.completed(key("t"), at)?
+    let _ = bloodgraph_checkpoint.TaskJournal.failures(key("t"), at)?
+}
+
+test "a view does not wait for the disk, and the saver flushes in each read" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs } {
+        let _ = disk_steps()?
+        provide { Open("/saves/runs.db", .{}) } {
+            let one = bloodgraph_checkpoint.Checkpointer.commit(key("t"), .Missing, "w1", text("one"))?
+            let _ = disk_steps()?
+            read_all(one)?
+            let safe = disk_steps()?
+            provide { View("/saves/runs.db", .{}) } { read_all(one)? }
+            // The rest is the bookkeeping of SQLite.
+            assert disk_steps()? + 5 == safe
+        }
     }
 }
 

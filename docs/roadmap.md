@@ -24,6 +24,7 @@ December 2026.
 
 - [x] Every step is saved before the next one starts
 - [x] Results of finished parallel tasks survive a crash
+- [x] A fast read-only view of the SQLite saver, for lists
 - [x] List threads, look at a run, see its open tasks, delete a thread
 - [x] Savers for memory, files and SQLite on one contract
 - [x] Find the runs that wait for a person, and their questions
