@@ -55,7 +55,7 @@ pub enum Permit<A> { Mine { again: bool }, Waits(Pause), Refused(A), Taken }
 /// Call it right before the effect: `w.claim_or_ask<Step, Payment, Verdict>(t, "pay", payment) { a => a == .Repeat }`.
 pub fn Workflow.claim_or_ask<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, question: Q, repeat: |A| -> bool from {}) -> Permit<A> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let .Unsure { number, .. } = w.claim(t, name)? else { return .Mine { again: false } }
-    // With `claim@` no other question can have this name, and with the number an old answer never allows a new repeat.
+    // `claim@` keeps it apart from the questions of the app, and with the number an old answer never allows a new repeat.
     match w.ask<T, Q, A>(t, "$CLAIM$name $number", question)? {
         .Open(pause) => .Waits(pause.clone()),
         .Answered(a) => {

@@ -32,7 +32,14 @@ pub fn Workflow.enter<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t: Tick
     let .Some(head) = saved_head(key)? else { return start_run(child, key, child_id(parts), p.run, state) }
     // A retry has the same step. The head keeps its write IDs apart from the first try.
     parts.push("${head.revision.number}")
-    child.resume<T, S>(key, child_id(parts), consistent)?
+    resume_own<T, S>(child, key, child_id(parts), p.run, consistent)?
+}
+
+/// A child that a lost or half deleted run left is not for a new one.
+priv fn resume_own<T, S: std.Json + std.Clone>(child: Workflow<T>, key: bloodgraph_checkpoint.Key, id: str, run: str, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
+    let r = child.resume<T, S>(key, id, consistent)?
+    if r.confirmed.progress.run != run { fail Error { kind: .Save(.Incompatible) } }
+    r
 }
 
 /// Not the form of a `visit_path`, so it can never be one.
@@ -52,6 +59,7 @@ priv fn memory_key(parent: bloodgraph_checkpoint.Key, name: str) -> bloodgraph_c
 /// - `NotFinished`: an earlier step left its turn open. Finish it with `resume` under the key of the child.
 /// - `Shared`: another task of this step has the child. Give each task its own name.
 /// - `Conflict`: a later step already entered it, so this process is late.
+/// - `Save(.Incompatible)`: another run left it, for example after a delete that stopped halfway. Repeat `delete_thread`.
 ///
 /// A fork of the parent starts with an empty memory.
 pub fn Workflow.enter_again<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t: Ticket<P>, name: str, move first: S, update: |mut S| -> () from {}, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
@@ -61,7 +69,7 @@ pub fn Workflow.enter_again<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t
     let parts: Vec<str> = [t.step.clone(), t.task.clone(), name.clone()]
     let r = if saved_head(key)? is .Some(head) {
         parts.push("${head.revision.number}")
-        let r = child.resume<T, S>(key, child_id(parts), consistent)?
+        let r = resume_own<T, S>(child, key, child_id(parts), p.run, consistent)?
         // Every save of such a child has its caller.
         let .Some(last) = r.confirmed.progress.caller.clone() else { fail Error { kind: .Save(.Incompatible) } }
         if last == caller { return r }

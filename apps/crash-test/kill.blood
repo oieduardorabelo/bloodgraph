@@ -56,9 +56,12 @@ priv fn undisturbed(program: str, saver: str, folder: str) -> Whole needs { std.
     Whole { keys, ns }
 }
 
+priv fn parts_of(key: str) -> Vec<str> fails { Broken } { std.json.decode<Vec<str>>(key) catch { std.json.Bad { .. } => fail Broken { reason: "strange key $key" } } }
+
 /// Every run has its own first part, the rest says which step it is.
+priv fn run_of(key: str) -> str fails { Broken } { parts_of(key)?[0].clone() }
 priv fn without_run(key: str) -> str fails { Broken } {
-    let parts = std.json.decode<Vec<str>>(key) catch { std.json.Bad { .. } => fail Broken { reason: "strange key $key" } }
+    let parts = parts_of(key)?
     std.json.encode(parts.slice(1, parts.len()))
 }
 
@@ -116,7 +119,10 @@ priv fn check_end(program: str, saver: str, folder: str, keys: Vec<str>) needs {
     unique.dedup()
     let steps = [without_run(k)? for k in unique]
     steps.sort()
-    // Equal lengths prove that no restart changed the run in a key.
+    let runs = [run_of(k)? for k in unique]
+    runs.sort()
+    runs.dedup()
+    if runs.len() != 1 { fail Broken { reason: "the keys name ${runs.len()} runs" } }
     if steps != keys { fail Broken { reason: "the effect keys differ from an undisturbed run" } }
     let faults = lines_of("$folder/faults")?
     if faults.len() > 0 { fail Broken { reason: "a worker failed: ${faults[0]}" } }

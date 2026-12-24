@@ -15,6 +15,8 @@ pub enum Asked<A> { Open(Pause), Answered(A) }
 /// Either `pause` or `answer` is set.
 @derive(std.Json)
 priv struct Inquiry<Q, A> {
+    /// `Progress.run` of the run that asked.
+    run: str,
     pause: Option<Pause>,
     question: Q,
     answer: Option<A>,
@@ -36,7 +38,7 @@ priv fn Workflow.question_key<T>(w: Workflow<T>, t: Ticket<T>, name: str) -> blo
 pub fn Workflow.ask<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, question: Q) -> Asked<A> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let key = w.question_key(t, name)?
     let .Some(record) = saved_head(key)? else { return w.put_question<T, Q, A>(t, name, .Missing, question)? }
-    unpack<Inquiry<Q, A>>(codec_beside(w, "question"), record.payload)?.asked()?
+    w.own_question<T, Q, A>(t, record)?.asked()?
 }
 
 /// After the answer `wrong`: ask the same person again, for example with a hint in the data. The new question has a new
@@ -45,9 +47,16 @@ pub fn Workflow.ask<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Work
 pub fn Workflow.ask_again<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, wrong: A, question: Q) -> Asked<A> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let key = w.question_key(t, name)?
     let .Some(record) = saved_head(key)? else { fail Error { kind: .Missing } }
-    let now = unpack<Inquiry<Q, A>>(codec_beside(w, "question"), record.payload)?.asked()?
+    let now = w.own_question<T, Q, A>(t, record)?.asked()?
     if !(now is .Answered(a) && std.json.encode(a) == std.json.encode(wrong)) { return now }
     w.put_question<T, Q, A>(t, name, .At(record.revision), question)?
+}
+
+/// An answer that a lost run left must not allow something in a new one.
+priv fn Workflow.own_question<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, record: bloodgraph_checkpoint.Record) -> Inquiry<Q, A> fails { Error } {
+    let saved = unpack<Inquiry<Q, A>>(codec_beside(w, "question"), record.payload)?
+    if saved.run != own_parent(w, t)?.run { fail Error { kind: .Save(.Incompatible) } }
+    saved
 }
 
 priv fn Workflow.put_question<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Workflow<T>, t: Ticket<T>, name: str, head: bloodgraph_checkpoint.Head, question: Q) -> Asked<A> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
@@ -55,13 +64,13 @@ priv fn Workflow.put_question<T, Q: std.Json + std.Clone, A: std.Json + std.Clon
     let number: u64 = if head is .At(revision) { revision.number } else { 0 }
     // The step holds the run ID, so a question that was deleted and asked again gets another ID.
     let id = child_id([t.step.clone(), t.task.clone(), name.clone(), "$number"])
-    let next = Inquiry<Q, A> { pause: .Some(Pause { name: name.clone(), id: id.clone() }), question: question.clone(), answer: .None }
+    let next = Inquiry<Q, A> { run: own_parent(w, t)?.run.clone(), pause: .Some(Pause { name: name.clone(), id: id.clone() }), question: question.clone(), answer: .None }
     let payload = pack(codec_beside(w, "question"), next)?
     let _ = bloodgraph_checkpoint.Checkpointer.commit(key, head, id, payload) catch {
         // Another process of this run asked first. Its question counts.
         bloodgraph_checkpoint.Error.Conflict => {
             let .Some(first) = saved_head(key)? else { fail Error { kind: .Save(.Conflict) } }
-            return unpack<Inquiry<Q, A>>(codec_beside(w, "question"), first.payload)?.asked()?
+            return w.own_question<T, Q, A>(t, first)?.asked()?
         }
         e => fail from_saver(e),
     }
@@ -86,7 +95,7 @@ pub fn Workflow.reply<T, Q: std.Json + std.Clone, A: std.Json + std.Clone>(w: Wo
     let codec = codec_beside(w, "question")
     let saved = unpack<Inquiry<Q, A>>(codec, record.payload)?
     let _ = saved.asked()?
-    let payload = pack(codec, Inquiry<Q, A> { pause: .None, question: saved.question.clone(), answer: .Some(answer.clone()) })?
+    let payload = pack(codec, Inquiry<Q, A> { run: saved.run.clone(), pause: .None, question: saved.question.clone(), answer: .Some(answer.clone()) })?
     // Fits only an answer to this one question.
     let write_id = "reply/${q.pause.id}"
     if saved.pause != Option.Some(q.pause.clone()) {

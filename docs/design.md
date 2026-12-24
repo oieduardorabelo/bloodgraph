@@ -24,8 +24,11 @@ must use the key to ignore the repeat. For a service that cannot, see [Claims](#
 `Ticket.key` holds the run, the thread, the path of the child graph, the last saved revision and the task. The run is the `id`
 that `start` got. It is saved as `Progress.run`, so every later process finds it.
 
-- **Same run:** `resume`, `again`, `migrate` and all child graphs keep it. When only the save of a child gets lost, the child repeats
-  its effects with the same keys.
+- **Same run:** `resume`, `again`, `migrate` and all child graphs keep it. When only the save of a child from `enter` gets lost, the
+  child repeats its effects with the same keys. One from `enter_again` counts its turns from the start again, so a later turn can get
+  the key of an old one.
+- **Other run:** a child or a question that another run left is refused with `Incompatible`, so an old approval never counts for a new
+  run.
 - **New run:** each `start` and each `fork`.
 - **Saver keys do not hold it.** So a thread has the same place in every save file.
 

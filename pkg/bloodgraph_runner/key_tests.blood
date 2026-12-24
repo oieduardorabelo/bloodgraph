@@ -162,3 +162,48 @@ test "a child graph is a part of the run of its parent" {
         for key in keys { assert key.starts_with("[\"a\",") }
     }
 }
+
+@derive(Copy, Eq) priv enum Left { Child, Memory, Question }
+
+priv fn go_over(w: Workflow<Solo>, child: Workflow<Clerk>, what: Left, id: str, left: Vec<(bloodgraph_checkpoint.Key, bloodgraph_checkpoint.Payload)>) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
+    let r = w.start(thread("t"), id, Trip { stops: [] })
+    let _ = w.run<Solo, Trip, Error>(mut r) { t, s =>
+        // After the first save of the run, because in memory all keys share one count of revisions.
+        for (key, payload) in left { let _ = bloodgraph_checkpoint.Checkpointer.commit(key, .Missing, "copy", payload) catch { e => fail from_saver(e) } }
+        match what {
+            .Child | .Memory => {
+                let c = if what == .Child { child.enter<Solo, Clerk, Notes>(t, "clerk", Notes {}) { _ => true }? } else { child.enter_again<Solo, Clerk, Notes>(t, "clerk", Notes {}, { mut n => n.heard.push(id.clone()) }) { _ => true }? }
+                let _ = child.run<Clerk, Notes, std.tasks.NoError>(mut c) { _, n => (n.clone(), .Next(.Plain)) }?
+            }
+            .Question => {
+                if w.ask<Solo, str, bool>(t, "pay", "Pay?")? is .Open(p) { return (s.clone(), .Wait([p.clone()])) }
+            }
+        }
+        (s.clone(), .Next(.Plain))
+    }?
+}
+
+test "a new run refuses the child, the memory and the approval that a lost run left" {
+    let w = solo()?
+    let child = clerk()?
+    for what in [Left.Child, .Memory, .Question] {
+        let left = Vec<(bloodgraph_checkpoint.Key, bloodgraph_checkpoint.Payload)>.new()
+        provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+            go_over(w, child, what, "a", [])?
+            if what == .Question { w.reply<Solo, str, bool>(open_questions(thread("t"))?[0], true)? }
+            for key in bloodgraph_checkpoint.Checkpointer.keys("t")? {
+                if key.scope.len() > 0 && bloodgraph_checkpoint.Checkpointer.latest(key)? is .Some(record) { left.push((key.clone(), record.payload.clone())) }
+            }
+        }
+        assert left.len() == 1
+        for id in ["a", "b"] {
+            provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+                let refused = try {
+                    go_over(w, child, what, id, left)?
+                    false
+                } catch { Error { kind: .Save(.Incompatible) } => true, _ => ? }
+                assert refused == (id == "b")
+            }
+        }
+    }
+}
