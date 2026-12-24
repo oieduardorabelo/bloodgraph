@@ -17,8 +17,11 @@ priv fn expected() -> Report {
     Report { sum, revisions: REVISIONS }
 }
 
-/// Grows a little with each kill, so that a slow machine also gets to the last round.
-priv fn delay_ns(run: u64, attempt: u64) -> u64 { (30 + attempt * 3 + (run * 53 + attempt * 97) % 151) * 1_000_000 }
+/// Between 3 and 18 percent of an undisturbed run, so that a fast machine gets as many kills as a slow one. It grows a little with
+/// each kill, so that the last round comes too.
+priv fn delay_ns(whole_ns: u64, run: u64, attempt: u64) -> u64 { whole_ns / 1000 * (30 + attempt * 3 + (run * 53 + attempt * 97) % 151) }
+
+priv struct Whole { keys: Vec<str>, ns: u64 }
 
 priv enum End { Killed, Lost, Done(str) }
 
@@ -41,24 +44,27 @@ priv fn lines_of(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoE
 
 priv fn effects_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { lines_of("$folder/effects")? }
 
-priv fn undisturbed(program: str, saver: str, folder: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Broken } {
+priv fn undisturbed(program: str, saver: str, folder: str) -> Whole needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Broken } {
     std.sys.Fs.make_dir_all(folder)?
+    let start = std.sys.Clock.now()
     let end = launch(program, ["run", folder.clone(), "only", saver.clone()], 0)?
     if !finished(end) { fail Broken { reason: "the undisturbed run is wrong" } }
+    let ns = std.sys.Clock.now() - start
     let keys = effects_in(folder)?
     keys.sort()
-    keys
+    Whole { keys, ns }
 }
 
 /// Kills one durable run at random moments until it finishes. Returns the kills, the repeated effects, how many
 /// effects came before the last start, and how often a payment was in doubt.
-priv fn survive(program: str, saver: str, folder: str, run: u64, keys: Vec<str>) -> (u64, u64, u64, u64) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Broken } {
+priv fn survive(program: str, saver: str, folder: str, run: u64, whole: Whole) -> (u64, u64, u64, u64) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed, Broken } {
     let wanted = "${std.json.encode(expected())}\n"
+    let keys = whole.keys.clone()
     let kills: u64 = 0
     let before: u64 = 0
     while true {
         before = effects_in(folder)?.len()
-        let limit = if kills < KILLS { delay_ns(run, kills) } else { 0 }
+        let limit = if kills < KILLS { delay_ns(whole.ns, run, kills) } else { 0 }
         match launch(program, ["run", folder.clone(), "$kills", saver.clone()], limit)? {
             .Killed => kills += 1,
             .Lost => fail Broken { reason: "a conflict without another process" },
@@ -113,12 +119,12 @@ priv fn check_end(program: str, saver: str, folder: str, keys: Vec<str>) needs {
     if !finished(again) || effects_in(folder)?.len() != effects.len() { fail Broken { reason: "the finished run worked again" } }
 }
 
-priv fn report(program: str, saver: str, root: str, run: u64, keys: Vec<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+priv fn report(program: str, saver: str, root: str, run: u64, whole: Whole) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
     let folder = "$root/$saver-$run"
     try {
         std.sys.Fs.make_dir_all(folder)?
-        let (kills, repeated, early, doubts) = survive(program, saver, folder, run, keys)?
-        Result<str, str>.Ok("$saver run $run: ok after $kills kills, spread over ${early} of ${keys.len()} effects, $repeated repeated with known keys, $doubts payments in doubt and none repeated")
+        let (kills, repeated, early, doubts) = survive(program, saver, folder, run, whole)?
+        Result<str, str>.Ok("$saver run $run: ok after $kills kills, spread over ${early} of ${whole.keys.len()} effects, $repeated repeated with known keys, $doubts payments in doubt and none repeated")
     } catch {
         Broken { reason } => .Err("$saver run $run: $reason"),
         std.sys.IoError { kind, .. } => .Err("$saver run $run: $kind"),
@@ -126,15 +132,15 @@ priv fn report(program: str, saver: str, root: str, run: u64, keys: Vec<str>) ->
     }
 }
 
-priv fn kill_runs(saver: str, runs: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Broken } {
+priv fn kill_runs(saver: str, runs: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, Broken } {
     let program = std.sys.Process.self_path()?
     let tmp = std.r#test.TempDir.with_prefix("crash-test")?
     defer std.r#test.TempDir.close_quiet(move tmp)
     let root = tmp.path().clone()
-    let keys = undisturbed(program, saver, "$root/undisturbed")?
+    let whole = undisturbed(program, saver, "$root/undisturbed")?
     let numbers = [n for n in 1..=runs]
     let failed: u64 = 0
-    let results = std.tasks.par_map(numbers) { n => report(program, saver, root, n, keys) }
+    let results = std.tasks.par_map(numbers) { n => report(program, saver, root, n, whole) }
     for result in results {
         match result {
             .Ok(line) => { std.sys.Stdio.write_out("$line\n")? }

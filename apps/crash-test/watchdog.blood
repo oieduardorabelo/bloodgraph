@@ -67,7 +67,7 @@ priv fn watch_runs(saver: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, s
     let tmp = std.r#test.TempDir.with_prefix("watch-test")?
     defer std.r#test.TempDir.close_quiet(move tmp)
     let root = tmp.path().clone()
-    let keys = undisturbed(program, saver, "$root/undisturbed")?
+    let keys = undisturbed(program, saver, "$root/undisturbed")?.keys
     let some = "$root/some"
     let always = "$root/always"
     std.sys.Fs.make_dir_all(some)?
