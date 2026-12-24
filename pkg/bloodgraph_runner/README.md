@@ -23,7 +23,7 @@ Runs the handlers of a [`bloodgraph`](../bloodgraph/) and saves every step with 
 | Watch steps | a layer for `Observer`, or `Observer.Silent` |
 
 After a crash between an effect and its save, a handler runs again with the same `Ticket.key`. Send this key to external
-services.
+services. It starts with the `id` of `start`, so give each run a new one, for example 16 random bytes.
 
 A complete program: [examples/refund](../../examples/refund/main.blood). Timeout, retry, lost worker and graceful stop:
 [recipe_tests.blood](recipe_tests.blood). More: [guide](../../docs/guide.md) and [design](../../docs/design.md).

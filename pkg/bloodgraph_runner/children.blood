@@ -29,7 +29,7 @@ pub fn Workflow.enter<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t: Tick
     let .Some(p) = t.parent.clone() else { fail Error { kind: .WrongMode } }
     let key = child_key_of(p, t.task, name)
     let parts: Vec<str> = [t.step.clone(), t.task.clone(), name.clone()]
-    let .Some(head) = saved_head(key)? else { return child.start(key, child_id(parts), state) }
+    let .Some(head) = saved_head(key)? else { return start_run(child, key, child_id(parts), p.run, state) }
     // A retry has the same step. The head keeps its write IDs apart from the first try.
     parts.push("${head.revision.number}")
     child.resume<T, S>(key, child_id(parts), consistent)?
@@ -69,7 +69,7 @@ pub fn Workflow.enter_again<P, T, S: std.Json + std.Clone>(child: Workflow<T>, t
         if last.revision == caller.revision { fail Error { kind: .Shared } }
         child.again(mut r) { mut _ => () }?
         r
-    } else { child.start(key, child_id(parts), first) }
+    } else { start_run(child, key, child_id(parts), p.run, first) }
     begin_turn(mut r, caller, update)?
     r
 }

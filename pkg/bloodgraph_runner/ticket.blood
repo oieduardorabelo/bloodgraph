@@ -7,7 +7,8 @@ pub struct Ticket<T> {
     pub index: u64,
     /// Unique within one step.
     pub task: str,
-    /// The same after a restart of a durable run. Send it to external services as an idempotency key.
+    /// The same after a restart of a durable run, and other in every other run. Send it to external services as an idempotency
+    /// key. It starts with the `id` of `start`. A restored backup repeats keys.
     pub key: str,
     /// Steps that remain after this node, or after all tasks of this parallel step. With 0 the run can only go to END.
     pub steps_left: u64,
@@ -35,6 +36,7 @@ priv fn note_try<T>(t: Ticket<T>, reason: Option<str>) needs { bloodgraph_checkp
 }
 
 priv struct Parent {
+    run: str,
     key: bloodgraph_checkpoint.Key,
     revision: bloodgraph_checkpoint.Revision,
     identity: bloodgraph_checkpoint.Identity,
@@ -53,7 +55,7 @@ priv fn Parent.push_to(p: Parent, mut parts: Vec<str>) {
 }
 
 priv fn parent_of<S>(r: Run<S>) -> Option<Parent> {
-    if r.mode is .Durable { key, head: .At(revision), .. } { return .Some(Parent { key: key.clone(), revision, identity: r.identity.clone() }) }
+    if r.mode is .Durable { key, head: .At(revision), .. } { return .Some(Parent { run: r.confirmed.progress.run.clone(), key: key.clone(), revision, identity: r.identity.clone() }) }
     .None
 }
 
@@ -65,7 +67,10 @@ priv fn new_ticket<T: std.Clone, S>(w: Workflow<T>, r: Run<S>, id: bloodgraph.No
     let cost: u64 = if cursor.ready()? is .Tasks(tasks) { tasks.len() } else { 1 }
     let parts = Vec<str>.new()
     match parent {
-        .Some(p) => { p.push_to(mut parts) }
+        .Some(p) => {
+            parts.push(p.run.clone())
+            p.push_to(mut parts)
+        }
         .None => { parts.push(step.clone()) }
     }
     let task = task_name(id.name(), index)

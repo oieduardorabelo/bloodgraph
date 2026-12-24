@@ -1,0 +1,164 @@
+namespace bloodgraph_runner
+
+test "a run in a new save file has other keys" {
+    let w = counter(8)?
+    let keys = Vec<str>.new()
+    for id in ["a", "b"] {
+        provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+            let r = w.start(thread("t"), id, Counter { target: 2 })
+            let _ = w.run<Count, Counter, std.tasks.NoError>(mut r) { t, s =>
+                assert !keys.contains(t.key)
+                keys.push(t.key.clone())
+                count(t.tag, s)
+            }?
+        }
+    }
+    assert keys.len() == 8
+}
+
+test "a new save file does not lose writes to a store that stayed" {
+    let w = counter(8)?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Store.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        for id in ["a", "b"] {
+            provide { bloodgraph_checkpoint.Checkpointer.Memory } {
+                let r = w.start(thread("t"), id, Counter { target: 1 })
+                let _ = w.run<Count, Counter, bloodgraph_checkpoint.Error>(mut r) { t, s =>
+                    if t.tag == .Add { bloodgraph_checkpoint.Store.update<u64>(["users"], "visits", 0, t.key) { n => n + 1 }? }
+                    count(t.tag, s)
+                }?
+            }
+        }
+        let .Some(i) = bloodgraph_checkpoint.Store.get(["users"], "visits")? else { fail Error { kind: .Missing } }
+        assert i.read<u64>()? == 2
+    }
+}
+
+test "an answer from an old save file does not fit a new one" {
+    let w = payment()?
+    let asked = Vec<Pause>.new()
+    for id in ["a", "b"] {
+        provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+            let sends: u64 = 0
+            let r = w.start(thread("pay"), id, Payment { payee: "Ada" })
+            assert drive_payment(w, mut r, true, mut sends)? is .Paused(_)
+            asked.push(waiting(r)?)
+        }
+    }
+    assert asked[0].name == asked[1].name && asked[0].id != asked[1].id
+}
+
+test "a run keeps its name over restarts, turns and migrations, and a fork gets its own" {
+    let w = counter(8)?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.History.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let calls: u64 = 0
+        let r = w.start(thread("t"), "a", Counter { target: 1 })
+        let _ = drive(w, mut r, mut calls)?
+        let next = w.resume<Count, Counter>(thread("t"), "b") { _ => true }?
+        w.again(mut next) { mut s => s.target = 2 }?
+        let _ = drive(w, mut next, mut calls)?
+        assert w.look<Count, Counter>(thread("t")) { _ => true }?.progress.run == "a"
+        let v2 = w.migrate<Count, Counter, Counter>(thread("t"), "c", w.codec, { p => w.progress(p.state, "add", [], .None) }) { _ => true }?
+        let _ = drive(w, mut v2, mut calls)?
+        let now = w.look<Count, Counter>(thread("t")) { _ => true }?
+        assert now.progress.run == "a"
+        let f = w.fork<Count, Counter>(Origin { key: thread("t"), revision: now.revision }, thread("f"), "d", { mut _ => () }) { _ => true }?
+        let _ = drive(w, mut f, mut calls)?
+        assert w.look<Count, Counter>(thread("f")) { _ => true }?.progress.run == "d"
+    }
+}
+
+test "steps of a child, its questions and its memory get other keys in a new save file" {
+    let w = solo()?
+    let child = clerk()?
+    let effects = Vec<str>.new()
+    let asked = Vec<str>.new()
+    for id in ["a", "b"] {
+        provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+            let r = w.start(thread("t"), id, Trip { stops: [] })
+            assert drive_teller(w, child, mut r, true, false, mut effects)? is .Waiting(_)
+            for q in open_questions(thread("t"))? { asked.push(q.pause.id.clone()) }
+            let later = w.resume<Solo, Trip>(thread("t"), "$id again") { _ => true }?
+            assert drive_teller(w, child, mut later, true, true, mut effects)? == Status.Finished
+        }
+    }
+    assert effects.len() == 4 && asked.len() == 2 && asked[0] != asked[1]
+    for i in 0..4u64 { assert effects[i].starts_with(if i < 2 { "[\"a\"," } else { "[\"b\"," }) }
+}
+
+test "after a crash at the first save the run has the name that was saved" {
+    let w = counter(8)?
+    for fault in [bloodgraph_checkpoint.Fault.BeforeCommit, .LostAcknowledgement] {
+        provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, bloodgraph_checkpoint.Checkpointer.Faulty(fault, 1), Observer.Silent } {
+            let calls: u64 = 0
+            let r = w.start(thread("t"), "a", Counter { target: 1 })
+            let died = try {
+                let _ = drive(w, mut r, mut calls)?
+                false
+            } catch { Error { .. } => true }
+            assert died && calls == 0
+            let b = w.resume<Count, Counter>(thread("t"), "b") { _ => true } catch {
+                Error { kind: .Missing } => w.start(thread("t"), "b", Counter { target: 1 }),
+                _ => ?
+            }
+            assert drive(w, mut b, mut calls)? == Status.Finished
+            let run = w.look<Count, Counter>(thread("t")) { _ => true }?.progress.run
+            assert run == (if fault == .BeforeCommit { "b" } else { "a" })
+        }
+    }
+}
+
+/// Both copies are the same run. The library cannot see that.
+test "a copy of a save repeats keys, and a fork of it does not" {
+    let w = counter(8)?
+    let keys = Vec<str>.new()
+    for name in ["original", "restored", "forked"] {
+        provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.History.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+            let r = w.start(thread("t"), "a", Counter { target: 1 })
+            if name == "forked" {
+                assert w.run<Count, Counter, std.tasks.NoError>(mut r) { _, s => (s, .Stop) }? == Status.Stopped
+                let head = w.look<Count, Counter>(thread("t")) { _ => true }?.revision
+                r = w.fork<Count, Counter>(Origin { key: thread("t"), revision: head }, thread("t 2"), "f", { mut _ => () }) { _ => true }?
+            }
+            let _ = w.run<Count, Counter, std.tasks.NoError>(mut r) { t, s =>
+                assert name != "forked" || t.key.starts_with("[\"f\",")
+                if !keys.contains(t.key) { keys.push(t.key.clone()) }
+                count(t.tag, s)
+            }?
+        }
+        assert keys.len() == (if name == "forked" { 4 } else { 2 })
+    }
+}
+
+test "a run that starts at a node also has its name in its keys" {
+    let w = counter(8)?
+    let keys = Vec<str>.new()
+    for id in ["a", "b"] {
+        provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+            let r = w.start_at(thread("t"), id, Counter { target: 0 }, "check")?
+            let _ = w.run<Count, Counter, std.tasks.NoError>(mut r) { t, s =>
+                keys.push(t.key.clone())
+                count(t.tag, s)
+            }?
+        }
+    }
+    assert keys.len() == 2 && keys[0] != keys[1]
+}
+
+test "a child graph is a part of the run of its parent" {
+    let w = solo()?
+    let child = clerk()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let r = w.start(thread("t"), "a", Trip { stops: [] })
+        let keys = Vec<str>.new()
+        let _ = w.run<Solo, Trip, Error>(mut r) { t, s =>
+            let c = child.enter<Solo, Clerk, Notes>(t, "clerk", Notes {}) { _ => true }?
+            let _ = child.run<Clerk, Notes, std.tasks.NoError>(mut c) { k, n =>
+                keys.push(k.key.clone())
+                (n.clone(), .Next(.Plain))
+            }?
+            (s.clone(), .Next(.Plain))
+        }?
+        assert keys.len() == 2
+        for key in keys { assert key.starts_with("[\"a\",") }
+    }
+}

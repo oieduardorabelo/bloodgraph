@@ -51,8 +51,15 @@ priv fn undisturbed(program: str, saver: str, folder: str) -> Whole needs { std.
     if !finished(end) { fail Broken { reason: "the undisturbed run is wrong" } }
     let ns = std.sys.Clock.now() - start
     let keys = effects_in(folder)?
+    keys = [without_run(k)? for k in keys]
     keys.sort()
     Whole { keys, ns }
+}
+
+/// Every run has its own first part, the rest says which step it is.
+priv fn without_run(key: str) -> str fails { Broken } {
+    let parts = std.json.decode<Vec<str>>(key) catch { std.json.Bad { .. } => fail Broken { reason: "strange key $key" } }
+    std.json.encode(parts.slice(1, parts.len()))
 }
 
 /// Kills one durable run at random moments until it finishes. Returns the kills, the repeated effects, how many
@@ -107,7 +114,10 @@ priv fn check_end(program: str, saver: str, folder: str, keys: Vec<str>) needs {
     let unique = effects.clone()
     unique.sort()
     unique.dedup()
-    if unique != keys { fail Broken { reason: "the effect keys differ from an undisturbed run" } }
+    let steps = [without_run(k)? for k in unique]
+    steps.sort()
+    // Equal lengths prove that no restart changed the run in a key.
+    if steps != keys { fail Broken { reason: "the effect keys differ from an undisturbed run" } }
     let faults = lines_of("$folder/faults")?
     if faults.len() > 0 { fail Broken { reason: "a worker failed: ${faults[0]}" } }
     let owners = lines_of("$folder/saved")?

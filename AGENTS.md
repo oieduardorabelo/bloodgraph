@@ -54,7 +54,8 @@ make -j3 verify                                           # before a commit, abo
 - **Save before continue.** State, route and open pause are one record. No handler starts before that record is confirmed.
 - **Never run a handler to fix a save.** After a failed save repeat the same commit.
 - **`Ticket.key` is stable.** In a durable run the same execution has the same key after a restart, and no other
-  execution has it. It holds the parent revision.
+  execution has it, also not in a new save file. It holds `Progress.run`, the `id` of `start`, and the parent revision. Only `start`
+  and `fork` make a new run.
 - **A waiting parent saves nothing.** A new parent revision would give its child a new key, and the child would be lost.
 - **Revisions only grow for a key,** also after a delete. A late writer must never fit.
 - **The first write with an ID wins** in `Store`, also after other writes and a delete.
@@ -82,7 +83,8 @@ make -j3 verify                                           # before a commit, abo
 
 - `run<Tag, State, Failure>` needs its type arguments. Use `std.tasks.NoError` when a handler cannot fail.
 - A library cannot send a caller's closure to other threads. That is why the app calls `par_map` on a batch.
-- The `id` of `start`, `resume` and `fork` must be new for each process. A reused one can fail with `WriteIdReused`.
+- The `id` of `start`, `resume` and `fork` must be new each time a run is opened. A reused one can fail with `WriteIdReused`, but in a new save file it
+  silently repeats old keys.
 - `bsqlite.Database.query` refuses a `PRAGMA`. Use `returning`.
 - A function cannot provide a `priv layer` of another file. The compiler only says `unsupported construct: provide`. Make it
   `pub`. Tests can use it.

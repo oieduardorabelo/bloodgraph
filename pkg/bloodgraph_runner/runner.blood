@@ -14,7 +14,7 @@ pub struct Workflow<T> {
 @derive(Eq)
 pub enum Reply { Next(bloodgraph.Outcome), Pause(str), Wait(Vec<Pause>), Stop }
 
-/// `id` is new each time, so an old answer never fits a later pause with the same name.
+/// `id` is new each time, so an old answer never fits a later pause with the same name. For that the `id` of `start` must be new too.
 @derive(Eq, std.Json)
 pub struct Pause {
     pub name: str,
@@ -31,6 +31,9 @@ pub enum Status { Finished, Paused(Pause), Waiting(Vec<Pause>), Tasks, Stopped }
 /// Saved together or not at all.
 @derive(std.Json)
 pub struct Progress<S> {
+    /// The `id` that began this run, the first part of each `Ticket.key`. The runner sets it. New turns, migrations and
+    /// child graphs keep it, and `fork` begins a new one.
+    pub run: str,
     pub state: S,
     pub position: bloodgraph.Position,
     pub pause: Option<Pause>,
@@ -76,10 +79,6 @@ pub fn Run.state<S>(r: Run<S>) -> view S { r.confirmed.progress.state }
 /// A handler uses it to see if an answer is for the child it entered.
 pub fn Run.pause<S>(r: Run<S>) -> Option<Pause> { r.confirmed.progress.pause.clone() }
 
-priv fn Workflow.create<T, S: std.Clone>(w: Workflow<T>, id: str, mode: Mode, state: S) -> Run<S> {
-    new_run(w, id, mode, w.first_place(state))
-}
-
 /// A run whose first place is not saved yet.
 priv fn new_run<T, S: std.Clone>(w: Workflow<T>, id: str, mode: Mode, first: Place<S>) -> Run<S> {
     Run { id: id.clone(), identity: w.codec.identity.clone(), shape: shape_of(w), mode: mode.clone(), confirmed: first.clone(), pending: .Some(first.clone()) }
@@ -87,36 +86,42 @@ priv fn new_run<T, S: std.Clone>(w: Workflow<T>, id: str, mode: Mode, first: Pla
 
 priv fn shape_of<T>(w: Workflow<T>) -> str { "${w.graph.graph().fingerprint()}/${w.limit}" }
 
-priv fn Workflow.first_place<T, S: std.Clone>(w: Workflow<T>, state: S) -> Place<S> {
+priv fn Workflow.first_place<T, S: std.Clone>(w: Workflow<T>, run: str, state: S) -> Place<S> {
     let graph = w.graph.graph()
-    Place { progress: Progress { state: state.clone(), position: graph.position(w.limit), pause: .None, origin: .None, caller: .None }, cursor: graph.start(w.limit) }
+    Place { progress: Progress { run: run.clone(), state: state.clone(), position: graph.position(w.limit), pause: .None, origin: .None, caller: .None }, cursor: graph.start(w.limit) }
 }
 
 /// Progress of a run that took this route from `entry`, for `migrate`. With no outcomes it stands at `entry`, which is
 /// `bloodgraph.START` or a node. `.None` when the graph has no such route.
 pub fn Workflow.progress<T, S: std.Clone>(w: Workflow<T>, state: S, entry: str, outcomes: Vec<bloodgraph.Outcome>, pause: Option<Pause>) -> Option<Progress<S>> {
     let position = w.graph.graph().retrace(entry, outcomes, w.limit) catch { bloodgraph.Error { .. } => return .None }
-    .Some(Progress { state: state.clone(), position, pause: pause.clone(), origin: .None, caller: .None })
+    .Some(Progress { run: "", state: state.clone(), position, pause: pause.clone(), origin: .None, caller: .None })
 }
 
-/// `id` must be unique per invocation. Write IDs and batches start with it.
+/// `id` must be new for each call, for example 16 random bytes. Write IDs, batches and each `Ticket.key` start with it. A fixed
+/// one repeats the keys of an old run when the save file is new, and nothing tells you.
 pub fn Workflow.start<T, S: std.Clone>(w: Workflow<T>, key: bloodgraph_checkpoint.Key, id: str, state: S) -> Run<S> {
-    w.create(id, .Durable { key: key.clone(), writes: 0, head: .Missing }, state)
+    start_run(w, key, id, id, state)
+}
+
+/// A child graph gets the `run` of its parent. So a child whose save got lost repeats its effects with the same keys.
+priv fn start_run<T, S: std.Clone>(w: Workflow<T>, key: bloodgraph_checkpoint.Key, id: str, run: str, state: S) -> Run<S> {
+    new_run(w, id, .Durable { key: key.clone(), writes: 0, head: .Missing }, w.first_place(run, state))
 }
 
 /// Start a new run at a node, to skip steps or to try a part of a graph. The save keeps the entry, so it never claims
-/// that earlier steps ran. The next turn begins at START again.
+/// that earlier steps ran. The next turn begins at START again. `id` is the same as in `start`.
 pub fn Workflow.start_at<T, S: std.Clone>(w: Workflow<T>, key: bloodgraph_checkpoint.Key, id: str, state: S, node: str) -> Run<S> fails { Error } {
     let graph = w.graph.graph()
     let position = graph.position_at(node, w.limit) catch { e => fail from_graph(e) }
     let cursor = graph.start_at(node, w.limit) catch { e => fail from_graph(e) }
-    let first = Place { progress: Progress { state: state.clone(), position, pause: .None, origin: .None, caller: .None }, cursor }
+    let first = Place { progress: Progress { run: id.clone(), state: state.clone(), position, pause: .None, origin: .None, caller: .None }, cursor }
     new_run(w, id, .Durable { key: key.clone(), writes: 0, head: .Missing }, first)
 }
 
-/// `id` must be unique in this process.
+/// `id` must be new for each call. It is a part of each `Ticket.key`, so it must be random when a key goes to another system.
 pub fn Workflow.start_ephemeral<T, S: std.Clone>(w: Workflow<T>, id: str, state: S) -> Run<S> {
-    w.create(id, .Ephemeral, state)
+    new_run(w, id, .Ephemeral, w.first_place(id, state))
 }
 
 /// Runs no handler. A changed graph is fine when the route of this turn still goes through the same nodes, or when the
@@ -137,9 +142,11 @@ pub fn Workflow.resume<T, S: std.Json + std.Clone>(w: Workflow<T>, key: bloodgra
 /// because they and all tasks of an unfinished parallel step can run again.
 pub fn Workflow.migrate<T, O: std.Json, S: std.Json + std.Clone>(w: Workflow<T>, key: bloodgraph_checkpoint.Key, id: str, from: bloodgraph_checkpoint.Codec, convert: |Progress<O>| -> Option<Progress<S>> from {}, consistent: |Progress<S>| -> bool from {}) -> Run<S> needs { bloodgraph_checkpoint.Checkpointer } fails { Error } {
     let (old, head) = load<O>(from, key)?
+    let run = old.run.clone()
     let origin = old.origin.clone()
     let caller = old.caller.clone()
     let .Some(next) = convert(old) else { fail Error { kind: .Save(.Incompatible) } }
+    next.run = run
     next.origin = origin
     next.caller = caller
     let cursor = check_progress(w, next, consistent) catch { e => fail from_saver(e) }
@@ -171,7 +178,7 @@ pub fn Workflow.again<T, S: std.Clone>(w: Workflow<T>, mut r: Run<S>, update: |m
     if r.pending.is_some() { fail Error { kind: .Unsettled } }
     let ready = r.confirmed.cursor.ready() catch { e => fail from_graph(e) }
     if ready != bloodgraph.Ready.End { fail Error { kind: .NotFinished } }
-    let next = w.first_place(r.confirmed.progress.state)
+    let next = w.first_place(r.confirmed.progress.run, r.confirmed.progress.state)
     next.progress.origin = r.confirmed.progress.origin.clone()
     next.progress.caller = r.confirmed.progress.caller.clone()
     update(mut next.progress.state)

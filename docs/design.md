@@ -9,7 +9,8 @@ How BloodGraph works and what it promises. To use it, start with the [guide](gui
 
 1. The next step starts only after the state, the route and any open pause are saved together.
 2. A failed save is repeated. The handler is not.
-3. In a durable run each execution has one key, `Ticket.key`. It is the same after a restart, and no other execution has it.
+3. In a durable run each execution has one key, `Ticket.key`. It is the same after a restart, and no other execution has it, also
+   not in a new save file. This needs a new `id` for each `start`. A copied save breaks it, see [Keys](#keys).
 4. Two processes cannot both save the next step of a run. The second one gets `Conflict`.
 5. Damaged data, or data of another graph or version, is refused. It is never read as missing.
    Two cases cannot be seen. When the folder of a run, or the only file in it, is gone, the file saver takes the run as new.
@@ -17,6 +18,22 @@ How BloodGraph works and what it promises. To use it, start with the [guide](gui
 
 An effect can still run twice: when the process dies after the effect and before the save. The service that gets the effect
 must use the key to ignore the repeat. For a service that cannot, see [Claims](#claims).
+
+## Keys
+
+`Ticket.key` holds the run, the thread, the path of the child graph, the last saved revision and the task. The run is the `id`
+that `start` got. It is saved as `Progress.run`, so every later process finds it.
+
+- **Same run:** `resume`, `again`, `migrate` and all child graphs keep it. When only the save of a child gets lost, the child repeats
+  its effects with the same keys.
+- **New run:** each `start` and each `fork`.
+- **Saver keys do not hold it.** So a thread has the same place in every save file.
+
+Two limits that the library cannot see:
+
+- **A fixed `id`** gives the same keys again after the save file is lost. The two files do not know each other.
+- **A restored backup** is the same run at an old revision. When its next step has other content than the first time, the effect has an
+  old key, and the service ignores it. `fork` gives it new keys.
 
 ## Why there are no durability modes
 

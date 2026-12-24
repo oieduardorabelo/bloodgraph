@@ -14,7 +14,7 @@ pub struct Codec {
     pub max_bytes: u64,
 }
 
-pub const FORMAT: str = "bloodgraph_checkpoint.json.v4"
+pub const FORMAT: str = "bloodgraph_checkpoint.json.v5"
 
 @derive(std.Json)
 priv struct Envelope<S> {
