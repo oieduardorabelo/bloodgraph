@@ -26,7 +26,8 @@ let run = w.resume<Step, Job>(key, invocation) { _ => true } catch {
 }
 ```
 
-- `key` names the run. `invocation` must be new for each process, for example 16 random bytes.
+- `key` names the place of the run. `invocation` must be new each time you open a run, for example 16 random bytes.
+  The one of `start` becomes a part of every `Ticket.key`. **A fixed text repeats keys** when the save file is new, and nothing tells you.
 - The closure can compare the saved state with its route. Return false to refuse the save.
 - `run` continues until the end, a pause, a fan-out or a stop, and returns a `Status`.
 - After `Unavailable` or `CommitUnknown` from the saver, call `run` again. After `Conflict` another process went on, so `resume` first.
@@ -42,8 +43,8 @@ w.run<Step, Job, Offline>(mut run) { t, s => work(t, s)? } catch {
 ```
 
 A handler gets a `Ticket` and the state. It returns the next state and a reply: `.Next(outcome)`, `.Pause(name)`,
-`.Wait(pauses)` or `.Stop`. Send `Ticket.key` with every external effect. `Ticket.steps_left` tells a loop when to end by itself,
-before the limit stops the run.
+`.Wait(pauses)` or `.Stop`. Send `Ticket.key` with every external effect, see [Effects](#effects-that-must-not-repeat).
+`Ticket.steps_left` tells a loop when to end by itself, before the limit stops the run.
 
 ## Wait for a person
 
@@ -106,6 +107,15 @@ match permit {
 ```
 
 The answer comes with `reply`, like for each [question](#ask-with-data). Each repeat needs its own answer.
+
+`Ticket.key` protects one run, not one order:
+
+- **Lost save file:** when the run starts again, it is a new run with new keys, and it **pays again**. For "once per order" make the
+  key from the order, for example `"pay ${s.order}"`.
+- **Restored backup:** the run goes on from an old revision and **repeats keys**. The service then ignores a new effect. `fork` the run to
+  a new thread and go on there. The fork has new keys, so effects after the backup can happen again, and open child graphs start over.
+  `fork` needs a saver with `Retention.All`, also when the backup was made without it.
+- **Personal data:** the key holds the name of the thread. Do not use an email address as thread.
 
 When your code can check the other system, no person is needed:
 

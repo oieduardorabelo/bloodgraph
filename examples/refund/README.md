@@ -12,4 +12,4 @@ blood run refund.main -- clean 30       # delete refunds that ended 30 days ago
 ```
 
 The saves are in `refunds.db`, a SQLite file. Never use an ID again after `clean`: it would be a new refund with a new key, and
-the bank would pay again.
+the bank would pay again. The same happens when `refunds.db` is lost. A real program makes the key of the bank from the order.
