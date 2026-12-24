@@ -234,6 +234,9 @@ a worker. Then run the parent again with a handler that answers the child. For a
   an error text can hold private data. `Failed` is about the last try, and the next one can already run. A killed process leaves
   no failure, so do not use the count as your retry limit.
 - **New turn:** `again` starts a finished run over with new input and the full step limit. It keeps the state.
+- **A message that can come twice,** like a webhook: keep its ID in the state, and look for it in the run that you got from `resume`, just before `again`. The save fits only the run that you read,
+  so a second worker gets `Conflict` and finds the ID after its next `resume`. Do not look with `look` first: `resume` reads again, and another worker can be faster.
+  [turn_tests.blood](../pkg/bloodgraph_runner/turn_tests.blood) has the recipe.
 - **New version:** a run continues in a changed graph when the change is not on its way so far. [design.md](design.md#saved-route)
   has the table. When the meaning of old nodes changes, raise a version in the codec `Identity`.
 - **Migrate:** `migrate` converts a run that another version saved. `w.progress` takes the route in the new graph, or only the node

@@ -81,6 +81,7 @@ December 2026.
 
 - [x] Short-term: the state of a thread stays over turns and restarts
 - [x] Summarize old messages, so that saves stay small *(recipe)*
+- [x] Start one turn for each message ID *(recipe)*
 - [x] `Store`, for data shared by threads: get, put, delete, search by path and by value, list paths. In memory, in SQLite and in files.
   A step that repeats after a crash writes once.
 

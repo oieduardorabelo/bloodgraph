@@ -253,3 +253,42 @@ test "recipe: a long chat keeps a summary and its last messages, so its saves st
         assert gone + s.messages.len() == 40
     }
 }
+
+@derive(Eq, std.Json) priv struct Inbox { seen: Vec<str> = [], done: u64 = 0 }
+
+priv fn inbox() -> Workflow<str> fails { bloodgraph.Error } {
+    let g = bloodgraph.StateGraph {}
+    g.add_node("work", "Work", [])
+    g.add_edge(bloodgraph.START, "work")
+    g.add_edge("work", bloodgraph.END)
+    Workflow { graph: g.compile()?.link<str>([bloodgraph.Handler { node: "work", tag: "work" }])?, codec: codec("inbox"), limit: 1 }
+}
+
+/// Puts the message into the run that was read, or does nothing when it is there already. `run` then starts the turn or finishes it.
+priv fn take(w: Workflow<str>, mut r: Run<Inbox>, message: str) fails { Error } {
+    if !r.state().seen.contains(message) { w.again(mut r) { mut s => s.seen.push(message.clone()) }? }
+}
+
+priv fn run_inbox(w: Workflow<str>, mut r: Run<Inbox>) needs { bloodgraph_checkpoint.Checkpointer, bloodgraph_checkpoint.TaskJournal, Observer } fails { Error } {
+    let _ = w.run<str, Inbox, std.tasks.NoError>(mut r) { _, s => (Inbox { done: s.done + 1, ..s.clone() }, .Next(.Plain)) }?
+}
+
+test "recipe: a message that comes twice starts one turn, also with two workers" {
+    let w = inbox()?
+    provide { std.sys.Clock.Fixed, bloodgraph_checkpoint.Checkpointer.Memory, bloodgraph_checkpoint.TaskJournal.Memory, Observer.Silent } {
+        let first = w.start(thread("inbox"), "a", Inbox { seen: ["m1"] })
+        run_inbox(w, mut first)?
+        // Both read before one of them saves, so both find the message new.
+        let one = w.resume<str, Inbox>(thread("inbox"), "b") { _ => true }?
+        let two = w.resume<str, Inbox>(thread("inbox"), "c") { _ => true }?
+        take(w, mut one, "m2")?
+        take(w, mut two, "m2")?
+        run_inbox(w, mut one)?
+        let late = try { run_inbox(w, mut two)?; false } catch { Error { kind: .Save(.Conflict) } => true, _ => ? }
+        assert late
+        let next = w.resume<str, Inbox>(thread("inbox"), "d") { _ => true }?
+        take(w, mut next, "m2")?
+        run_inbox(w, mut next)?
+        assert next.state() == Inbox { seen: ["m1", "m2"], done: 2 }
+    }
+}
