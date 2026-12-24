@@ -1,0 +1,136 @@
+namespace bloodgraph_checkpoint.file
+
+test "the store in files follows the store contract" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        provide { Open("/one", .{}) } { bloodgraph_checkpoint.contract.check_store()? }
+        provide { Open("/two", .{}) } { bloodgraph_checkpoint.contract.check_store_search()? }
+    }
+}
+
+priv fn write_five(root: str, writer: u64) -> Vec<u64> needs { std.sys.Fs, std.sys.Clock } fails { bloodgraph_checkpoint.Error } {
+    provide { Open(root, .{}) } { [bloodgraph_checkpoint.Store.put(["w$writer"], "$n", "$n", .Missing, "w")?.number for n in 0u64..5] }
+}
+
+test "the store contract holds on a real disk, also with several openers" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        provide { Open(tmp.join("one")?, .{}) } { bloodgraph_checkpoint.contract.check_store()? }
+        provide { Open(tmp.join("two")?, .{}) } { bloodgraph_checkpoint.contract.check_store_race()? }
+        let root = tmp.join("three")?
+        let seen = Set<u64>.new()
+        for made in std.tasks.par_map([0u64, 1, 2, 3], { w => try write_five(root, w) }) {
+            let .Ok(revisions) = made else { fail bloodgraph_checkpoint.Error.Unavailable }
+            for r in revisions { seen.insert(r) }
+        }
+        provide { Open(root, .{}) } { assert seen.len() == 20 && bloodgraph_checkpoint.Store.search(.{})?.len() == 20 }
+    }
+}
+
+test "a new layer over the same folder sees the items, the deleted ones and the old writes" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let first = provide { Open("/saves", .{}) } {
+            let first = bloodgraph_checkpoint.Store.put(["a"], "x", "1", .Any, "w1")?
+            let _ = bloodgraph_checkpoint.Store.put(["a"], "gone", "1", .Any, "w1")?
+            bloodgraph_checkpoint.Store.delete(["a"], "gone", .Any, "w2")?
+            first
+        }
+        provide { Open("/saves", .{}) } {
+            assert bloodgraph_checkpoint.Store.get(["a"], "x")? is .Some(i) && i.revision == first && i.value == "1"
+            assert bloodgraph_checkpoint.Store.get(["a"], "gone")? is .None
+            assert bloodgraph_checkpoint.Store.put(["a"], "gone", "2", .Any, "w1")?.number == 2 && bloodgraph_checkpoint.Store.get(["a"], "gone")? is .None
+            assert bloodgraph_checkpoint.Store.put(["a"], "gone", "2", .Missing, "w3")?.number == 4
+        }
+    }
+}
+
+test "names and paths of items cannot leave the folder or meet each other" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{}) } {
+        let odd = ["../../etc/passwd", "/etc", "", "a/b", ".", "..", "é\n", "e\u{301}\n", "Tea", "tea", "newest", "lock", "x".repeat(5000)]
+        for name in odd {
+            let _ = bloodgraph_checkpoint.Store.put([], name, std.json.encode(name), .Missing, "w")?
+            let _ = bloodgraph_checkpoint.Store.put([name.clone()], "", "1", .Missing, "w")?
+        }
+        for name in odd {
+            assert bloodgraph_checkpoint.Store.get([], name)? is .Some(i) && i.name == name && i.read<str>()? == name
+            assert bloodgraph_checkpoint.Store.get([name.clone()], "")? is .Some(j) && j.space == [name.clone()]
+        }
+        assert [e.name.clone() for e in std.sys.Fs.list("/")?] == ["saves"] && [e.name.clone() for e in std.sys.Fs.list("/saves")?] == ["store"]
+        let names = names_in(store_folder("/saves"))?
+        assert hashed(names).len() == 2 * odd.len() && names.len() == 2 * odd.len() + 2
+        // The items are not threads.
+        assert bloodgraph_checkpoint.Checkpointer.threads()?.len() == 0
+    }
+}
+
+/// Every way to touch the item must fail like this.
+priv fn is_refused(name: str, as: bloodgraph_checkpoint.Error) -> bool needs { bloodgraph_checkpoint.Store } {
+    let got = try bloodgraph_checkpoint.Store.get(["a"], name)
+    let put = try bloodgraph_checkpoint.Store.put(["a"], name, "9", .Any, "w1")
+    let gone = try bloodgraph_checkpoint.Store.delete(["a"], name, .Any, "new")
+    let found = try bloodgraph_checkpoint.Store.search(.{})
+    let spaces = try bloodgraph_checkpoint.Store.spaces([])
+    got == Result.Err(as) && put == Result.Err(as) && gone is .Err(e) && e == as && found == Result.Err(as) && spaces == Result.Err(as)
+}
+
+test "damaged, foreign and copied items are refused" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{ max_bytes: 4096 }) } {
+        for name in ["x", "y"] { let _ = bloodgraph_checkpoint.Store.put(["a"], name, "1", .Any, "w1")? }
+        let dir = store_folder("/saves")
+        let path = "$dir/${item_file(item_key(["a"], "x"))}"
+        let good = std.sys.Fs.read(path)?
+        for cut in [0u64, 1, 40, good.len() - 1] {
+            std.sys.Fs.write(path, good[0..cut].to_vec())?
+            assert is_refused("x", .Corrupt)
+        }
+        for (from, to) in [("\"revision\":1", "\"revision\":2"), ("\"value\":\"1\"", "\"value\":\"2\""), ("\"thread\":\"x\"", "\"thread\":\"z\"")] {
+            let changed = std.bytes.of_str(std.bytes.to_str(good)?.replace(from, to))
+            assert changed != good
+            std.sys.Fs.write(path, changed)?
+            assert is_refused("x", .Corrupt)
+        }
+        std.sys.Fs.write(path, std.sys.Fs.read("$dir/${item_file(item_key(["a"], "y"))}")?)?
+        assert is_refused("x", .Corrupt)
+        std.sys.Fs.write(path, std.bytes.of_str(std.bytes.to_str(good)?.replace(FORMAT, "bloodgraph_checkpoint.file.v1")))?
+        assert is_refused("x", .Incompatible)
+        let key = item_key(["a"], "x")
+        write(path, key, 1, .Item, text("1"))?
+        assert is_refused("x", .Incompatible)
+        // Right content, but not saved as an item.
+        write(path, key, 1, .Newest, text("1"))?
+        assert is_refused("x", .Corrupt)
+        std.sys.Fs.write(path, good)?
+        assert bloodgraph_checkpoint.Store.search(.{})?.len() == 2
+        let large = try bloodgraph_checkpoint.Store.put(["a"], "x", std.json.encode("a".repeat(5000)), .Any, "large")
+        assert large is .Err(.PayloadTooLarge) && bloodgraph_checkpoint.Store.get(["a"], "x")? is .Some(i) && i.value == "1"
+    }
+}
+
+test "a lost, old or damaged revision counter does not start again" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{}) } {
+        let _ = bloodgraph_checkpoint.Store.put(["a"], "x", "1", .Any, "w1")?
+        let path = "${store_folder("/saves")}/$NEWEST"
+        let old = std.sys.Fs.read(path)?
+        let _ = bloodgraph_checkpoint.Store.put(["a"], "x", "2", .Any, "w2")?
+        for broken in [Option.Some(old), .Some([]), .None] {
+            if broken is .Some(bytes) { std.sys.Fs.write(path, bytes)? } else { std.sys.Fs.remove(path)? }
+            let put = try bloodgraph_checkpoint.Store.put(["a"], "x", "3", .Any, "w3")
+            assert put is .Err(.Corrupt)
+        }
+    }
+}
+
+test "leftovers of a stopped write and foreign files are not items" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Open("/saves", .{}) } {
+        let _ = bloodgraph_checkpoint.Store.put(["a"], "x", "1", .Any, "w1")?
+        let dir = store_folder("/saves")
+        for name in [".DS_Store", ".${item_file(item_key(["a"], "x"))}.0.0.tmp"] { std.sys.Fs.write("$dir/$name", std.bytes.of_str("{"))? }
+        assert bloodgraph_checkpoint.Store.search(.{})?.len() == 1 && bloodgraph_checkpoint.Store.put(["a"], "x", "2", .Any, "w2")?.number == 2
+    }
+}
+
+test "the store in files survives a power loss" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves", .{}) } {
+        bloodgraph_checkpoint.contract.check_store_power_loss([.Power, .Read, .Repeat], 16)?
+    }
+}

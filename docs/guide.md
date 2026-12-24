@@ -146,8 +146,9 @@ See [sweep_tests.blood](../pkg/bloodgraph_runner/sweep_tests.blood).
 
 ## Data for all threads
 
-The state belongs to one thread. `Store` holds what many threads share, for example what a person likes. `bloodgraph_checkpoint.sqlite.Open`
-serves it from the same file as the saves, and `Store.Memory` is for tests.
+The state belongs to one thread. `Store` holds what many threads share, for example what a person likes. The `Open` of
+`bloodgraph_checkpoint.sqlite` and of `bloodgraph_checkpoint.file` serves it from the same place as the saves, and `Store.Memory` is
+for tests. In files, `search` and `spaces` read every item, so take SQLite for many items.
 
 ```blood
 let _ = Store.write<str>(["users", user], "language", "pt", .Any, ticket.key)?

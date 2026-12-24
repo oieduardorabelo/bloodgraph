@@ -181,6 +181,28 @@ priv fn survives(loss: Loss, at: u64, retention: bloodgraph_checkpoint.Retention
     }
 }
 
+priv fn story_of(loss: Loss) -> str { match loss { .Power => "power loss", .Read => "kill, read, power loss", .Repeat => "kill, repeat, power loss" } }
+
+/// The writes, flushes and renames so far, and if the cut happened.
+priv fn cut_state() -> (u64, bool) needs { std.sim.Disk } fails { std.sys.IoError } {
+    let .Cut { edges, hit } = std.sim.Disk.run(.CutState)? else { return (0, false) }
+    (edges, hit)
+}
+
+priv fn start_cut(at: u64) needs { std.sim.Disk } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Reset)?
+    let _ = std.sim.Disk.run(.Cut { at, before: true })?
+}
+
+priv fn end_cut(at: u64, edges: u64, loss: Loss, seed: u64) needs { std.sim.Disk, std.test.Asserts } fails { std.sys.IoError } {
+    let (_, hit) = cut_state()?
+    std.r#test.assert_msg(hit == (at <= edges), "the power goes before write $at of $edges")
+    let _ = std.sim.Disk.run(match loss {
+        .Power => .CutCrash { seed },
+        .Read | .Repeat => .Cut { at: 0, before: true },
+    })?
+}
+
 /// For savers on a disk. Run it over `std.sim.SimDisk` and `std.sys.SimFs`. It stops the script before every write, flush
 /// and rename. A confirmed step must stay. An open one is there or not, only `remove` can be half done. Each seed decides
 /// which unflushed names and bytes survive. Test all of `Loss`, in one test or in several that run at the same time.
@@ -188,23 +210,95 @@ pub fn check_power_loss(script: PowerScript, retention: bloodgraph_checkpoint.Re
     let steps = steps_of(script, retention)
     let _ = std.sim.Disk.run(.Cut { at: 0, before: true })?
     std.r#test.assert_msg(confirmed(steps) == steps.len(), "the script runs without a power loss")
-    let .Cut { edges, .. } = std.sim.Disk.run(.CutState)? else { return std.r#test.fail_msg("no cut state") }
+    let (edges, _) = cut_state()?
     // The last round stops after the script.
     for at in 1..=edges + 1 {
         for seed in 0..seeds {
             for loss in losses {
-                let _ = std.sim.Disk.run(.Reset)?
-                let _ = std.sim.Disk.run(.Cut { at, before: true })?
+                start_cut(at)?
                 let done = confirmed(steps)
-                let .Cut { hit, .. } = std.sim.Disk.run(.CutState)? else { return std.r#test.fail_msg("no cut state") }
-                std.r#test.assert_msg(hit == (at <= edges), "the power goes before write $at of $edges")
-                let _ = std.sim.Disk.run(match loss {
-                    .Power => .CutCrash { seed },
-                    .Read | .Repeat => .Cut { at: 0, before: true },
-                })?
+                end_cut(at, edges, loss, seed)?
                 let result = try survives(loss, at, retention, steps, done, seed)
-                let story = match loss { .Power => "power loss", .Read => "kill, read, power loss", .Repeat => "kill, repeat, power loss" }
-                std.r#test.assert_msg(result == Result.Ok(true), "$story before write $at of $edges, seed $seed, after step $done")
+                std.r#test.assert_msg(result == Result.Ok(true), "${story_of(loss)} before write $at of $edges, seed $seed, after step $done")
+            }
+        }
+    }
+}
+
+/// Changes of two items, each with its own write ID. No value means delete.
+priv const CHANGES: Vec<(str, Option<str>)> = [("a", .Some("1")), ("b", .Some("2")), ("a", .Some("3")), ("b", .None), ("b", .Some("4"))]
+
+/// What a search finds after so many changes.
+priv const FOUND: Vec<str> = ["", "a=1", "b=2 a=1", "a=3 b=2", "a=3", "b=4 a=3"]
+
+/// The revision, or 0 for a delete.
+priv fn change(i: u64) -> u64 needs { bloodgraph_checkpoint.Store } fails { bloodgraph_checkpoint.Error } {
+    let (name, value) = CHANGES[i]
+    if value is .Some(text) { return bloodgraph_checkpoint.Store.put([name.clone()], name, text, .Any, "$i")?.number }
+    bloodgraph_checkpoint.Store.delete([name.clone()], name, .Any, "$i")?
+    0
+}
+
+/// The revisions of the changes that returned before the power went.
+priv fn changed() -> Vec<u64> needs { bloodgraph_checkpoint.Store } {
+    let out = Vec<u64>.new()
+    for i in 0..CHANGES.len() {
+        let .Ok(revision) = try change(i) else { break }
+        out.push(revision)
+    }
+    out
+}
+
+priv fn all_items() -> str needs { bloodgraph_checkpoint.Store } fails { bloodgraph_checkpoint.Error } { std.text.join(["${i.name}=${i.value}" for i in bloodgraph_checkpoint.Store.search(.{})?], " ") }
+
+/// One kind of read alone, like `look`.
+priv fn look_at_items(kind: u64) -> str needs { bloodgraph_checkpoint.Store } fails { bloodgraph_checkpoint.Error } {
+    match kind % 3 {
+        0 => all_items()?,
+        1 => "${bloodgraph_checkpoint.Store.spaces([])?.len()}",
+        _ => std.text.join([if bloodgraph_checkpoint.Store.get([name.clone()], name)? is .Some(i) { i.value.clone() } else { "" } for name in ["a", "b"]], " "),
+    }
+}
+
+priv fn store_survives(loss: Loss, kind: u64, made: Vec<u64>, seed: u64) -> bool needs { bloodgraph_checkpoint.Store, std.sim.Disk } fails { bloodgraph_checkpoint.Error } {
+    let done = made.len()
+    let open = done < CHANGES.len()
+    match loss {
+        .Power => {}
+        .Read => {
+            let seen = look_at_items(kind)?
+            std.sim.Disk.crash(seed)
+            if look_at_items(kind)? != seen { return false }
+        }
+        .Repeat => if open {
+            let revision = change(done)?
+            std.sim.Disk.crash(seed)
+            if all_items()? != FOUND[done + 1] || change(done)? != revision { return false }
+        }
+    }
+    let seen = all_items()?
+    if seen != FOUND[done] && !(open && seen == FOUND[done + 1]) { return false }
+    // The whole script again: what was confirmed keeps its revision, and a new one is higher than all before.
+    let again = changed()
+    if again.len() != CHANGES.len() || again.slice(0, done) != made { return false }
+    let puts = [r for r in again if r > 0]
+    for i in 1..puts.len() { if puts[i] <= puts[i - 1] { return false } }
+    all_items()? == FOUND[CHANGES.len()]
+}
+
+/// `check_power_loss` for a `Store` on a disk.
+pub fn check_store_power_loss(losses: Vec<Loss>, seeds: u64) needs { bloodgraph_checkpoint.Store, std.sim.Disk, std.test.Asserts } fails { std.sys.IoError } {
+    let _ = std.sim.Disk.run(.Cut { at: 0, before: true })?
+    std.r#test.assert_msg(changed().len() == CHANGES.len(), "the script runs without a power loss")
+    let (edges, _) = cut_state()?
+    for at in 1..=edges + 1 {
+        for seed in 0..seeds {
+            for loss in losses {
+                start_cut(at)?
+                let made = changed()
+                end_cut(at, edges, loss, seed)?
+                let result = try store_survives(loss, at + seed, made, seed)
+                std.r#test.assert_msg(result == Result.Ok(true), "${story_of(loss)} before write $at of $edges, seed $seed, after change ${made.len()}")
             }
         }
     }

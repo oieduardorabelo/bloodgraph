@@ -1,0 +1,86 @@
+namespace bloodgraph_checkpoint.file
+
+// All items are in one folder, because they share one line of revisions:
+//   lock      held for every change, and shared by those who read all items
+//   newest    the last revision in the store, saved before the item that gets it
+//   <hash>    one item. After a delete it still holds the last writes.
+
+priv const NEWEST: str = "newest"
+
+priv fn store_folder(root: str) -> str { "$root/store" }
+
+/// The name of the item stands for the thread and its space for the scope.
+priv fn item_key(space: Vec<str>, name: str) -> bloodgraph_checkpoint.Key { bloodgraph_checkpoint.Key { thread: name.clone(), scope: space.clone() } }
+
+priv fn item_file(key: bloodgraph_checkpoint.Key) -> str { digest(std.bytes.of_str(std.json.encode(key))) }
+
+/// The content must fit the name, so a copied file cannot stand for another item.
+priv fn read_kept(dir: str, file: str, max_bytes: u64) -> Option<(bloodgraph_checkpoint.Key, bloodgraph_checkpoint.Kept)> needs { std.sys.Fs } fails { bloodgraph_checkpoint.Error } {
+    let .Some(s) = read_any("$dir/$file", max_bytes)? else { return .None }
+    let key = item_key(s.header.scope, s.header.thread)
+    if s.header.entry != .Item || item_file(key) != file { fail bloodgraph_checkpoint.Error.Corrupt }
+    let kept = bloodgraph_checkpoint.kept_of(payload_of(s))?
+    if kept.revision.number != s.header.revision { fail bloodgraph_checkpoint.Error.Corrupt }
+    .Some((key, kept))
+}
+
+/// Items without this file mean that it was lost. To start again at 1 would repeat old revisions.
+priv fn newest_in(dir: str, max_bytes: u64) -> u64 needs { std.sys.Fs } fails { bloodgraph_checkpoint.Error } {
+    let .Some(s) = read("$dir/$NEWEST", item_key([], ""), max_bytes)? else {
+        if hashed(names_in(dir)?).len() > 0 { fail bloodgraph_checkpoint.Error.Corrupt }
+        return 0
+    }
+    if s.header.entry != .Newest { fail bloodgraph_checkpoint.Error.Corrupt }
+    s.header.revision
+}
+
+/// No `value` means delete.
+priv fn change(root: str, max_bytes: u64, key: bloodgraph_checkpoint.Key, value: Option<str>, expected: bloodgraph_checkpoint.Expect, write_id: str) -> bloodgraph_checkpoint.Revision needs { std.sys.Fs, std.sys.Clock } fails { bloodgraph_checkpoint.Error } {
+    let dir = store_folder(root)
+    make_folders([root.clone(), dir.clone()], "$dir/$NEWEST")?
+    std.sys.Fs.with_lock("$dir/lock", .Exclusive) { => change_in(dir, max_bytes, key, value, expected, write_id)? } catch {
+        std.sys.IoError { .. } => fail bloodgraph_checkpoint.Error.Unavailable,
+        _ => ?
+    }
+}
+
+priv fn change_in(dir: str, max_bytes: u64, key: bloodgraph_checkpoint.Key, value: Option<str>, expected: bloodgraph_checkpoint.Expect, write_id: str) -> bloodgraph_checkpoint.Revision needs { std.sys.Fs, std.sys.Clock } fails { bloodgraph_checkpoint.Error } {
+    let file = item_file(key)
+    let newest = newest_in(dir, max_bytes)?
+    let last = if read_kept(dir, file, max_bytes)? is .Some((_, kept)) { Option.Some(kept.clone()) } else { Option<bloodgraph_checkpoint.Kept>.None }
+    if last is .Some(k) && k.revision.number > newest { fail bloodgraph_checkpoint.Error.Corrupt }
+    match bloodgraph_checkpoint.next_kept(last, value, expected, write_id, newest, std.sys.Clock.wall())? {
+        .Known(revision) => {
+            // The first try may have stopped before its flush.
+            flush(dir)?
+            revision
+        }
+        .Next(kept) => {
+            let payload = kept.to_payload()
+            if payload.bytes.len() > max_bytes { fail bloodgraph_checkpoint.Error.PayloadTooLarge }
+            write("$dir/$NEWEST", item_key([], ""), kept.revision.number, .Newest, bloodgraph_checkpoint.Payload { format: "", bytes: [] })?
+            write("$dir/$file", key, kept.revision.number, .Item, payload)?
+            kept.revision
+        }
+    }
+}
+
+priv fn items(root: str, max_bytes: u64) -> Vec<bloodgraph_checkpoint.Item> needs { std.sys.Fs } fails { bloodgraph_checkpoint.Error } {
+    let dir = store_folder(root)
+    // A store that was never used has no folder.
+    if names_in(dir)?.len() == 0 { return [] }
+    std.sys.Fs.with_lock("$dir/lock", .Shared) { => items_in(dir, max_bytes)? } catch {
+        std.sys.IoError { .. } => fail bloodgraph_checkpoint.Error.Unavailable,
+        _ => ?
+    }
+}
+
+priv fn items_in(dir: str, max_bytes: u64) -> Vec<bloodgraph_checkpoint.Item> needs { std.sys.Fs } fails { bloodgraph_checkpoint.Error } {
+    let out = Vec<bloodgraph_checkpoint.Item>.new()
+    for file in hashed(names_in(dir)?) {
+        let .Some((key, kept)) = read_kept(dir, file, max_bytes)? else { continue }
+        if kept.item(key.scope, key.thread) is .Some(i) { out.push(i.clone()) }
+    }
+    flush(dir)?
+    out
+}

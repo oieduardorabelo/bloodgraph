@@ -326,3 +326,9 @@ test "the SQLite saver survives a kill, a repeat and a power loss while it delet
         bloodgraph_checkpoint.contract.check_power_loss(.Delete, .All, [.Repeat], 3)?
     }
 }
+
+test "the store in SQLite survives a power loss" {
+    provide { std.sys.Clock.Live, std.sim.SimDisk, std.sys.SimFs, Open("/saves/runs.db", .{}) } {
+        bloodgraph_checkpoint.contract.check_store_power_loss([.Power, .Read, .Repeat], 1)?
+    }
+}

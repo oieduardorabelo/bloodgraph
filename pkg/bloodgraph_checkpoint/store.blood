@@ -71,6 +71,17 @@ pub fn Kept.item(k: Kept, space: Vec<str>, name: str) -> Option<Item> {
     .Some(Item { space: space.clone(), name: name.clone(), value: value.clone(), revision: k.revision, saved_at: std.time.Timestamp { ns: k.saved_ns } })
 }
 
+priv const ITEM: str = "bloodgraph_checkpoint.item.v2"
+
+/// For stores: the bytes of an item.
+pub fn Kept.to_payload(k: Kept) -> Payload { Payload { format: ITEM.clone(), bytes: std.bytes.of_str(std.json.encode(k)) } }
+
+/// For stores.
+pub fn kept_of(payload: Payload) -> Kept fails { Error } {
+    if payload.format != ITEM { fail Error.Incompatible }
+    std.json.decode_bytes<Kept>(payload.bytes) catch { std.json.Bad { .. } => fail Error.Corrupt }
+}
+
 priv const REMEMBERED: u64 = 16
 
 /// For stores: the result of a change.
@@ -112,6 +123,27 @@ pub fn is_like(value: str, like: str) -> bool fails { Error } {
 
 pub fn is_below(space: Vec<str>, above: Vec<str>) -> bool { space.len() >= above.len() && space.slice(0, above.len()) == above }
 
+/// For stores: the result of `search`, from all items in any order.
+pub fn Search.among(what: Search, items: Vec<Item>) -> Vec<Item> fails { Error } {
+    let sorted = items.clone()
+    sorted.sort_by_key(|i| std.u64.MAX - i.revision.number)
+    let out = Vec<Item>.new()
+    for i in sorted {
+        if out.len() == what.limit { break }
+        if !is_below(i.space, what.space) { continue }
+        if what.before is .Some(b) && i.revision.number >= b.number { continue }
+        if is_like(i.value, what.like)? { out.push(i.clone()) }
+    }
+    out
+}
+
+/// For stores: the result of `spaces`, from all items.
+pub fn spaces_of(items: Vec<Item>, below: Vec<str>) -> Vec<Vec<str>> {
+    let out = Vec<Vec<str>>.new()
+    for i in items { if is_below(i.space, below) && !out.contains(i.space) { out.push(i.space.clone()) } }
+    out
+}
+
 @derive(Eq, Hash)
 priv struct Place { space: Vec<str>, name: str }
 
@@ -129,22 +161,10 @@ priv fn Shelf.change(mut s: Shelf, space: Vec<str>, name: str, value: Option<str
     }
 }
 
-priv fn Shelf.items(s: Shelf, below: Vec<str>) -> Vec<Item> {
+priv fn Shelf.items(s: Shelf) -> Vec<Item> {
     let out = Vec<Item>.new()
     for p in s.all.keys() {
-        if !is_below(p.space, below) { continue }
         if s.all.get_cloned(p) is .Some(kept) { if kept.item(p.space, p.name) is .Some(i) { out.push(i.clone()) } }
-    }
-    out.sort_by_key(|i| std.u64.MAX - i.revision.number)
-    out
-}
-
-priv fn Shelf.search(s: Shelf, what: Search) -> Vec<Item> fails { Error } {
-    let out = Vec<Item>.new()
-    for i in s.items(what.space) {
-        if out.len() == what.limit { break }
-        if what.before is .Some(b) && i.revision.number >= b.number { continue }
-        if is_like(i.value, what.like)? { out.push(i.clone()) }
     }
     out
 }
@@ -170,13 +190,9 @@ pub layer Store.Memory: Store needs { std.sys.Clock } {
         let _ = std.sync.Shared.with_mutex(shelf) { mut s => s.change(space, name, .None, expected, write_id, now)? }
     }
 
-    fn search(what: Search) -> Vec<Item> fails { Error } { std.sync.Shared.with_mutex(shelf) { mut s => s.search(what)? } }
+    fn search(what: Search) -> Vec<Item> fails { Error } { std.sync.Shared.with_mutex(shelf) { mut s => what.among(s.items())? } }
 
     fn spaces(below: Vec<str>) -> Vec<Vec<str>> fails { Error } {
-        std.sync.Shared.with_mutex(shelf, |mut s: Shelf| -> Vec<Vec<str>> {
-            let out = Vec<Vec<str>>.new()
-            for i in s.items(below) { if !out.contains(i.space) { out.push(i.space.clone()) } }
-            out
-        })
+        std.sync.Shared.with_mutex(shelf) { mut s => spaces_of(s.items(), below) }
     }
 }

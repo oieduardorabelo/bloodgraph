@@ -19,7 +19,7 @@ The contract between a workflow and its saver. It needs only `.Clock`, for the s
 | | [`bloodgraph_checkpoint.file`](file/) | [`bloodgraph_checkpoint.sqlite`](sqlite/) |
 |---|---|---|
 | Good for | Files you can look at | One file, faster commits |
-| `Store` | No | Yes |
+| `Store` | Yes, a search reads all items | Yes |
 | Extra dependency | None | Blood's own `bsqlite`, which is young |
 | Time per small step on one laptop | About 9 ms | About 6 ms |
 

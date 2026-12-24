@@ -480,8 +480,6 @@ priv fn prune_in(mut db: bsqlite.Database, max_bytes: u64, key: bloodgraph_check
     drop_records(mut db, key, if before.number < head.revision.number { before.number } else { head.revision.number })?
 }
 
-priv const ITEM: str = "bloodgraph_checkpoint.item.v2"
-
 priv fn item_place(space: Vec<str>, name: str) -> Vec<bsqlite.OwnedVal> { [bsqlite.OwnedVal.text(std.json.encode(space)), bsqlite.OwnedVal.text(name)] }
 
 priv fn item_facts(space: Vec<str>, name: str, revision: u64, state: str) -> Vec<str> { ["items", std.json.encode(space), name.clone(), "$revision", state.clone()] }
@@ -491,8 +489,7 @@ priv fn kept_at(row: Vec<bsqlite.OwnedVal>, i: u64, space: Vec<str>, name: str, 
     let revision = number_at(row, i)?
     let state = text_at(row, i + 1)?
     let payload = payload_at(row, i + 2, item_facts(space, name, revision, state), max_bytes)?
-    if payload.format != ITEM { fail Trouble.Failed(.Incompatible) }
-    let kept = std.json.decode_bytes<bloodgraph_checkpoint.Kept>(payload.bytes) catch { std.json.Bad { .. } => fail Trouble.Failed(.Corrupt) }
+    let kept = bloodgraph_checkpoint.kept_of(payload) catch { e => fail Trouble.Failed(e) }
     if kept.revision.number != revision || kept.value.is_some() != (state == LIVE) { fail Trouble.Failed(.Corrupt) }
     kept
 }
@@ -517,7 +514,7 @@ priv fn keep_in(mut db: bsqlite.Database, max_bytes: u64, space: Vec<str>, name:
         .Known(revision) => return revision,
         .Next(kept) => kept.clone(),
     }
-    let payload = bloodgraph_checkpoint.Payload { format: ITEM.clone(), bytes: std.bytes.of_str(std.json.encode(kept)) }
+    let payload = kept.to_payload()
     if payload.bytes.len() > max_bytes { fail Trouble.Failed(.PayloadTooLarge) }
     let state = if kept.value.is_some() { LIVE } else { REMOVED }
     let params = item_place(space, name)
