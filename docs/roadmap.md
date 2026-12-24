@@ -91,7 +91,7 @@ December 2026.
 - [x] Kill test and racing processes on a real program with questions, child graphs and failures, simulated power loss, random workflows against a model
 - [ ] **L** Small examples with one topic each, from a first graph to `crash_sweep`, in the order of the LangGraph docs. The recipes
   move there from the test files.
-- [ ] **S** CI on GitHub, also on Linux. Today all checks run on one Mac.
+- [ ] **S** CI on GitHub, also on Linux. Today the checks run by hand on one Mac, and on 24 December 2026 the tests, the kill runs and the races also passed once on Linux (arm64).
 - [x] [bandage](https://github.com/anveld-dev/bandage) checks the package boundaries
 - [x] One real agent on BloodGraph, in its own repository
 
